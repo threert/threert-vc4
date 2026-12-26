@@ -172,6 +172,7 @@ struct Shared {
     /// Bytes read and cells made, for the report.
     read: usize,
     made: usize,
+    lent: usize,
 }
 struct Loader {
     index: Arc<Index>,
@@ -461,7 +462,7 @@ impl City {
     /// The cell to draw for `eye`, and the cells to have ready: around the eye,
     /// around where it goes, and on the circle it takes about `pivot`. Waits only
     /// when nothing near is there.
-    pub fn scene(&self, eye: Vec3, speed: Vec3, pivot: Vec3, mood: Mood) -> io::Result<Arc<Scene>> {
+    pub fn scene(&self, eye: Vec3, speed: Vec3, pivot: Vec3, mood: Mood, exact: bool) -> io::Result<Arc<Scene>> {
         let index = &*self.index;
         let here = index.nearest(eye[0], eye[1]);
         let mut wanted: Vec<Key> = vec![(here, mood)];
@@ -504,16 +505,19 @@ impl City {
             }
             let far = |s: &Scene| dot(sub(s.center, eye), sub(s.center, eye));
             let near = shared.ready.iter().filter(|((_, m), s)| *m == mood && far(s) < (2.2 * index.size).powi(2)).min_by(|a, b| far(a.1).total_cmp(&far(b.1)));
-            if let Some((_, scene)) = near {
-                return Ok(scene.clone());
+            if let Some((_, scene)) = near.filter(|_| !exact) {
+                let scene = scene.clone();
+                shared.lent += 1;
+                return Ok(scene);
             }
             shared = bell.wait(shared).unwrap();
         }
     }
-    /// Cells made so far, and bytes read for them.
-    pub fn report(&self) -> (usize, usize) {
+    /// Cells made so far, bytes read for them, and pictures that had to do with
+    /// the cell beside theirs.
+    pub fn report(&self) -> [usize; 3] {
         let shared = self.shared.0.lock().unwrap();
-        (shared.made, shared.read)
+        [shared.made, shared.read, shared.lent]
     }
 }
 impl Drop for City {

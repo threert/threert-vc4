@@ -275,7 +275,7 @@ impl World {
             _ => [0.0; 3],
         };
         let hero = state.hero().at;
-        let scene = self.city.scene(eye, speed, hero, if wet { Mood::Wet } else { Mood::Dry })?;
+        let scene = self.city.scene(eye, speed, hero, if wet { Mood::Wet } else { Mood::Dry }, dt == 0.0)?;
         let air = Air::new(state, o.exposure);
         self.light(state, &air, &cam, o);
         self.people.prepare(eye, state, &self.field, &air);

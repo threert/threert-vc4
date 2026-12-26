@@ -51,6 +51,8 @@ struct Part {
     most: Took,
     triangles: usize,
     late: usize,
+    /// Pictures with the street as the next cell sees it.
+    lent: usize,
     detail: f32,
     /// Kilobytes left in the block of the view's tile lists, at the fullest.
     room: u32,
@@ -66,11 +68,12 @@ impl Part {
         let n = self.frames.max(1) as f32;
         let [game, build, bin, aside, view] = FIELDS.map(|(get, _)| format!("{:.1} ({:.1})", get(&self.sum) / n, get(&self.most)));
         println!(
-            "{from:6.1} s: {:.1} fps, {} late; ms mean (most): game {game}, build {build}, bin {bin}, aside {aside}, view {view}; {} triangles, detail {:.2}, {} KB of lists free",
+            "{from:6.1} s: {:.1} fps, {} late; ms mean (most): game {game}, build {build}, bin {bin}, aside {aside}, view {view}; {} triangles, detail {:.2}, {} from the next cell, {} KB of lists free",
             n / seconds,
             self.late,
             self.triangles / self.frames.max(1),
             self.detail,
+            self.lent,
             self.room
         );
     }
@@ -154,7 +157,7 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
         let mut make = || -> io::Result<()> {
             let (mut clock, mut count, mut part, mut from) = (0.0f32, 0, Part::default(), 0.0f32);
             let mut input = Input::default();
-            let mut lag = 0.0f32;
+            let (mut lag, mut lent) = (0.0f32, 0);
             while start.elapsed().as_secs_f32() < show.seconds && !touch::stopped() && !pad.leave {
                 let Ok((slot, mut took)) = freed.recv() else { break };
                 // Even steps of time for even steps on the panel.
@@ -203,6 +206,8 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                 }
                 if now - from > PART {
                     part.detail = o.detail;
+                    part.lent = world.city.report()[2] - lent;
+                    lent += part.lent;
                     part.show(from, now - from);
                     (part, from) = (Part::default(), now);
                 }
@@ -210,7 +215,7 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                     break;
                 }
             }
-            println!("{count} frames, {:.1} fps, {:?} cells made and bytes read", count as f32 / start.elapsed().as_secs_f32(), world.city.report());
+            println!("{count} frames, {:.1} fps, {:?} cells made, bytes read, pictures from the next cell", count as f32 / start.elapsed().as_secs_f32(), world.city.report());
             Ok(())
         };
         let made = make();
