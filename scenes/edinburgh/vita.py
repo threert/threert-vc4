@@ -8,7 +8,7 @@ the checkout:
     edrt-street.bin   the header of edrt-city.bin, with vertices of 20 bytes
     edrt-stones*.bin  the batches
     edrt-land.bin     the land under the paving, and the rooms behind windows
-    edrt-maps.bin     textures by name, from the raw levels cook.py wrote
+    edrt-maps*.bin    textures by name, from the raw levels cook.py wrote
     edrt-cars.bin     cars and umbrellas, from rigid.bin of cars.py
 
     uv run --with numpy --with scipy --with pillow --with meshoptimizer --with resvg-py \\
@@ -193,11 +193,14 @@ def maps():
 
     with ThreadPoolExecutor(6) as pool:
         made = [*pool.map(one, FORMATS.items()), *clothes()]
-    out = bytearray(struct.pack("<4sI", b"EMP1", len(made)))
+    files = [[]]
     for name, kind, w, h, levels, data in made:
-        out += struct.pack("<16s5I", name.encode(), KINDS.index(kind), w, h, levels, len(data)) + data
+        if sum(map(len, files[-1])) + len(data) > LIMIT:
+            files.append([])
+        files[-1].append(struct.pack("<16s5I", name.encode(), KINDS.index(kind), w, h, levels, len(data)) + data)
         print(f"  {name:10} {kind:6} {w} x {h}, {levels} levels, {len(data) / 1e6:.2f} MB")
-    write("maps", out)
+    for k, rows in enumerate(files):
+        write(f"maps{k}", struct.pack("<4sII", b"EMP2", len(files), len(rows)) + b"".join(rows))
 
 
 if __name__ == "__main__":
