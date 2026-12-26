@@ -12,12 +12,16 @@ out=out/edinburgh
 cargo build --release
 (cd sight && cargo build --release)
 mkdir -p $out
-for name in rig1 rig2 rig3 rig4 rigid actors light district paths; do cp "$root/out/vita/edrt-$name.bin" $out/$name.bin; done
+for name in rig1 rig2 rig3 rig4 actors light district paths; do cp "$root/out/vita/edrt-$name.bin" $out/$name.bin; done
 
 # The game's script, where a camera can be, and the programs.
 bun scenes/edinburgh/game.ts "$root"
 bun scenes/edinburgh/area.ts "$root"
 bun scenes/edinburgh/materials.ts
+
+# The cars, with normals for a coat that mirrors pixel by pixel.
+node scenes/edinburgh/cars.mjs "$root"
+python scenes/edinburgh/cars.py "$root"
 
 # Textures.
 python scenes/edinburgh/cook.py "$root" textures
