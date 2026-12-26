@@ -2,6 +2,7 @@
 //! writes a frame's lists while the binner works on the frame before it and the
 //! renderer on the one before that.
 use super::{
+    city::Scene,
     game::{Ahead, Down},
     ground::Ground,
     world::{Frame, Options, World},
@@ -14,13 +15,18 @@ use crate::{
 };
 use std::{
     io,
-    sync::{mpsc::channel, Arc},
+    sync::{
+        mpsc::{channel, RecvTimeoutError},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
 /// Seconds that one line of the report covers.
 const PART: f32 = 4.0;
 const LIMIT: Duration = Duration::from_millis(1500);
+/// Without a picture for so long, the program ends.
+const STUCK: Duration = Duration::from_secs(10);
 /// Milliseconds of binning and of rendering above which people and cars get
 /// coarser and rain thinner, and the share of them below which they get finer again.
 const BUSY: [f32; 2] = [29.0, 31.0];
@@ -30,6 +36,7 @@ struct Work {
     slot: usize,
     page: usize,
     lists: Vec<[List; 2]>,
+    scene: Arc<Scene>,
 }
 /// Milliseconds of one frame at each station.
 #[derive(Clone, Copy, Default)]
@@ -115,6 +122,7 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
         let (to_render, renders) = channel::<Work>();
         let (free, freed) = channel::<(usize, Took)>();
         let (binned, from_bin) = channel::<(f32, u32)>();
+        let (shown, pulse) = channel::<()>();
         for slot in 0..frames.len() {
             let _ = free.send((slot, Took::default()));
         }
@@ -131,6 +139,18 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
             }
             Ok(())
         });
+        // No finger ends a walk that hangs: end the program, so that systemd starts
+        // Pocket Shell.
+        scope.spawn(move || loop {
+            match pulse.recv_timeout(STUCK) {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {
+                    eprintln!("no picture for {} s", STUCK.as_secs());
+                    std::process::exit(1);
+                }
+            }
+        });
         let renderer = scope.spawn(move || -> io::Result<()> {
             for work in renders {
                 let mut took = Took::default();
@@ -145,7 +165,9 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                     *if n == last { &mut took.view } else { &mut took.aside } += start.elapsed().as_secs_f32() * 1e3;
                 }
                 (took.bin, took.room) = from_bin.recv().unwrap_or_default();
+                drop(work.scene);
                 panel.flip_after(work.page, pace)?;
+                let _ = shown.send(());
                 if free.send((work.slot, took)).is_err() {
                     break;
                 }
@@ -207,7 +229,7 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                     part.show(from, now - from);
                     (part, from) = (Part::default(), now);
                 }
-                if to_bin.send(built.lists.iter().map(|l| l[0]).collect()).is_err() || to_render.send(Work { slot, page, lists: built.lists }).is_err() {
+                if to_bin.send(built.lists.iter().map(|l| l[0]).collect()).is_err() || to_render.send(Work { slot, page, lists: built.lists, scene: built.scene }).is_err() {
                     break;
                 }
             }

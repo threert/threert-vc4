@@ -45,22 +45,23 @@ impl Default for Options {
     }
 }
 
-/// Memory one frame's lists are in while the GPU works on them, and the part of
-/// the street they point into.
+/// Memory one frame's lists are in while the GPU works on them.
 pub struct Frame {
     pub arena: Arena,
     /// Of the view, the mirror image and the light map.
     tiles: [Tiles; 3],
-    scene: Option<Arc<Scene>>,
 }
 impl Frame {
     pub fn new(heap: &mut Heap) -> io::Result<Self> {
-        Ok(Self { arena: Arena::new(heap, 3 << 19)?, tiles: [Tiles::new(heap, 10 << 20)?, Tiles::new(heap, 2 << 20)?, Tiles::new(heap, 512 << 10)?], scene: None })
+        Ok(Self { arena: Arena::new(heap, 3 << 19)?, tiles: [Tiles::new(heap, 10 << 20)?, Tiles::new(heap, 2 << 20)?, Tiles::new(heap, 512 << 10)?] })
     }
 }
 /// The lists of a frame in the order they run; the last is the view's.
 pub struct Built {
     pub lists: Vec<[List; 2]>,
+    /// The part of the street they point into. Whoever waits for the GPU lets go
+    /// of it: `World::build` may wait for that memory.
+    pub scene: Arc<Scene>,
     pub draws: usize,
     pub triangles: usize,
     /// Of the mirror image.
@@ -338,7 +339,6 @@ impl World {
         self.hud.draw(&mut pass, arena, &self.paint.bundle.materials[self.paint.bundle.material("hud")], &self.paint.env)?;
         let (draws, triangles) = (pass.draws, pass.triangles);
         lists.push(pass.finish(map, arena, &frame.tiles[0], 0xff00_0000)?);
-        frame.scene = Some(scene);
-        Ok(Built { lists, draws, triangles, mirrored, parts })
+        Ok(Built { lists, scene, draws, triangles, mirrored, parts })
     }
 }

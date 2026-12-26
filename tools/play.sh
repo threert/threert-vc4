@@ -10,7 +10,7 @@ unit=${1:-walk}
 [ $# -gt 0 ] && shift
 [ "$unit" = three ] && set -- showcase "$@"
 ssh $SSH zero "systemctl stop walk three 2>/dev/null; systemd-run --quiet --collect --unit=$unit \
-  --property=WorkingDirectory=/opt/threert-vc4 --property=Conflicts=pocket-shell-zero.service --property=After=pocket-shell-zero.service \
+  --property=WorkingDirectory=/opt/threert-vc4 --property=TimeoutStopSec=5 --property=Conflicts=pocket-shell-zero.service --property=After=pocket-shell-zero.service \
   --property='ExecStartPre=+/bin/sh -c \"cat $FREE > /run/threert-vc4.free; echo 6144 > $FREE\"' \
   --property='ExecStopPost=+/bin/sh -c \"cat /run/threert-vc4.free > $FREE\"' \
   --property='ExecStopPost=/bin/systemctl --no-block start pocket-shell-zero.service' \

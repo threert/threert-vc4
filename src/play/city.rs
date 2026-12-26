@@ -461,7 +461,9 @@ impl City {
     }
     /// The cell to draw for `eye`, and the cells to have ready: around the eye,
     /// around where it goes, and on the circle it takes about `pivot`. Waits only
-    /// when nothing near is there.
+    /// when nothing near is there, and then for memory too: cells of the frames
+    /// on their way fill it up to a third cell far from theirs, so another thread
+    /// than the caller's has to let go of them.
     pub fn scene(&self, eye: Vec3, speed: Vec3, pivot: Vec3, mood: Mood, exact: bool) -> io::Result<Arc<Scene>> {
         let index = &*self.index;
         let here = index.nearest(eye[0], eye[1]);
@@ -539,5 +541,36 @@ mod tests {
         pick(&mut out, &corners, &[0b1000_0001, 255, 0b1001]);
         let want: Vec<u16> = [0, 7].into_iter().chain(8..16).chain([16, 19]).flat_map(|f| [f * 3, f * 3 + 1, f * 3 + 2]).collect();
         assert_eq!(out, want);
+    }
+    /// With `EDINBURGH` at the baked street: jumps between places far apart, with
+    /// two frames on their way that hold their cells until they are drawn.
+    #[test]
+    fn a_jump_waits_for_the_frames_before_it() {
+        let Ok(dir) = std::env::var("EDINBURGH") else { return eprintln!("skipped: EDINBURGH is not set") };
+        let memory = super::super::STREET;
+        let mut heap = Heap::plain(memory + (32 << 20)).unwrap();
+        let city = City::load(&dir, &mut heap, memory).unwrap();
+        let (to_draw, draws) = std::sync::mpsc::sync_channel::<Arc<Scene>>(1);
+        let (made, told) = std::sync::mpsc::channel();
+        let drawer = std::thread::spawn(move || draws.into_iter().for_each(|scene| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop(scene);
+        }));
+        std::thread::spawn(move || {
+            let count = city.index.spots.len();
+            for n in 0..150 {
+                let at = city.index.spots[n * 577 % count].center;
+                for step in 0..3 {
+                    let eye = [at[0] + step as f32 * city.index.size, at[1], at[2]];
+                    let scene = city.scene(eye, [0.0; 3], eye, if n % 5 == 4 { Mood::Dry } else { Mood::Wet }, false).unwrap();
+                    to_draw.send(scene).unwrap();
+                }
+                made.send(n).unwrap();
+            }
+        });
+        for n in 0..150 {
+            assert_eq!(told.recv_timeout(std::time::Duration::from_secs(5)), Ok(n), "jump {n} never ends");
+        }
+        drawer.join().unwrap();
     }
 }
