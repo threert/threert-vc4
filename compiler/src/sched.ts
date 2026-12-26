@@ -52,7 +52,7 @@ class Rng {
 /** Erratum HW-2806: the result of a depth test that comes as a new thread's data
  *  arrives is written to another quad. This many instructions, from the depth to
  *  the one that ends the thread, keep them apart. */
-const Z_GAP = Number(process.env.Z_GAP ?? 4);
+const Z_GAP = 4;
 const isTlb = (op: Op) => op.out === W.z || op.out === W.color || op.out === W.colorMs || op.sig === "loadc";
 const isTmuWrite = (out: number | undefined) => out !== undefined && out >= W.t0s;
 const isSfu = (out: number | undefined) => out !== undefined && out >= W.recip && out <= W.log;
