@@ -39,10 +39,18 @@ pub fn catch_signals() {
 
 /// Every finger on the panel, for an app: x and y in 0..1 of a picture turned
 /// as `view.rs` turns it.
+#[derive(Clone, Copy, Default)]
+struct Finger {
+    /// The kernel's number for it, another one each time it comes down.
+    id: Option<u32>,
+    /// In 0..1 of the panel.
+    at: [f32; 2],
+    /// It has lifted, but nobody has seen it yet: a tap shorter than a frame.
+    lifted: bool,
+}
 pub struct Fingers {
     file: File,
-    /// By slot: whether it is down, and where, in 0..1 of the panel.
-    slots: [(bool, [f32; 2]); 10],
+    slots: [Finger; 10],
     slot: usize,
     most: [f32; 2],
     turn: f32,
@@ -60,21 +68,27 @@ impl Fingers {
             let ok = unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&file), request as _, info.as_mut_ptr()) } >= 0;
             if ok && info[2] > 0 { info[2] as f32 } else { 4095.0 }
         });
-        Some(Self { file, slots: [(false, [0.0; 2]); 10], slot: 0, most, turn, rest: None })
+        Some(Self { file, slots: [Finger::default(); 10], slot: 0, most, turn, rest: None })
     }
     pub fn read(&mut self) -> Vec<f32> {
         self.update();
         self.down().iter().flat_map(|(_, at)| *at).collect()
     }
-    /// The fingers that are down: the slot each has until it lifts, and where.
-    pub fn down(&self) -> Vec<(usize, [f32; 2])> {
+    /// The fingers that are down: the number each has until it lifts, and where.
+    pub fn down(&self) -> Vec<(u32, [f32; 2])> {
         // The panel's right edge is the picture's top when `turn` is 1.
         let turn = self.turn;
         let place = |[x, y]: [f32; 2]| if turn > 0.0 { [y, 1.0 - x] } else if turn < 0.0 { [1.0 - y, x] } else { [x, y] };
-        self.slots.iter().enumerate().filter(|(_, s)| s.0).map(|(n, s)| (n, place(s.1))).collect()
+        self.slots.iter().filter_map(|s| Some((s.id?, place(s.at)))).collect()
     }
     /// Takes in what the kernel has reported since the last call.
     pub fn update(&mut self) {
+        let before = self.slots.map(|s| s.id);
+        for slot in &mut self.slots {
+            if std::mem::take(&mut slot.lifted) {
+                slot.id = None;
+            }
+        }
         let mut event = [0u8; 24];
         while matches!(self.file.read(&mut event), Ok(24)) {
             let [kind, code] = [16, 18].map(|n| u16::from_le_bytes([event[n], event[n + 1]]));
@@ -82,12 +96,14 @@ impl Fingers {
             if kind != 3 {
                 continue;
             }
-            let slot = &mut self.slots[self.slot.min(9)];
+            let (seen, slot) = (before[self.slot.min(9)], &mut self.slots[self.slot.min(9)]);
             match code as u32 {
                 0x2f => self.slot = value.max(0) as usize,
-                0x39 => slot.0 = value >= 0,
-                ABS_MT_POSITION_X => slot.1[0] = value as f32 / self.most[0],
-                0x36 => slot.1[1] = value as f32 / self.most[1],
+                0x39 if value >= 0 => (slot.id, slot.lifted) = (Some(value as u32), false),
+                0x39 if slot.id == seen => slot.id = None,
+                0x39 => slot.lifted = true,
+                ABS_MT_POSITION_X => slot.at[0] = value as f32 / self.most[0],
+                0x36 => slot.at[1] = value as f32 / self.most[1],
                 _ => {}
             }
         }

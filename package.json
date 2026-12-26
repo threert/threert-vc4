@@ -2,5 +2,6 @@
   "name": "threert-vc4",
   "private": true,
   "type": "module",
-  "dependencies": { "three": "0.188.0" }
+  "dependencies": { "three": "0.188.0" },
+  "devDependencies": { "@pocketjs/cli": "0.18.0", "@pocketjs/framework": "0.18.0", "solid-js": "1.9.14" }
 }

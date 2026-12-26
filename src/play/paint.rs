@@ -77,7 +77,7 @@ impl Paint {
             let bus = heap.upload(&texture.data, 4096)?.bus;
             let wrap = match name.as_str() {
                 "clouds" => [0, 1],
-                "basin" | "bed" | "dome" | "metal" | "glyphs" => [1, 1],
+                "basin" | "bed" | "dome" | "metal" => [1, 1],
                 _ => [0, 0],
             };
             env.texture(&bundle, &name, texture.config(bus, Sampler { wrap, bilinear: true, ..Default::default() }));

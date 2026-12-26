@@ -6,7 +6,6 @@ use super::{
     city::{City, Mood, Scene, WET},
     game::State,
     ground::Ground,
-    hud::Pad,
     light::{Air, Field},
     paint::Paint,
     people::People,
@@ -16,6 +15,7 @@ use crate::{
     gpu::{self, Arena, List, Mesh, Pass, Target, Tiles},
     mem::{Heap, Mapping},
     texture::{self, Format, Sampler},
+    ui::{Overlay, SCREEN},
 };
 use std::{io, sync::Arc, time::Instant};
 
@@ -124,6 +124,8 @@ pub struct World {
     pub people: People,
     pub rigid: Rigid,
     pub weather: Weather,
+    /// What the game shows over the picture.
+    pub hud: Overlay,
     ground: Arc<Ground>,
     dome: Mesh,
     mirror: u32,
@@ -163,8 +165,8 @@ fn dome(heap: &mut Heap) -> io::Result<Mesh> {
 }
 
 impl World {
-    /// `memory` bytes are for the street's vertices.
-    pub fn load(dir: &str, heap: &mut Heap, ground: Arc<Ground>, memory: usize) -> io::Result<Self> {
+    /// `memory` bytes are for the street's vertices; `turn` as in `Camera`.
+    pub fn load(dir: &str, heap: &mut Heap, ground: Arc<Ground>, memory: usize, turn: f32) -> io::Result<Self> {
         let start = Instant::now();
         let mut paint = Paint::load(dir, heap)?;
         let people = People::load(dir, heap, &mut paint)?;
@@ -172,6 +174,8 @@ impl World {
         let weather = Weather::load(heap, &mut paint)?;
         let mirror = heap.alloc((MIRROR[0] * MIRROR[1] * 4) as usize, 4096)?.bus;
         paint.env.texture(&paint.bundle, "mirror", texture::config(Format::Rgba8888, MIRROR, 1, mirror, Sampler { wrap: [1, 1], ..Default::default() }));
+        let hud = Overlay::new(heap, SCREEN, turn)?;
+        paint.env.texture(&paint.bundle, "hud", hud.texture());
         let find = |name: String| paint.bundle.materials.iter().position(|m| m.name == name);
         // A material without a program of its own for a case has a more general one.
         let named = |ends: &[&str]| NAMES.map(|n| ends.iter().find_map(|end| find(format!("{n}{end}"))).unwrap_or_else(|| find(n.to_string()).unwrap()));
@@ -188,7 +192,7 @@ impl World {
         let field = Field::load(dir)?;
         let city = City::load(dir, heap, memory)?;
         println!("{:.1} MB of GPU memory, {:.1} s to load", heap.used() as f32 / 1e6, start.elapsed().as_secs_f32());
-        Ok(Self { paint, city, field, people, rigid, weather, ground, dome, mirror, clearance: Clearance::default(), before: None, street, far, sky })
+        Ok(Self { paint, city, field, people, rigid, weather, hud, ground, dome, mirror, clearance: Clearance::default(), before: None, street, far, sky })
     }
     fn light(&mut self, state: &State, air: &Air, cam: &Camera, o: &Options) {
         let p = &mut self.paint;
@@ -260,9 +264,9 @@ impl World {
         self.paint.draw(pass, arena, self.sky[mirror as usize], &self.dome)
     }
     /// The frame that shows `state`, `dt` seconds after the last one, with the
-    /// controls over it.
+    /// HUD over it.
     #[allow(clippy::too_many_arguments)]
-    pub fn build(&mut self, map: &Mapping, frame: &mut Frame, target: Target, state: &State, dt: f32, pad: Option<&mut Pad>, o: &Options) -> io::Result<Built> {
+    pub fn build(&mut self, map: &Mapping, frame: &mut Frame, target: Target, state: &State, dt: f32, o: &Options) -> io::Result<Built> {
         let [w, h] = target.size.map(|n| n as f32);
         let ty = (state.lens().to_radians() * 0.5).tan();
         let tan = if o.turn != 0.0 { [ty * h / w, ty] } else { [ty * w / h, ty] };
@@ -331,9 +335,7 @@ impl World {
         self.heavens(&mut pass, arena, &cam, false)?;
         self.rigid.draw(&mut pass, arena, &mut self.paint, &cam, &air, height, false, true, beams)?;
         self.weather.sky(&mut pass, arena, &mut self.paint, &cam, &self.field, &air, &self.rigid, state.rain(), state.seconds(), beams, o.detail)?;
-        if let Some(pad) = pad {
-            pad.draw(&mut pass, arena, &mut self.paint, state, o.turn, dt)?;
-        }
+        self.hud.draw(&mut pass, arena, &self.paint.bundle.materials[self.paint.bundle.material("hud")], &self.paint.env)?;
         let (draws, triangles) = (pass.draws, pass.triangles);
         lists.push(pass.finish(map, arena, &frame.tiles[0], 0xff00_0000)?);
         frame.scene = Some(scene);

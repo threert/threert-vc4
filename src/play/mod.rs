@@ -5,7 +5,6 @@ mod city;
 mod data;
 mod game;
 mod ground;
-mod hud;
 mod light;
 mod paint;
 mod people;
@@ -19,7 +18,7 @@ use crate::{
     mem::Heap,
     soft::{Soft, Work},
 };
-use game::{button, Game, Input, State};
+use game::{button, Down, Game, Input, State};
 use ground::Ground;
 use std::{io, sync::Arc, time::Instant};
 use world::{Frame, Options, World};
@@ -30,6 +29,7 @@ const MEMORY: usize = 196 << 20;
 const STREET: usize = 84 << 20;
 
 /// What to press when, for pictures without a panel: `name@from-to`, in seconds.
+/// `touch:x:y` is a finger on the HUD, in 0..1 of the picture.
 struct Script(Vec<(String, f32, f32)>);
 impl Script {
     fn new(text: &str) -> Self {
@@ -46,9 +46,9 @@ impl Script {
         )
     }
     /// What is pressed in the time after `since` up to `t`.
-    fn input(&self, since: f32, t: f32) -> Input {
-        let mut input = Input::default();
-        for (name, from, to) in &self.0 {
+    fn input(&self, since: f32, t: f32) -> (Input, Down) {
+        let (mut input, mut down) = (Input::default(), Down::new());
+        for (n, (name, from, to)) in self.0.iter().enumerate() {
             if t < *from || since >= *to {
                 continue;
             }
@@ -75,8 +75,12 @@ impl Script {
             if let Some(n) = name.strip_prefix("stop") {
                 input.jump = n.parse().unwrap_or(1);
             }
+            if let Some((x, y)) = name.strip_prefix("touch:").and_then(|at| at.split_once(':')) {
+                // Numbers that no finger on a panel has.
+                down.push((1 << 20 | n as u32, [x, y].map(|v| v.parse().unwrap_or(0.5))));
+            }
         }
-        input
+        (input, down)
     }
 }
 
@@ -141,13 +145,12 @@ fn stills(dir: &str, s: &Setup) -> io::Result<()> {
         (rig.heap, Machine::Block(rig.v3d, rig.panel))
     };
     let ground = Arc::new(Ground::load(dir)?);
-    let game = Game::new(dir, ground.clone())?;
-    let mut world = World::load(dir, &mut heap, ground, STREET)?;
+    let mut game = Game::new(dir, ground.clone(), s.controls)?;
+    let mut world = World::load(dir, &mut heap, ground, STREET, s.o.turn)?;
     let mut frame = Frame::new(&mut heap)?;
     let size = if s.o.turn != 0.0 { [720, 1280] } else { [1280, 720] };
     // Behind the V3D block the picture goes to the panel's own memory.
     let page = if s.soft { heap.alloc((size[0] * size[1] * 4) as usize, 4096)?.offset } else { 0 };
-    let mut pad = hud::Pad::default();
     let shots: Vec<f32> = match s.film {
         Some([from, to, rate]) => (0..((to - from) * rate).ceil() as usize).map(|n| from + n as f32 / rate).collect(),
         None => s.at.clone(),
@@ -156,8 +159,15 @@ fn stills(dir: &str, s: &Setup) -> io::Result<()> {
     let mut state = State::default();
     for (n, &at) in shots.iter().enumerate() {
         while t < at + TICK * 0.5 {
-            let input = s.script.input(t - TICK * 0.5, t + TICK * 0.5);
-            state = game.tick(TICK, Input { jump: input.jump.max((t == 0.0) as u32), ..input })?;
+            let (input, down) = s.script.input(t - TICK * 0.5, t + TICK * 0.5);
+            let step = game.tick(TICK, Input { jump: input.jump.max((t == 0.0) as u32), ..input }, &down)?;
+            state = step.state;
+            if let Some(change) = step.hud {
+                world.hud.update(&heap.map, change);
+                if let Machine::Soft(soft) = &machine {
+                    soft.forget(world.hud.texture()[0]);
+                }
+            }
             t += TICK;
         }
         let dt = if at - shown < 0.2 { at - shown } else { 0.0 };
@@ -168,7 +178,7 @@ fn stills(dir: &str, s: &Setup) -> io::Result<()> {
         };
         let target = Target { multisample: s.o.multisample, ..target };
         let start = Instant::now();
-        let built = world.build(&heap.map, &mut frame, target, &state, dt, s.controls.then_some(&mut pad), &s.o)?;
+        let built = world.build(&heap.map, &mut frame, target, &state, dt, &s.o)?;
         let made = start.elapsed();
         let path = if s.film.is_some() { format!("{}-{n:05}.ppm", s.out) } else { format!("{}-{}.ppm", s.out, n + 1) };
         let write = |[w, h]: [u32; 2], rgb: Vec<u8>| std::fs::write(&path, [format!("P6\n{w} {h}\n255\n").into_bytes(), rgb].concat());

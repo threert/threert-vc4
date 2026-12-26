@@ -807,6 +807,10 @@ impl Soft {
     pub fn new(base: u32) -> Self {
         Self { base, pictures: Default::default(), shaders: Default::default() }
     }
+    /// The texels at this address have changed: `p0` is a sampler's first word.
+    pub fn forget(&self, p0: u32) {
+        self.pictures.lock().unwrap().retain(|key, _| key[0] & !0xfff != p0 & !0xfff);
+    }
     fn picture(&self, memory: &[u8], p0: u32, p1: u32) -> Arc<Picture> {
         thread_local!(static LAST: std::cell::RefCell<HashMap<[u32; 2], std::sync::Weak<Picture>>> = Default::default());
         LAST.with(|last| {
@@ -1002,7 +1006,7 @@ impl Soft {
                 });
             }
         });
-        self.pictures.lock().unwrap().retain(|key, _| key[0] & !0xfff != target & !0xfff);
+        self.forget(target);
         total.into_inner().unwrap()
     }
 }

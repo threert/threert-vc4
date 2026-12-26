@@ -208,8 +208,8 @@ function effects(): Nodes[] {
     { name: "flare", layout: sprites, blend: "add", color: vec4(tint.xyz, tint.w.mul(soft)) },
     // Into the light map: x and y of the ground are the picture's.
     { name: "patch", layout: sprites, depth: false, samples: 1, blend: "alpha", clip: vec4(attribute("position").xy, 0.5, 1), color: vec4(tint.xyz, tint.w.mul(soft)) },
-    // The controls, in clip space over everything: words and icons are alpha.
-    { name: "hud", layout: sprites, depth: false, blend: "alpha", clip: vec4(attribute("position").xy, 0, 1), color: vec4(tint.xyz, tint.w.mul(texture(map("glyphs"), p).a)) },
+    // The HUD of src/ui, in clip space over everything.
+    { name: "hud", layout: sprites, depth: false, blend: "alpha", clip: vec4(attribute("position").xy, 0, 1), color: tint.mul(texture(map("hud", "linear"), p)) },
     { name: "rain", layout: streaks, shape: "lines", blend: "add", color: vec4(colour("rainColour"), tint.w) },
   ];
 }

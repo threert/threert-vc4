@@ -2,9 +2,8 @@
 //! writes a frame's lists while the binner works on the frame before it and the
 //! renderer on the one before that.
 use super::{
-    game::{Ahead, Input},
+    game::{Ahead, Down},
     ground::Ground,
-    hud::Pad,
     world::{Frame, Options, World},
     Script, MEMORY, STREET,
 };
@@ -100,11 +99,10 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
     touch::catch_signals();
     let mut rig = Rig::new(MEMORY)?;
     let ground = Arc::new(Ground::load(dir)?);
-    let game = Ahead::new(dir, ground.clone());
-    let mut world = World::load(dir, &mut rig.heap, ground, STREET)?;
+    let game = Ahead::new(dir, ground.clone(), show.controls);
+    let mut world = World::load(dir, &mut rig.heap, ground, STREET, o.turn)?;
     let mut frames: Vec<Frame> = (0..show.frames).map(|_| Frame::new(&mut rig.heap)).collect::<io::Result<_>>()?;
     let mut fingers = touch::Fingers::open(o.turn);
-    let mut pad = Pad::default();
     let mut o = o.clone();
     let Rig { v3d, heap, panel } = &mut rig;
     let (v3d, map) = (&*v3d, &heap.map);
@@ -156,9 +154,9 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
         });
         let mut make = || -> io::Result<()> {
             let (mut clock, mut count, mut part, mut from) = (0.0f32, 0, Part::default(), 0.0f32);
-            let mut input = Input::default();
+            let mut leave = false;
             let (mut lag, mut lent) = (0.0f32, 0);
-            while start.elapsed().as_secs_f32() < show.seconds && !touch::stopped() && !pad.leave {
+            while start.elapsed().as_secs_f32() < show.seconds && !touch::stopped() && !leave {
                 let Ok((slot, mut took)) = freed.recv() else { break };
                 // Even steps of time for even steps on the panel.
                 let now = start.elapsed().as_secs_f32();
@@ -169,24 +167,22 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                 lag = late;
                 let since = if count == 0 { -1.0 } else { clock };
                 clock = if dt == step { clock + step } else { now };
-                if show.controls {
-                    if let Some(fingers) = &mut fingers {
-                        fingers.update();
-                        input = pad.read(&fingers.down(), dt);
-                    }
+                let mut down = Down::new();
+                if let Some(fingers) = fingers.as_mut().filter(|_| show.controls) {
+                    fingers.update();
+                    down = fingers.down();
                 }
-                let pressed = show.script.input(since, clock);
-                input.buttons |= pressed.buttons;
-                for (a, b) in input.sticks.iter_mut().zip(pressed.sticks) {
-                    *a = if b != 0.0 { b } else { *a };
+                let (input, more) = show.script.input(since, clock);
+                down.extend(more);
+                let (step, spent) = game.next(dt, input, down)?;
+                leave = step.leave;
+                if let Some(change) = step.hud {
+                    world.hud.update(map, change);
                 }
-                input.jump = pressed.jump;
-                let (state, spent) = game.next(dt, input)?;
-                input = Input::default();
                 took.game = spent;
                 let page = count % targets.len();
                 let building = Instant::now();
-                let built = world.build(map, &mut frames[slot], targets[page], &state, dt, show.controls.then_some(&mut pad), &o)?;
+                let built = world.build(map, &mut frames[slot], targets[page], &step.state, dt, &o)?;
                 took.build = building.elapsed().as_secs_f32() * 1e3;
                 part.triangles += built.triangles + built.mirrored;
                 count += 1;

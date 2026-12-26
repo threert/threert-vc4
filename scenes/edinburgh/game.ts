@@ -1,14 +1,18 @@
-// EdinburghRT's own game code as one script for QuickJS: walk/play.ts and the
-// modules behind it, through the entry its Vita build uses, and the light of
-// walk/daylight.ts. Writes out/edinburgh/game.js.
+// EdinburghRT's own game code as one module, out/edinburgh/game.js: walk/play.ts
+// and the modules behind it, through the entry its Vita build uses, the light of
+// walk/daylight.ts and the controls of walk/controls.ts. Then app/main.tsx, which
+// is that game and its HUD, as walk.js and walk.pak for vc4rt.
 //   bun scenes/edinburgh/game.ts <EdinburghRT checkout>
+// THREERT is a checkout of ThreeRT, beside this repository by default: the HUD is
+// its packages/hud.
 //
 // The host gives `host.elevation(x, y)`, `host.inside(x, y, r)` and
-// `host.emit(state, light)`; the script gives `tick(dt, buttons, lx, ly, rx, ry,
-// jump)`, whose arguments vita/aot/game.ts reads.
-import { resolve } from "node:path";
+// `host.emit(state, light)`; the module gives `tick(dt, buttons, lx, ly, rx, ry,
+// jump)`, whose arguments vita/aot/game.ts reads, the game itself and its controls.
+import { copyFileSync, cpSync, existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
-const root = resolve(process.argv[2]!);
+const root = resolve(process.argv[2]!), HERE = resolve(import.meta.dir, "../..");
 
 // The sky over a white floor: the cloud picture over the upper half, times a
 // gradient that is linear in its two colours. So two colours hold the integral.
@@ -32,8 +36,11 @@ for (let y = H / 2; y < H; y++) {
 const entry = `
 import * as T from "three/webgpu";
 import { seasons, site } from ${JSON.stringify(`${root}/walk/daylight.ts`)};
-import ${JSON.stringify(`${root}/vita/aot/game.ts`)};
+import { game as walk } from ${JSON.stringify(`${root}/vita/aot/game.ts`)};
+import { walkControls } from ${JSON.stringify(`${root}/walk/controls.ts`)};
 import { host, game } from "edinburgh:host";
+export { walk };
+export const { touch } = walkControls(walk);
 const OVERHEAD = ${JSON.stringify(overhead)}, AROUND = ${JSON.stringify(around)};
 const scene = { userData: {} }, sun = { color: new T.Color(), position: new T.Vector3(), intensity: 0, userData: { angularDiameter: 0.53 } };
 const atmosphere = seasons(site.latitude, site.declination, site.heading)(scene, sun);
@@ -55,7 +62,7 @@ function sky(s) {
   light[15] = scene.fog.density;
   for (let n = 0; n < 3; n++) light[16 + n] = light[n] * OVERHEAD[n] + light[3 + n] * AROUND[n];
 }
-globalThis.tick = (...input) => {
+export const tick = (...input) => {
   game.tick(...input);
   sky(game.state);
   host.emit(game.state, light);
@@ -82,9 +89,15 @@ async function part(path: string, from: RegExp, rest = ""): Promise<string> {
   if (!found) throw new Error(`${path} is not what it was`);
   return found[0] + rest;
 }
+/** A module with one more thing to see of it. */
+async function shown(path: string, before: string, more: string): Promise<string> {
+  const text = await Bun.file(path).text();
+  if (!text.includes(before)) throw new Error(`${path} is not what it was`);
+  return text.replace(before, more + before);
+}
 const made = await Bun.build({
   entrypoints: ["edinburgh:entry"],
-  format: "iife",
+  format: "esm",
   target: "browser",
   minify: { syntax: true, whitespace: true, identifiers: false },
   plugins: [{
@@ -97,6 +110,8 @@ const made = await Bun.build({
       build.onResolve({ filter: /^(edinburgh:|three\/(webgpu|tsl)$)/ }, ({ path }) => ({ path, namespace: "made" }));
       build.onResolve({ filter: /\/wasi\.ts$/ }, () => ({ path: "edinburgh:host", namespace: "made" }));
       build.onLoad({ filter: /.*/, namespace: "made" }, ({ path }) => ({ loader: "js", contents: modules[path]!, resolveDir: root }));
+      build.onLoad({ filter: /\/walk\/play\.ts$/ }, async ({ path }) => ({ loader: "ts", contents: await shown(path, "get touring()", "get stage() { return stage },\n    ") }));
+      build.onLoad({ filter: /\/vita\/aot\/game\.ts$/ }, async ({ path }) => ({ loader: "ts", contents: await shown(path, "vita.register(tick)", "export { game }\n") }));
       build.onLoad({ filter: /\/walk\/scene\.ts$/ }, async ({ path }) => ({ loader: "ts", contents: await part(path, /^export const origin = \[.*?\]/m) }));
       // The driving model needs each car's dimensions, not its mesh.
       build.onLoad({ filter: /\/walk\/vehicle\.ts$/ }, async ({ path }) => ({ loader: "ts", contents: await part(path, /^const modelY = [\s\S]*?(?=^export type Vehicle )/m, "\nexport const loadCars = 0;") }));
@@ -104,6 +119,27 @@ const made = await Bun.build({
   }],
 });
 if (!made.success) throw new AggregateError(made.logs, "the game does not build");
-const text = await made.outputs[0]!.text();
-await Bun.write("out/edinburgh/game.js", text);
-console.log(`out/edinburgh/game.js: ${(text.length / 1024).toFixed(0)} KB`);
+const OUT = join(HERE, "out/edinburgh"), text = await made.outputs[0]!.text();
+await Bun.write(join(OUT, "game.js"), text);
+await Bun.write(join(OUT, "game.d.ts"), `import type { Hud } from "@threert/hud";
+export function tick(dt: number, buttons: number, lx: number, ly: number, rx: number, ry: number, jump: number): void;
+export const walk: { tap(code: string): void; readonly touring: boolean; readonly stage: number; sky: { state: { headlights: boolean } } };
+export const touch: Pick<Hud, "left" | "right" | "bottom"> & Required<Pick<Hud, "top">>;
+`);
+
+// PocketJS's compiler bakes letters and styles of the modules that are not in
+// node_modules, and those find Solid and PocketJS in the directories above them.
+const threert = resolve(process.env.THREERT ?? join(HERE, "../ThreeRT")), hud = join(threert, "packages/hud"), copy = join(HERE, "out/hud"), link = join(HERE, "node_modules/@threert/hud");
+if (!existsSync(join(hud, "package.json"))) throw new Error(`${hud} is not there: THREERT names a checkout of ThreeRT with packages/hud`);
+rmSync(copy, { recursive: true, force: true });
+for (const part of ["package.json", "src"]) cpSync(join(hud, part), join(copy, part), { recursive: true });
+mkdirSync(dirname(link), { recursive: true });
+rmSync(link, { recursive: true, force: true });
+symlinkSync(copy, link, "dir");
+const compiled = Bun.spawnSync(
+  [process.execPath, "x", "pocket", "compile", "--config", join(import.meta.dir, "app/pocket.host.config.ts"), "--target", join(HERE, "pocket.host.json"), "--outdir", join(OUT, "app")],
+  { cwd: HERE, stdout: "inherit", stderr: "inherit" },
+);
+if (!compiled.success) throw new Error("the walk's app does not compile");
+for (const end of ["js", "pak"]) copyFileSync(join(OUT, `app/walk.${end}`), join(OUT, `walk.${end}`));
+console.log(`out/edinburgh/walk.js: ${(Bun.file(join(OUT, "walk.js")).size / 1024).toFixed(0)} KB, of which the game ${(text.length / 1024).toFixed(0)} KB`);

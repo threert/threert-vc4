@@ -11,6 +11,7 @@ mod soft;
 mod texture;
 mod three;
 mod touch;
+mod ui;
 mod v3d;
 
 use cl::Cl;

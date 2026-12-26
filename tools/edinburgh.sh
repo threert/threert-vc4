@@ -27,10 +27,9 @@ python scenes/edinburgh/cars.py "$root"
 # Textures.
 python scenes/edinburgh/cook.py "$root" textures
 python scenes/edinburgh/cloth.py "$root"
-python scenes/edinburgh/hud.py
 raw() { for name in "$@"; do printf '%s/%s.raw ' $out $name; done; }
 $rt tex etc1 $(raw bed blocks cloth0 cloth1 cloth2 cloth3 cloth4 dome fabric flags fronts kirk paving plaster road roof rubble stone)
-$rt tex la8 $(raw blocks-n glyphs kirk-n plaster-n roof-n rubble-n stone-n)
+$rt tex la8 $(raw blocks-n kirk-n plaster-n roof-n rubble-n stone-n)
 $rt tex rgb565 $(raw flags-n paving-n road-n)
 $rt tex l8 $(raw basin metal)
 $rt tex rgba8 $(raw clouds)

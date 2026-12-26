@@ -12,12 +12,13 @@ Three.js on VideoCore IV without OpenGL ES. `compiler/` turns **TSL node graphs 
 | `src/soft.rs` | the V3D block in software: the same control lists and QPU programs on a computer without one |
 | `src/mem.rs` | the GPU's memory, from the firmware's heap or from Linux's CMA region |
 | `src/play/`, `scenes/edinburgh/`, `sight/` | EdinburghRT's walk "After the Rain" with its two cars |
+| `src/ui/`, `pocket.host.json` | a HUD of components over a scene, laid out by PocketJS: `ui.components` of ThreeRT's host contract |
 | `src/three/` | ordinary three.js scenes and an app's own node materials: ThreeRT's console bridge (`console/vc4` in ThreeRT) |
 
 ```bash
 sh tools/t.sh                                # compiler tests
 cargo test --release                         # runtime tests
-sh tools/edinburgh.sh ../EdinburghRT         # cooks the walk into out/edinburgh
+sh tools/edinburgh.sh ../EdinburghRT         # cooks the walk into out/edinburgh; THREERT is a checkout of ThreeRT
 FILES=1 sh tools/shots.sh at=2,30 do=tour@0  # copies it, stills from the device in out/sheet.png
 FILES=1 sh tools/three.sh demo=0 still=12    # stills of ThreeRT's showcase, out/three.png
 sh tools/play.sh walk                        # or `three`: leaves it playing
