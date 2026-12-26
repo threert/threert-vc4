@@ -16,6 +16,8 @@ export interface SimInput {
   z?: number[];
   x?: number[];
   y?: number[];
+  /** One where the triangle shows its reverse side. */
+  rev?: number[];
   texture?: Texture;
   /** Colour in the tile buffer, by sample. */
   tile?: number[][];
@@ -135,6 +137,7 @@ export function simulate(program: Inst[], input: SimInput): SimOutput {
           return vec((l) => bits(v.vp[l]!));
         }
         case R.elem: return vec((l) => (side ? 0 : l));
+        case R.rev: return side ? vec((l) => input.rev?.[l] ?? 0) : vec(() => 15);
         case R.x: return side ? vec((l) => input.y?.[l] ?? 0) : vec((l) => input.x?.[l] ?? 0);
         case R.ms: return vec(() => (side ? 0 : 15));
         case R.vpm: { if (!vpmReadable) fail("VPM read before its setup"); const row = input.vpm?.[vpmRead++] ?? fail("no attribute row left"); return vec((l) => row[l]!); }

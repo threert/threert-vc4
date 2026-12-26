@@ -8,7 +8,7 @@ export type Operand =
   | { k: "u"; key: string }
   | { k: "vary"; key: string }
   | { k: "r5" }
-  | { k: "x" } | { k: "y" } | { k: "vpm" };
+  | { k: "x" } | { k: "y" } | { k: "rev" } | { k: "vpm" };
 
 export interface Op {
   id: number;
@@ -153,7 +153,7 @@ class Builder {
     switch (n.op) {
       case "const": return { k: "c", word: n.word! };
       case "uniform": return { k: "u", key: n.key! };
-      case "x": case "y": {
+      case "x": case "y": case "rev": {
         const dst = this.reg();
         this.mov({ k: n.op }, dst);
         return { k: "v", v: dst };

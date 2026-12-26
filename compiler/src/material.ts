@@ -27,6 +27,9 @@ export interface Material {
   name: string;
   /** The words of one vertex. Each vertex program fetches those it reads. */
   attributes: string[];
+  /** The first word of each buffer the words come from; one buffer has all when
+   *  this is left out. */
+  streams?: number[];
   /** What it draws. The rasteriser puts varyings of its own before a line's
    *  (one) and a point's (two): `line.x`, `point.x`, `point.y`. */
   shape?: "triangles" | "lines" | "points";
@@ -35,7 +38,7 @@ export interface Material {
 }
 /** Runs of vertex words: the first one and how many. */
 export type Arrays = [first: number, count: number][];
-export interface CompiledMaterial { name: string; sized: boolean; fs: Compiled; vs: Compiled & { arrays: Arrays }; cs: Compiled & { arrays: Arrays } }
+export interface CompiledMaterial { name: string; sized: boolean; streams: number[]; fs: Compiled; vs: Compiled & { arrays: Arrays }; cs: Compiled & { arrays: Arrays } }
 export const OWN: Record<string, string[]> = { triangles: [], lines: ["line.x"], points: ["point.x", "point.y"] };
 
 /** Rows of the shaded vertex: XsYs, Zs, 1/Wc. The viewport's half size is in
@@ -64,7 +67,9 @@ export function compileMaterial(m: Material, options: Options = {}): CompiledMat
   }
   fs = { ...fs, varyings: fs.varyings.slice(own.length) };
   let sized = false;
-  const stage = (full: boolean): Compiled & { arrays: Arrays } => {
+  // The shader record holds eight arrays for both programs, which may share one.
+  const LIMIT = 7;
+  const stage = (full: boolean, others: Arrays = []): Compiled & { arrays: Arrays } => {
     const v = new Graph();
     const { clip, varyings, perspective, pointSize } = m.vertex(v);
     sized = !!pointSize;
@@ -75,15 +80,18 @@ export function compileMaterial(m: Material, options: Options = {}): CompiledMat
     rows.forEach(walk);
     const used = [...read].filter((n) => n.op === "attribute").map((n) => m.attributes.indexOf(n.key!)).sort((a, b) => a - b);
     if (!used.length) used.push(0);
-    const arrays: Arrays = [];
+    let arrays: Arrays = [];
     for (const word of used) {
       const last = arrays.at(-1);
-      if (last && last[0] + last[1] === word) last[1]++;
+      if (last && last[0] + last[1] === word && !m.streams?.includes(word)) last[1]++;
       else arrays.push([word, 1]);
     }
-    return { ...compile(vertex(v, { rows, attributes: used.map((n) => m.attributes[n]!) }), { trials: options.trials ?? 200 }), arrays };
+    if (arrays.length + others.length > LIMIT) arrays = others.filter(([first, count]) => used.some((w) => w >= first && w < first + count));
+    const fetched = arrays.flatMap(([first, count]) => Array.from({ length: count }, (_, n) => m.attributes[first + n]!));
+    return { ...compile(vertex(v, { rows, attributes: fetched }), { trials: options.trials ?? 200 }), arrays };
   };
-  return { name: m.name, fs, vs: stage(true), cs: stage(false), sized };
+  const vs = stage(true);
+  return { name: m.name, fs, vs, cs: stage(false, vs.arrays), sized, streams: m.streams ?? [0] };
 }
 function fail(text: string): never { throw new Error(text); }
 
@@ -121,10 +129,10 @@ export function bundle(materials: CompiledMaterial[]): Uint8Array {
   };
   const body: (() => void)[] = materials.map((m) => () => {
     text(m.name);
-    words.push(m.sized ? 1 : 0);
+    words.push(m.sized ? 1 : 0, m.streams.length, ...m.streams);
     [m.fs, m.vs, m.cs].forEach(program);
   });
-  words.push(0x42344356, 2, materials.length);
+  words.push(0x42344356, 3, materials.length);
   body.forEach((f) => f());
   const programs = words.splice(0);
   words.push(names.length);
