@@ -24,6 +24,9 @@ pub fn cross(a: Vec3, b: Vec3) -> Vec3 {
 }
 
 const LEVELS: usize = 7;
+/// Metres of a position's step, and between the origins of blocks.
+const UNITS: [f32; 3] = [1.0 / 500.0, 1.0 / 125.0, 1.0 / 32.0];
+const REGION: f32 = 64.0;
 /// Bytes of a vertex.
 const STRIDE: usize = 20;
 /// Materials from here on lie on the ground: road, flags, paving, water, land.
@@ -38,10 +41,7 @@ struct Level {
     faces: Range<usize>,
 }
 struct Piece {
-    origin: Vec3,
-    unit: f32,
     material: u32,
-    batch: u32,
     levels: Vec<Level>,
     low: Vec3,
     high: Vec3,
@@ -55,6 +55,8 @@ struct Options {
     /// Pixels, summed over a place's eyes, that make a triangle visible.
     seen: u32,
     eyes: usize,
+    /// Triangles a draw should have.
+    draw: usize,
 }
 /// What one place shows: (piece, level) and faces.
 type Shown = Vec<(usize, usize, Vec<u32>)>;
@@ -180,7 +182,7 @@ fn words(bytes: &[u8]) -> Vec<u32> {
     bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
 }
 
-fn load(bytes: &[u8]) -> (Scene, Range<usize>, Range<usize>) {
+fn load(bytes: &[u8]) -> (Scene, Range<usize>) {
     let s = sections(bytes);
     let rows = &bytes[s["vertices"].clone()];
     let faces = words(&bytes[s["faces"].clone()]);
@@ -204,14 +206,14 @@ fn load(bytes: &[u8]) -> (Scene, Range<usize>, Range<usize>) {
                 corners[c] = faces[c] + l.vertices.start as u32;
             }
         }
-        pieces.push(Piece { origin, unit, material: w[0], batch: w[1], levels, low: [0.0; 3], high: [0.0; 3] });
+        pieces.push(Piece { material: w[0], levels, low: [0.0; 3], high: [0.0; 3] });
     }
     let mut scene = Scene { pieces, errors: floats(&bytes[s["errors"].clone()]), positions, corners };
     let bounds: Vec<_> = scene.pieces.iter().map(|p| scene.bounds(p.levels[0].faces.clone().map(|f| f as u32))).collect();
     for (p, (low, high)) in scene.pieces.iter_mut().zip(bounds) {
         (p.low, p.high) = (low, high);
     }
-    (scene, s["vertices"].clone(), s["lamps"].clone())
+    (scene, s["vertices"].clone())
 }
 
 /// One frame of the walk.
@@ -242,7 +244,7 @@ impl Stand {
 fn main() {
     let mut args = std::env::args().skip(1);
     let dir = args.next().expect("sight <directory> [name=value ...]");
-    let mut o = Options { step: 1.0, price: [6.0, 12.0], seen: 2, eyes: 8 };
+    let mut o = Options { step: 1.0, price: [15.0, 60.0], seen: 2, eyes: 8, draw: 300 };
     let mut only = usize::MAX;
     for arg in args {
         let (name, value) = arg.split_once('=').expect("name=value");
@@ -253,13 +255,14 @@ fn main() {
             "mirror-price" => o.price[1] = n,
             "seen" => o.seen = n as u32,
             "eyes" => o.eyes = n as usize,
+            "draw" => o.draw = n as usize,
             "only" => only = n as usize,
             _ => panic!("no option {name}"),
         }
     }
     let start = std::time::Instant::now();
     let bytes = fs::read(format!("{dir}/pieces.bin")).unwrap();
-    let (scene, rows, lamps) = load(&bytes);
+    let (scene, rows) = load(&bytes);
     let gpu = Gpu::new(&scene.positions, &scene.corners);
     let (state, light) = (floats(&fs::read(format!("{dir}/tour.bin")).unwrap()), floats(&fs::read(format!("{dir}/light.bin")).unwrap()));
     let walk: Vec<Stand> = state
@@ -314,13 +317,13 @@ fn main() {
         shown.push((center, made));
     }
     println!("at most {} triangles in a view and {} in the mirror; {:.1} s", worst[0], worst[1], start.elapsed().as_secs_f32());
-    write(&format!("{dir}/scene.bin"), &scene, &bytes[rows], &bytes[lamps], &shown);
+    write(&format!("{dir}/scene.bin"), &scene, &bytes[rows], &shown, &o);
     println!("{:.1} s", start.elapsed().as_secs_f32());
 }
 
 /// Vertices that some place uses go into blocks of at most 65535; a place is a
 /// list of index ranges with their boxes.
-fn write(path: &str, scene: &Scene, rows: &[u8], lamps: &[u8], shown: &[(Vec3, [Shown; 2])]) {
+fn write(path: &str, scene: &Scene, rows: &[u8], shown: &[(Vec3, [Shown; 2])], o: &Options) {
     let mut used = vec![false; rows.len() / STRIDE];
     for (_, kinds) in shown {
         for (_, _, faces) in kinds.iter().flatten() {
@@ -331,18 +334,28 @@ fn write(path: &str, scene: &Scene, rows: &[u8], lamps: &[u8], shown: &[(Vec3, [
             }
         }
     }
+    // Pieces of one material and neighbourhood share a block, on one grid of
+    // positions for all, so few draws make a picture and no seams open.
     struct Block {
-        piece: usize,
-        low: Vec3,
-        high: Vec3,
+        key: (u32, usize, [i32; 2]),
+        origin: Vec3,
         from: usize,
         count: usize,
     }
+    let key = |p: &Piece| -> (u32, usize, [i32; 2]) {
+        let half = scale(sub(p.high, p.low), 0.5);
+        let grid = UNITS.iter().position(|u| half.iter().all(|h| *h < 32767.0 * u - REGION * 0.5)).expect("a piece larger than the city");
+        (p.material, grid, [0, 1].map(|k| ((p.low[k] + p.high[k]) * 0.5 / REGION).round() as i32))
+    };
+    let mut order: Vec<usize> = (0..scene.pieces.len()).collect();
+    order.sort_by_key(|&n| key(&scene.pieces[n]));
     let mut blocks: Vec<Block> = Vec::new();
     let mut vertices: Vec<u8> = Vec::new();
     let mut place = vec![0u16; used.len()];
     let mut block_of = HashMap::new();
-    for (n, p) in scene.pieces.iter().enumerate() {
+    for n in order {
+        let p = &scene.pieces[n];
+        let key = key(p);
         for (l, level) in p.levels.iter().enumerate() {
             if l > 0 && level.faces == p.levels[l - 1].faces {
                 if let Some(&b) = block_of.get(&(n, l - 1)) {
@@ -354,17 +367,20 @@ fn write(path: &str, scene: &Scene, rows: &[u8], lamps: &[u8], shown: &[(Vec3, [
             if mine.is_empty() {
                 continue;
             }
-            if blocks.last().is_none_or(|b| scene.pieces[b.piece].batch != p.batch || b.count + mine.len() > 65535) {
+            if blocks.last().is_none_or(|b| b.key != key || b.count + mine.len() > 65535) {
                 vertices.resize(vertices.len().next_multiple_of(16), 0);
-                blocks.push(Block { piece: n, low: p.low, high: p.high, from: vertices.len(), count: 0 });
+                blocks.push(Block { key, origin: [key.2[0] as f32 * REGION, key.2[1] as f32 * REGION, 96.0], from: vertices.len(), count: 0 });
             }
             let index = blocks.len() - 1;
             let b = &mut blocks[index];
-            (b.low, b.high) = (std::array::from_fn(|k| b.low[k].min(p.low[k])), std::array::from_fn(|k| b.high[k].max(p.high[k])));
             for v in mine {
                 place[v] = b.count as u16;
                 b.count += 1;
-                vertices.extend(&rows[v * STRIDE..(v + 1) * STRIDE]);
+                for k in 0..3 {
+                    let at = ((scene.positions[v * 3 + k] - b.origin[k]) / UNITS[key.1]).round();
+                    vertices.extend((at.clamp(-32767.0, 32767.0) as i16).to_le_bytes());
+                }
+                vertices.extend(&rows[v * STRIDE + 6..(v + 1) * STRIDE]);
             }
             block_of.insert((n, l), index);
         }
@@ -375,25 +391,24 @@ fn write(path: &str, scene: &Scene, rows: &[u8], lamps: &[u8], shown: &[(Vec3, [
         center.iter().for_each(|v| cells.extend(v.to_le_bytes()));
         for shown in kinds {
             let first = draws;
-            // Pieces of one block, going around the eye.
-            let around = |n: usize| {
-                let p = &scene.pieces[n];
-                ((p.low[1] + p.high[1]) * 0.5 - center[1]).atan2((p.low[0] + p.high[0]) * 0.5 - center[0])
-            };
-            let mut order: Vec<(usize, f32, &Vec<u32>)> = shown.iter().map(|(n, l, faces)| (block_of[&(*n, *l)], around(*n), faces)).collect();
+            // Pieces of one block, going around the eye, in draws of a few
+            // hundred triangles. Each draw starts with what is near.
+            let middle = |n: usize| sub(scale(add(scene.pieces[n].low, scene.pieces[n].high), 0.5), *center);
+            let mut order: Vec<(usize, f32, f32, &Vec<u32>)> = shown.iter().map(|(n, l, faces)| { let d = middle(*n); (block_of[&(*n, *l)], d[1].atan2(d[0]), dot(d, d), faces) }).collect();
             order.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
             let mut at = 0;
             while at < order.len() {
-                let (block, from, _) = order[at];
+                let (block, from, ..) = order[at];
                 let (mut end, mut faces) = (at, 0);
-                while end < order.len() && order[end].0 == block && (faces < 96 || order[end].1 - from < 0.3 && faces < 1500) {
-                    faces += order[end].2.len();
+                while end < order.len() && order[end].0 == block && (faces < o.draw || order[end].1 - from < 0.3 && faces < o.draw * 6) {
+                    faces += order[end].3.len();
                     end += 1;
                 }
-                let (low, high) = scene.bounds(order[at..end].iter().flat_map(|o| o.2.iter().copied()));
+                order[at..end].sort_by(|a, b| a.2.total_cmp(&b.2));
+                let (low, high) = scene.bounds(order[at..end].iter().flat_map(|o| o.3.iter().copied()));
                 scale(add(low, high), 0.5).iter().chain(&scale(sub(high, low), 0.5)).for_each(|v| entries.extend(v.to_le_bytes()));
                 [block as u32, index.len() as u32, faces as u32 * 3].iter().for_each(|v| entries.extend(v.to_le_bytes()));
-                for &f in order[at..end].iter().flat_map(|o| o.2) {
+                for &f in order[at..end].iter().flat_map(|o| o.3) {
                     (0..3).for_each(|k| index.extend(place[scene.corners[f as usize * 3 + k] as usize].to_le_bytes()));
                 }
                 draws += 1;
@@ -404,15 +419,13 @@ fn write(path: &str, scene: &Scene, rows: &[u8], lamps: &[u8], shown: &[(Vec3, [
     }
     let mut table = Vec::<u8>::new();
     for b in &blocks {
-        let p = &scene.pieces[b.piece];
-        let (center, half) = (scale(add(b.low, b.high), 0.5), scale(sub(b.high, b.low), 0.5));
-        center.iter().chain(&half).chain(&p.origin).chain([&p.unit]).for_each(|v| table.extend(v.to_le_bytes()));
-        [p.material, b.from as u32, b.count as u32].iter().for_each(|v| table.extend(v.to_le_bytes()));
+        b.origin.iter().chain([&UNITS[b.key.1]]).for_each(|v| table.extend(v.to_le_bytes()));
+        [b.key.0, b.from as u32, b.count as u32].iter().for_each(|v| table.extend(v.to_le_bytes()));
     }
     println!("{} blocks, {} draws for {} places", blocks.len(), draws, shown.len());
     let mut file = std::io::BufWriter::new(fs::File::create(path).unwrap());
     file.write_all(b"EDZ2").unwrap();
-    let sections: [(&str, &[u8]); 6] = [("batches", &table), ("cells", &cells), ("entries", &entries), ("lamps", lamps), ("index", &index), ("vertices", &vertices)];
+    let sections: [(&str, &[u8]); 5] = [("batches", &table), ("cells", &cells), ("entries", &entries), ("index", &index), ("vertices", &vertices)];
     file.write_all(&(sections.len() as u32).to_le_bytes()).unwrap();
     for (name, data) in sections {
         let mut head = [0u8; 24];

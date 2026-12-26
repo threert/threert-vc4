@@ -92,15 +92,11 @@ impl Camera {
 }
 
 struct Batch {
-    center: Vec3,
-    half: Vec3,
     origin: Vec3,
     unit: f32,
     material: usize,
     vertices: u32,
     last: u32,
-    /// The strongest lamps here: index and candela.
-    lamps: [(usize, f32); 3],
 }
 /// Triangles of one batch that a place shows, and the box around them.
 struct Entry {
@@ -121,7 +117,6 @@ struct Street {
     batches: Vec<Batch>,
     entries: Vec<Entry>,
     places: Vec<Place>,
-    lamps: Vec<[f32; 5]>,
 }
 
 fn words(bytes: &[u8]) -> Vec<u32> {
@@ -165,33 +160,12 @@ impl Street {
                 parts.insert(name, data);
             }
         }
-        let lamps: Vec<[f32; 5]> = floats(&parts["lamps"]).as_chunks::<5>().0.to_vec();
         let (vertices, index) = (placed["vertices"].bus, placed["index"].bus);
         let batches = parts["batches"]
-            .chunks_exact(52)
+            .chunks_exact(28)
             .map(|row| {
-                let f = floats(&row[..40]);
-                let w = words(&row[40..]);
-                let center = [f[0], f[1], f[2]];
-                let mut near: Vec<(usize, f32)> = lamps
-                    .iter()
-                    .enumerate()
-                    .map(|(n, l)| {
-                        let d = sub([l[0], l[1], l[2]], center);
-                        (n, l[4] / dot(d, d).max(0.5))
-                    })
-                    .collect();
-                near.sort_by(|a, b| b.1.total_cmp(&a.1));
-                Batch {
-                    center,
-                    half: [f[3], f[4], f[5]],
-                    origin: [f[6], f[7], f[8]],
-                    unit: f[9],
-                    material: w[0] as usize,
-                    vertices: vertices + w[1],
-                    last: w[2] - 1,
-                    lamps: std::array::from_fn(|n| (near[n].0, lamps[near[n].0][4])),
-                }
+                let (f, w) = (floats(&row[..16]), words(&row[16..]));
+                Batch { origin: [f[0], f[1], f[2]], unit: f[3], material: w[0] as usize, vertices: vertices + w[1], last: w[2] - 1 }
             })
             .collect();
         let entries = parts["entries"]
@@ -208,7 +182,7 @@ impl Street {
                 Place { center: [f[0], f[1], f[2]], shown: [0, 2].map(|k| w[k] as usize..(w[k] + w[k + 1]) as usize) }
             })
             .collect();
-        Ok(Self { batches, entries, places, lamps })
+        Ok(Self { batches, entries, places })
     }
     fn place(&self, eye: Vec3) -> usize {
         let far = |p: &Place| dot(sub(p.center, eye), sub(p.center, eye));
@@ -281,7 +255,6 @@ struct Slots {
     unit: Option<usize>,
     offset: [Option<usize>; 3],
     clip: [Option<usize>; 16],
-    lamps: [[Option<usize>; 4]; 3],
     basin: [Option<usize>; 2],
 }
 
@@ -362,7 +335,6 @@ impl World {
             unit: slot("unit"),
             offset: ["x", "y", "z"].map(|c| slot(&format!("offset.{c}"))),
             clip: std::array::from_fn(|n| slot(&format!("clip.{}{}", n / 4, n % 4))),
-            lamps: std::array::from_fn(|n| ["x", "y", "z", "w"].map(|c| slot(&format!("lamp{n}.{c}")))),
             basin: ["x", "y"].map(|c| slot(&format!("basinOrigin.{c}"))),
         };
         let near = NAMES.map(|n| bundle.material(n));
@@ -427,7 +399,7 @@ impl World {
             self.set(name, *value);
         }
     }
-    fn batch(&mut self, cam: &Camera, origin: Vec3, unit: f32, lamps: &[(usize, f32); 3], turn: f32) {
+    fn batch(&mut self, cam: &Camera, origin: Vec3, unit: f32, turn: f32) {
         let v = &mut self.env.values;
         let mut put = |slot: Option<usize>, value: f32| {
             if let Some(n) = slot {
@@ -441,13 +413,6 @@ impl World {
         }
         for (slot, value) in self.slots.clip.iter().zip(cam.matrix(origin, unit, turn)) {
             put(*slot, value);
-        }
-        for (slots, &(n, cd)) in self.slots.lamps.iter().zip(lamps) {
-            let l = self.street.lamps[n];
-            for k in 0..3 {
-                put(slots[k], l[k] - cam.eye[k]);
-            }
-            put(slots[3], cd);
         }
         for k in 0..2 {
             put(self.slots.basin[k], origin[k] - BASIN[k]);
@@ -476,9 +441,9 @@ impl World {
         for &(_, n) in &draws {
             let e = &self.street.entries[n];
             let b = &self.street.batches[e.batch];
-            let (origin, unit, material, lamps) = (b.origin, b.unit, b.material, b.lamps);
+            let (origin, unit, material) = (b.origin, b.unit, b.material);
             let mesh = Mesh { vertices: b.vertices, indices: e.first, count: e.count, last: b.last };
-            self.batch(cam, origin, unit, &lamps, o.turn);
+            self.batch(cam, origin, unit, o.turn);
             pass.draw_with(&mut frame.arena, &self.bundle.materials[table[material]], streams[material], &self.env, &mesh)?;
         }
         self.draws[which] = draws;

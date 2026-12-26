@@ -24,13 +24,6 @@ def cross(a, b):
     return np.stack([a[:, 1] * b[:, 2] - a[:, 2] * b[:, 1], a[:, 2] * b[:, 0] - a[:, 0] * b[:, 2], a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]], 1)
 
 
-def octahedral(n):
-    n = n / np.maximum(np.abs(n).sum(1, keepdims=True), 1e-9)
-    xy = n[:, :2]
-    fold = (1 - np.abs(xy[:, ::-1])) * np.where(xy >= 0, 1, -1)
-    return np.where(n[:, 2:] < 0, fold, xy)
-
-
 def simplify(faces, position, light, weights, error, lock):
     """meshopt_simplifyWithAttributes: the package's own wrapper of this one
     declares no argument types."""

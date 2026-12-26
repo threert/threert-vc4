@@ -4,7 +4,8 @@ Reads the survey that EdinburghRT's Vita cook made (`out/vita` of that
 checkout: batches and light transport) and writes `out/edinburgh/pieces.bin`,
 from which `sight` makes `scene.bin`, plus each texture's levels as raw RGBA for
 `vc4rt etc1`. Light goes back from the Vita's display curve to linear values,
-stored as square roots. Vertices gain a normal and an emission.
+stored as square roots. Vertices gain the direction of the lamps' light and an
+emission.
 
     uv run --with numpy --with scipy --with pillow --with meshoptimizer python cook.py <EdinburghRT checkout>
 """
@@ -20,7 +21,7 @@ from PIL import Image
 from scipy.spatial import cKDTree
 
 import lods
-from lods import ERRORS, octahedral
+from lods import ERRORS
 
 ROOT = Path(sys.argv[1]).resolve()
 VITA = ROOT / "out/vita"
@@ -63,6 +64,9 @@ def flux_curve():
 
 CURVES = [np.rint(np.sqrt(np.minimum(display_curve(plain), 1)) * 255).astype("u1") for plain in (False, True)]
 LAMPS, FLUX = lamp_curve(), flux_curve()
+# x, y, z, range and candela; the first ones hang in the arcade.
+STREET_LAMPS = np.frombuffer(asset("light"), "<f4", 16 * 5, 28).reshape(16, 5).astype("f8")
+ARCADE = 3
 
 
 def emitters():
@@ -107,11 +111,28 @@ def frames(p, uv, faces):
 DIRECTION = np.zeros((len(MATERIALS), 2, 2))
 
 
-def convert(raw, faces, unit, material, glow=None):
-    """16-byte Vita vertices to the 20-byte format of `layout.ts`."""
+def lamp_vectors(p, normal, material, arcade):
+    """Direction to the lamps that shine on each vertex, in the frame of its
+    texture: a flat normal gives the baked irradiance back, so the vector is
+    divided by its own cosine."""
+    n = normal / np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-9)
+    total = n * 1e-4
+    for k, (*at, _, candela) in enumerate(STREET_LAMPS):
+        d = np.array(at) - p
+        w = candela / (0.05 + (d * d).sum(1)) ** 1.5 * ((d * n).sum(1) > 0) * (arcade == (k < ARCADE))
+        total = total + d * w[:, None]
+    total /= np.linalg.norm(total, axis=1, keepdims=True)
+    wall = np.abs(n[:, 2]) < 0.7
+    along = np.where(wall[:, None], np.stack([-n[:, 1], n[:, 0], np.zeros(len(n))], 1), [1.0, 0, 0])
+    along /= np.linalg.norm(along, axis=1, keepdims=True)
+    local = np.stack([(total * along).sum(1), (total * lods.cross(n, along)).sum(1), (total * n).sum(1)], 1)
+    return local / np.maximum(local[:, 2:], 0.3)
+
+
+def convert(raw, faces, unit, origin, material, glow=None):
+    """16-byte Vita vertices to the 20-byte format of `street` in materials.ts."""
     raw = raw.reshape(-1, 16)
-    pos = raw[:, :6].copy().view("<i2")
-    p = pos.astype("f8") * unit
+    p = raw[:, :6].copy().view("<i2").astype("f8") * unit
     uv = raw[:, 8:12].copy().view("<f2").astype("f8")
     normal, t, b = frames(p, uv, faces)
     # The street shows both sides of a face; the outside of a house is lit.
@@ -123,12 +144,30 @@ def convert(raw, faces, unit, material, glow=None):
         DIRECTION[material, w] += [along[(wall == w) & (along > 0)].sum(), -along[(wall == w) & (along < 0)].sum()]
     out = np.zeros((len(p), 20), "u1")
     out[:, :6] = raw[:, :6]
-    out[:, 6:8] = np.rint(octahedral(normal) * 127.5 + 127.5).clip(0, 255)
-    out[:, 8:12] = raw[:, 8:12]
     out[:, 12:15] = CURVES[material == 0][raw[:, 12:15]]
     out[:, 15] = LAMPS[raw[:, 15]]
     out[:, 16:18] = FLUX[raw[:, 6:8]]
-    out[:, 18] = np.where(side, 255, 0)
+    v = lamp_vectors(p + origin, normal, material, raw[:, 15] < 128)
+    if material in (0, 7, 8):
+        # No normal map: the cosine goes into the irradiance.
+        share = np.sqrt(v[:, 2].clip(0, 1))
+        out[:, 15] = np.rint(128 + (out[:, 15] - 128.0) * share)
+    elif material >= 9:
+        # The ground's texture runs along +x on every slab, turned over where
+        # it ran the other way. Water and land take theirs from the position.
+        if material < 12:
+            uv[side, 0] *= -1
+    else:
+        v[side, 0] *= -1
+    if material not in (0, 7, 8):
+        out[:, 6:8] = np.rint(127.5 + v[:, :2] / 3.4 * 127.5).clip(0, 255)
+        out[:, 18] = np.rint(v[:, 2].clip(0, 1) * 255)
+    if material >= 9:
+        # Sides of slabs mirror nothing.
+        up = np.abs(normal[:, 2]) / np.maximum(np.linalg.norm(normal, axis=1), 1e-9)
+        x = ((up - 0.77) / 0.195).clip(0, 1)
+        out[:, 19] = np.rint(x * x * (3 - 2 * x) * 255)
+    out[:, 8:12] = uv.astype("<f2").view("u1").reshape(-1, 4)
     if glow is not None:
         colour, strength = glow
         lit = strength > 0
@@ -160,16 +199,16 @@ def scene():
                 colour[faces[hit, k]] = colours[near[hit]]
                 strength[faces[hit, k]] = strengths[near[hit]]
             glow = (colour, strength)
-        rows = convert(data[start:end], faces, float(b["unit"]), int(b["material"]), glow)
+        rows = convert(data[start:end], faces, float(b["unit"]), b["origin"].astype("f8"), int(b["material"]), glow)
         jobs.append((rows, faces.astype("i8"), float(b["unit"]), int(b["material"]), PIECE))
         places.append((*b["origin"], b["unit"], b["material"]))
     # The land under the setts, and the rooms behind windows.
     ground = asset("ground")
     at = 4
-    for material, key in ((11, 13), (0, 0)):
+    for key in (13, 0):
         v, i = struct.unpack_from("<II", ground, at)
         faces = np.frombuffer(ground, "<u2", i, at + 8 + v * 16).reshape(-1, 3)
-        rows = convert(np.frombuffer(ground, "u1", v * 16, at + 8), faces, 1 / 128, material)
+        rows = convert(np.frombuffer(ground, "u1", v * 16, at + 8), faces, 1 / 128, np.array([0.0, 320.0, 86.0]), 12 if key else 0)
         p = rows[:, :6].copy().view("<i2")[faces].astype("f8")
         if key:
             # Land faces up.
@@ -201,8 +240,7 @@ def scene():
                 row += last[1]
             table.append(struct.pack(f"<4fII{len(row)}I", *place, batch, *row))
     print(len(table), "pieces; triangles by level", dict(zip(ERRORS, totals.tolist())), "vertices", at_v)
-    lamps = np.frombuffer(asset("light"), "<f4", 16 * 5, 28)
-    sections = {"errors": np.array(ERRORS, "<f4"), "pieces": b"".join(table), "lamps": lamps, "faces": np.concatenate(triangles), "vertices": np.concatenate(vertices)}
+    sections = {"errors": np.array(ERRORS, "<f4"), "pieces": b"".join(table), "faces": np.concatenate(triangles), "vertices": np.concatenate(vertices)}
     with open(OUT / "pieces.bin", "wb") as file:
         file.write(struct.pack("<4sI", b"EDP1", len(sections)))
         for name, data in sections.items():
