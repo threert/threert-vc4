@@ -4,7 +4,7 @@ use super::scene::{self, Draw, Geometry, Image, Program, Scene, Sky, Usage, WORD
 use crate::{
     bundle::Bundle,
     gpu::{self, Arena, Env, List, Mesh, Pass, Shape, Target, Tiles},
-    mem::{Firmware, Mapped, Mapping},
+    mem::{Heap, Mapped},
     texture::{self, Format, Sampler, Texture},
 };
 use std::{collections::HashMap, io};
@@ -12,6 +12,8 @@ use std::{collections::HashMap, io};
 const MIRROR: [u32; 2] = [384, 640];
 /// What is bright, and its glow.
 const GLOW: [u32; 2] = [96, 160];
+/// Texels of the sun's shadow map across.
+const SHADOW: u32 = 1024;
 
 type Rows = [[f32; 4]; 4];
 fn rows(columns: &[f32]) -> Rows {
@@ -44,6 +46,8 @@ const VALUES: &[(&str, usize)] = &[
     ("sunDirection", 3), ("sunColor", 3), ("point0", 4), ("point1", 4), ("point2", 4), ("pointColor0", 3), ("pointColor1", 3), ("pointColor2", 3), ("skyLight", 3), ("groundLight", 3),
     ("fogColor", 3), ("fogDensity", 1), ("floorShare", 1), ("zenith", 3), ("horizon", 3), ("ground", 3), ("skySun", 3), ("skySunColor", 3), ("rayX", 3), ("rayY", 3), ("rayZ", 3),
     ("pointPixels", 1), ("pointReach", 1), ("ahead", 3), ("threshold", 1), ("glowIntensity", 1), ("blurStep", 2), ("extractStep", 2), ("sourceScale", 2), ("depthA", 1), ("depthB", 1),
+    ("facing.scale", 1), ("facing.offset", 1), ("instanceIndex", 1), ("screen.width", 1), ("screen.height", 1), ("screen.ux", 1), ("screen.uy", 1), ("screen.u", 1), ("screen.vx", 1), ("screen.vy", 1), ("screen.v", 1),
+    ("shadowX", 3), ("shadowX0", 1), ("shadowY", 3), ("shadowY0", 1), ("shadowZ", 3), ("shadowZ0", 1), ("shadowOffset", 1), ("shadowTexel", 1),
 ];
 impl Slots {
     fn new(bundle: &Bundle) -> Self {
@@ -51,7 +55,7 @@ impl Slots {
             .iter()
             .map(|&(name, size)| (name, (0..size).map(|n| bundle.name(&if size == 1 { name.to_string() } else { format!("{name}.{}", ["x", "y", "z", "w"][n]) })).collect()))
             .collect();
-        for (name, height, width) in [("clip", 4, 4), ("world", 3, 4), ("normal", 3, 3)] {
+        for (name, height, width) in [("clip", 4, 4), ("world", 3, 4), ("normal", 3, 3), ("view", 3, 4), ("instance", 3, 4), ("instanceNormal", 3, 3), ("object", 3, 4), ("objectClip", 4, 4)] {
             slots.insert(name, (0..height * width).map(|n| bundle.name(&format!("{name}.{}{}", n / width, n % width))).collect());
         }
         Self(slots)
@@ -69,10 +73,12 @@ impl Slots {
 pub struct Slot {
     pub arena: Arena,
     tiles: [Tiles; 3],
+    /// For the shadow map; made with it.
+    shadow: Option<Tiles>,
 }
 impl Slot {
-    pub fn new(heap: &mut Firmware) -> io::Result<Self> {
-        Ok(Self { arena: Arena::new(heap, 5 << 20)?, tiles: [Tiles::new(heap, 4 << 20)?, Tiles::new(heap, 1 << 20)?, Tiles::new(heap, 1 << 16)?] })
+    pub fn new(heap: &mut Heap) -> io::Result<Self> {
+        Ok(Self { arena: Arena::new(heap, 5 << 20)?, tiles: [Tiles::new(heap, 4 << 20)?, Tiles::new(heap, 1 << 20)?, Tiles::new(heap, 1 << 16)?], shadow: None })
     }
 }
 
@@ -92,16 +98,22 @@ pub struct Renderer {
     quad: Mesh,
     mirror: u32,
     glow: [u32; 3],
-    names: [Option<usize>; 8],
+    names: [Option<usize>; 9],
+    /// Slots of the numbers and textures that nodes read.
+    values: Vec<Option<usize>>,
+    own: [Option<usize>; 8],
+    /// Edges of the triangles, for wireframes.
+    wires: HashMap<usize, (u32, Vec<Mesh>)>,
+    shadow: Option<u32>,
     pub draws: usize,
     pub triangles: usize,
     pub missing: Vec<String>,
 }
 /// Samplers of `materials.ts`: the four maps, then these.
-const SAMPLERS: [&str; 8] = ["map", "surface", "glowmap", "slopes", "environment", "mirror", "source", "glow"];
+const SAMPLERS: [&str; 9] = ["map", "surface", "glowmap", "slopes", "environment", "mirror", "source", "glow", "shadow"];
 
 impl Renderer {
-    pub fn new(dir: &str, heap: &mut Firmware) -> io::Result<Self> {
+    pub fn new(dir: &str, heap: &mut Heap) -> io::Result<Self> {
         let bundle = Bundle::load(&std::fs::read(format!("{dir}/programs.qpu"))?, heap)?;
         // A triangle over the whole target: position, texture coordinates.
         let corners = [[-1.0f32, 1.0, 0.0, 0.0, 0.0], [-1.0, -3.0, 0.0, 0.0, 2.0], [3.0, 1.0, 0.0, 2.0, 0.0]];
@@ -116,7 +128,10 @@ impl Renderer {
         let env = Env::new(&bundle);
         let slots = Slots::new(&bundle);
         let names = SAMPLERS.map(|name| bundle.name(name));
-        let mut made = Self { bundle, env, slots, dir: dir.into(), programs: HashMap::new(), meshes: HashMap::new(), moved: HashMap::new(), maps: HashMap::new(), sky: None, quad, mirror, glow, names, draws: 0, triangles: 0, missing: Vec::new() };
+        let numbers = bundle.names.iter().filter_map(|n| n.strip_prefix("node.")?.parse::<usize>().ok()).max().map_or(0, |n| n + 1);
+        let values = (0..numbers).map(|n| bundle.name(&format!("node.{n}"))).collect();
+        let own = std::array::from_fn(|n| bundle.name(&format!("node.map{n}")));
+        let mut made = Self { values, own, wires: HashMap::new(), shadow: None, bundle, env, slots, dir: dir.into(), programs: HashMap::new(), meshes: HashMap::new(), moved: HashMap::new(), maps: HashMap::new(), sky: None, quad, mirror, glow, names, draws: 0, triangles: 0, missing: Vec::new() };
         made.sampler(5, texture::config(Format::Rgba8888, MIRROR, 1, mirror, Sampler { wrap: [1, 1], ..Default::default() }));
         Ok(made)
     }
@@ -139,7 +154,7 @@ impl Renderer {
             found
         })
     }
-    fn map(&mut self, scene: &Scene, heap: &mut Firmware, id: usize, usage: Usage) -> io::Result<[u32; 3]> {
+    fn map(&mut self, scene: &Scene, heap: &mut Heap, id: usize, usage: Usage) -> io::Result<[u32; 3]> {
         if let Some(&config) = self.maps.get(&(id, usage)) {
             return Ok(config);
         }
@@ -162,7 +177,7 @@ impl Renderer {
     }
     /// What shines on a scene without an environment map: the sky's gradient,
     /// with the soft boxes of a studio, so metal has something to show.
-    fn studio(&mut self, sky: &Sky, heap: &mut Firmware) -> io::Result<[u32; 3]> {
+    fn studio(&mut self, sky: &Sky, heap: &mut Heap) -> io::Result<[u32; 3]> {
         if let Some((known, config)) = &self.sky {
             if known == sky {
                 return Ok(*config);
@@ -177,7 +192,7 @@ impl Renderer {
         Ok(config)
     }
     /// The geometry's meshes, copied to the GPU's memory if they are not there.
-    fn meshes(&mut self, scene: &Scene, heap: &mut Firmware, arena: &mut Arena, id: usize) -> io::Result<Vec<Mesh>> {
+    fn meshes(&mut self, scene: &Scene, heap: &mut Heap, arena: &mut Arena, id: usize) -> io::Result<Vec<Mesh>> {
         let Some(Some(g)) = scene.geometries.get(id) else { return Ok(Vec::new()) };
         if g.dynamic {
             if let Some((frame, mesh)) = self.moved.get(&id) {
@@ -186,6 +201,7 @@ impl Renderer {
                 }
             }
             let mesh = part(&g.words, &g.indices, |bytes| arena.write(bytes, 16))?;
+            // The front list may read what the mirror's list has put there.
             self.moved.insert(id, (scene.count, mesh));
             return Ok(vec![mesh]);
         }
@@ -202,18 +218,49 @@ impl Renderer {
         Ok(meshes)
     }
 
+    /// The geometry's meshes with an index for each end of its triangles' edges.
+    fn wires(&mut self, scene: &Scene, heap: &mut Heap, arena: &mut Arena, id: usize) -> io::Result<Vec<Mesh>> {
+        let mut meshes = self.meshes(scene, heap, arena, id)?;
+        let Some(Some(g)) = scene.geometries.get(id) else { return Ok(meshes) };
+        if let Some((version, wires)) = self.wires.get(&id) {
+            if *version == g.version && !g.dynamic {
+                return Ok(wires.clone());
+            }
+        }
+        for (mesh, (words, indices)) in meshes.iter_mut().zip(std::iter::once((&g.words, &g.indices)).chain(g.parts.iter().map(|(w, i)| (w, i)))) {
+            let all: Vec<u16> = if indices.is_empty() { (0..(words.len() / WORDS) as u16).collect() } else { indices.clone() };
+            let edges: Vec<u8> = all.chunks_exact(3).flat_map(|t| [t[0], t[1], t[1], t[2], t[2], t[0]]).flat_map(u16::to_le_bytes).collect();
+            mesh.indices = if g.dynamic { arena.write(&edges, 16)? } else { heap.upload(&edges, 16)?.bus };
+            (mesh.count, mesh.shape) = (edges.len() as u32 / 2, Shape::Lines);
+        }
+        self.wires.insert(id, (g.version, meshes.clone()));
+        Ok(meshes)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn draw(&mut self, scene: &Scene, heap: &mut Firmware, arena: &mut Arena, pass: &mut Pass, d: &Draw, program: Program, view: &Rows, flip: Option<f32>) -> io::Result<()> {
+    fn draw(&mut self, scene: &Scene, heap: &mut Heap, arena: &mut Arena, pass: &mut Pass, d: &Draw, program: Program, view: &Rows, flip: Option<f32>) -> io::Result<()> {
         let Some(material) = self.program(program) else { return Ok(()) };
         let Some(Some(g)) = scene.geometries.get(d.geometry) else { return Ok(()) };
-        let mut meshes = self.meshes(scene, heap, arena, d.geometry)?;
+        let wire = program.0 & Program::WIRE != 0;
+        let mut meshes = if wire { self.wires(scene, heap, arena, d.geometry)? } else { self.meshes(scene, heap, arena, d.geometry)? };
+        for (n, id, usage) in d.nodes.textures() {
+            let config = self.map(scene, heap, id, usage)?;
+            if let Some(slot) = self.own[n] {
+                self.env.textures[slot] = config;
+            }
+        }
+        for (slot, value) in self.values.iter().zip(&scene.frame.values[d.nodes.values[0]..][..d.nodes.values[1]]) {
+            if let Some(slot) = slot {
+                self.env.values[*slot] = value.to_bits();
+            }
+        }
         for (n, usage) in [Usage::Colour, Usage::Surface, Usage::Colour, Usage::Normal].into_iter().enumerate() {
             if d.maps[n] != 0 {
                 let config = self.map(scene, heap, d.maps[n], usage)?;
                 self.sampler(n, config);
             }
         }
-        for mesh in &mut meshes {
+        for mesh in meshes.iter_mut().filter(|_| !wire) {
             mesh.shape = [Shape::Triangles, Shape::Points, Shape::Lines, if d.flags & scene::LOOP != 0 { Shape::LineLoop } else { Shape::LineStrip }][d.shape as usize];
         }
         self.put("emissive", &d.emissive);
@@ -227,25 +274,42 @@ impl Renderer {
         self.put("pointPixels", &[d.point[0]]);
         // Sizes are for a picture 1080 pixels high.
         self.put("pointReach", &[d.point[1] * pass.target.size[0].min(pass.target.size[1]) as f32 / 1080.0]);
-        let one = [(d.model, [1.0; 3])];
+        let still: [f32; 16] = std::array::from_fn(|n| (n % 5 == 0) as u32 as f32);
+        let one = [(still, [1.0; 3])];
+        let object = rows(&d.model);
         let all = if d.instances[1] > 0 { &scene.frame.instances[d.instances[0]..d.instances[0] + d.instances[1]] } else { &one[..] };
         // From the front, so the early depth test spares the pixels behind.
-        let mut order: Vec<(f32, &([f32; 16], [f32; 3]))> = all.iter().map(|i| (dot3(&view[3], &[i.0[12], i.0[13], i.0[14], 1.0]), i)).collect();
+        let toward = mul(view, &object)[3];
+        let mut order: Vec<(f32, usize, &([f32; 16], [f32; 3]))> = all.iter().enumerate().map(|(n, i)| (dot3(&toward, &[i.0[12], i.0[13], i.0[14], 1.0]), n, i)).collect();
         if d.flags & scene::TRANSPARENT == 0 {
             order.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
-        for (_, (model, tint)) in order {
-            let mut world = rows(model);
-            if let Some(height) = flip {
-                world[1] = world[1].map(|v| -v);
-                world[1][3] += 2.0 * height;
-            }
+        let mut object = object;
+        if let Some(height) = flip {
+            object[1] = object[1].map(|v| -v);
+            object[1][3] += 2.0 * height;
+        }
+        if d.nodes.digest != 0 && d.instances[1] > 0 {
+            self.put("object", object[..3].as_flattened());
+            self.put("objectClip", mul(view, &object).as_flattened());
+        }
+        for (_, n, (model, tint)) in order {
+            let instance = rows(model);
+            let world = if d.instances[1] > 0 { mul(&object, &instance) } else { object };
             let clip = mul(view, &world);
-            if outside(&clip, g) {
+            if d.flags & scene::UNCULLED == 0 && outside(&clip, g) {
                 continue;
             }
             let (normal, sign) = normals(&world);
-            let side = if d.flags & scene::DOUBLE_SIDED != 0 || d.shape != 0 {
+            // The reverse side in the hardware's terms is three's front.
+            self.put("facing.scale", &[2.0 * sign]);
+            self.put("facing.offset", &[-sign]);
+            if d.nodes.digest != 0 {
+                self.put("instanceIndex", &[n as f32]);
+                self.put("instance", instance[..3].as_flattened());
+                self.put("instanceNormal", normals(&instance).0.as_flattened());
+            }
+            let side = if d.flags & scene::DOUBLE_SIDED != 0 || d.shape != 0 || wire {
                 gpu::FRONT | gpu::BACK
             } else if (d.flags & scene::BACK_SIDE != 0) == (sign > 0.0) {
                 gpu::FRONT
@@ -272,16 +336,15 @@ impl Renderer {
     }
     /// Draws the triangle over the whole target.
     fn cover(&mut self, arena: &mut Arena, pass: &mut Pass, program: u32, config: u32) -> io::Result<()> {
-        let Some(material) = self.program(Program(program)) else { return Ok(()) };
+        let Some(material) = self.program(Program(program, 0)) else { return Ok(()) };
         pass.config(gpu::FRONT | gpu::BACK | config);
         pass.draw(arena, &self.bundle.materials[material], &self.env, &self.quad)
     }
     /// The lists of one frame, in the order they run. `turn` is 1 or -1 for a
     /// panel that lies on its side, 0 for one that stands.
-    pub fn frame(&mut self, scene: &Scene, heap: &mut Firmware, slot: &mut Slot, target: Target, turn: f32) -> io::Result<Vec<[List; 2]>> {
+    pub fn frame(&mut self, scene: &Scene, heap: &mut Heap, slot: &mut Slot, target: Target, turn: f32) -> io::Result<Vec<[List; 2]>> {
         let f = &scene.frame;
-        // The heap outlives this frame and nothing replaces its mapping.
-        let map = unsafe { &*(&heap.map as *const Mapping) };
+        let map = &*heap.map.clone();
         slot.arena.reset();
         let camera = &f.camera;
         let mut view = rows(&camera[..16]);
@@ -304,6 +367,12 @@ impl Renderer {
         self.put("rayX", &x);
         self.put("rayY", &y);
         self.put("rayZ", &camera[25..28]);
+        // Right, up and back are the rows of the view's rotation.
+        let axis = |at: usize, by: f32| -> [f32; 4] {
+            let v: [f32; 3] = std::array::from_fn(|k| camera[at + k] * by);
+            [v[0], v[1], v[2], -(0..3).map(|k| v[k] * camera[16 + k]).sum::<f32>()]
+        };
+        self.put("view", [axis(19, 1.0), axis(22, 1.0), axis(25, -1.0)].as_flattened());
         let l = &f.lights;
         self.put("sunDirection", &l[..3]);
         self.put("sunColor", &l[3..6]);
@@ -337,10 +406,53 @@ impl Renderer {
         let clear = u32::from_le_bytes([f.clear[0], f.clear[1], f.clear[2], 1.0].map(|c| (c.max(0.0).sqrt().min(1.0) * 255.0) as u8));
         let sky = |me: &mut Self, arena: &mut Arena, pass: &mut Pass| if f.sky.on { me.cover(arena, pass, Program::SKY, gpu::LESS_EQUAL | gpu::EARLY_Z) } else { Ok(()) };
         let set = |me: &mut Self, t: &Target| {
-            for (name, n) in [("screen.invX", 0), ("screen.invY", 1)] {
-                me.env.set(&me.bundle, name, 1.0 / t.size[n] as f32);
+            let [w, h] = t.size.map(|n| 1.0 / n as f32);
+            me.env.set(&me.bundle, "screen.invX", w);
+            me.env.set(&me.bundle, "screen.invY", h);
+            // From a pixel of the target to the upright picture's 0..1.
+            let (u, v, size) = if turn == 0.0 { ([w, 0.0, 0.0], [0.0, h, 0.0], t.size) } else if turn > 0.0 { ([0.0, h, 0.0], [-w, 0.0, 1.0], [t.size[1], t.size[0]]) } else { ([0.0, -h, 1.0], [w, 0.0, 0.0], [t.size[1], t.size[0]]) };
+            for (names, values) in [(["screen.ux", "screen.uy", "screen.u"], u), (["screen.vx", "screen.vy", "screen.v"], v)] {
+                names.iter().zip(values).for_each(|(name, value)| me.put(name, &[value]));
             }
+            me.put("screen.width", &[size[0] as f32]);
+            me.put("screen.height", &[size[1] as f32]);
         };
+        if let Some(p) = &f.shadow {
+            let bus = match self.shadow {
+                Some(bus) => bus,
+                None => {
+                    let bus = heap.alloc((SHADOW * SHADOW * 4) as usize, 4096)?.bus;
+                    self.sampler(8, texture::config(Format::Rgba8888, [SHADOW; 2], 1, bus, Sampler { wrap: [1, 1], nearest: true, ..Default::default() }));
+                    *self.shadow.insert(bus)
+                }
+            };
+            let light = rows(&p[..16]);
+            // To the map's texels, first row up, and the depth in 0..1.
+            let texel = p[16] / SHADOW as f32;
+            let along = dot3(&light[2], &light[2]).sqrt();
+            for (row, by, name) in [(0, 0.5, ["shadowX", "shadowX0"]), (1, -0.5, ["shadowY", "shadowY0"]), (2, 0.5, ["shadowZ", "shadowZ0"])] {
+                self.put(name[0], &std::array::from_fn::<_, 3, _>(|k| light[row][k] * by));
+                self.put(name[1], &[light[row][3] * by + 0.5]);
+            }
+            self.put("shadowTexel", &[1.0 / SHADOW as f32]);
+            let t = Target { tiled: true, ..Target::new(bus, [SHADOW; 2]) };
+            if slot.shadow.is_none() {
+                slot.shadow = Some(Tiles::new(heap, 1 << 20)?);
+            }
+            let tiles = slot.shadow.as_ref().unwrap();
+            let mut pass = Pass::new(t, tiles);
+            // A border stays as far as it can be: outside the map the sun shines.
+            pass.clip([[1, SHADOW - 1]; 2]);
+            pass.view(&self.bundle, &mut self.env);
+            set(self, &t);
+            for d in scene.casters() {
+                self.draw(scene, heap, arena, &mut pass, d, scene.caster(d), &light, None)?;
+            }
+            lists.push(pass.finish(map, arena, tiles, u32::MAX)?);
+            // What is lit reads from a little above its surface.
+            self.put("shadowOffset", &[1.5 * texel]);
+            self.put("shadowZ0", &[light[2][3] * 0.5 + 0.5 - texel * along * 0.5]);
+        }
         if f.mirror.on {
             let t = Target { tiled: true, multisample: true, ..Target::new(self.mirror, MIRROR) };
             let mut pass = Pass::new(t, back);

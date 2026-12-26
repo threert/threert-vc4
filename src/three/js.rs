@@ -2,7 +2,7 @@
 //! bridge of ThreeRT's `ConsoleRenderer` (`console/js/bridge.ts`).
 use super::{
     compute::{marching_cubes, Stars},
-    scene::{hash, Draw, Geometry, Image, Scene, Sky, Usage},
+    scene::{hash, Draw, Geometry, Image, Nodes, Scene, Sky, Usage},
 };
 use crate::mem::Mapped;
 use rquickjs::{function::Opt, ArrayBuffer, ArrayBufferSource, CatchResultExt, Context, Ctx, Function, Object, Runtime, TypedArray, Value};
@@ -35,7 +35,7 @@ fn items<'a, T: Copy>(array: &'a TypedArray<'_, T>) -> &'a [T] {
     let (_, items, _) = unsafe { array.as_bytes().unwrap_or(&[]).align_to::<T>() };
     items
 }
-fn floats<'a>(array: &'a TypedArray<'_, f32>) -> &'a [f32] {
+pub fn floats<'a>(array: &'a TypedArray<'_, f32>) -> &'a [f32] {
     items(array)
 }
 
@@ -144,6 +144,7 @@ fn globals<'js>(ctx: &Ctx<'js>, dir: &str, keep: bool, shared: &Rc<RefCell<Share
         true
     });
     set!("disposeGeometry", |s, id: f64| if let Some(g) = s.scene.geometries.get_mut(id as usize) { *g = None });
+    let graphs = format!("{dir}/nodes");
     let dir = dir.to_string();
     set!("createTexture", |s, pixels: TypedArray<'js, u8>, width: f64, height: f64, repeat: bool, linear: bool| {
         let bytes = items(&pixels);
@@ -160,6 +161,8 @@ fn globals<'js>(ctx: &Ctx<'js>, dir: &str, keep: bool, shared: &Rc<RefCell<Share
         let f = &mut s.scene.frame;
         f.draws.clear();
         f.instances.clear();
+        f.values.clear();
+        f.next = Default::default();
         f.clear = [r, g, b, a].map(|v| v as f32);
     });
     set!("setSky", |s, on: bool, values: Opt<Numbers<'js>>| {
@@ -185,6 +188,7 @@ fn globals<'js>(ctx: &Ctx<'js>, dir: &str, keep: bool, shared: &Rc<RefCell<Share
         let id = |v: Opt<f64>| v.0.unwrap_or(0.0) as usize;
         let mut d = Draw { geometry: geometry as usize, maps: [map as usize, id(surface), id(glow), id(normal)], model: p[..16].try_into().unwrap(), flags: flags as u32, ..Default::default() };
         d.material(&p[16..]);
+        d.nodes = std::mem::take(&mut s.scene.frame.next);
         s.scene.frame.draws.push(d);
     });
     set!("drawInstanced", |s, geometry: f64, map: f64, matrices: Numbers<'js>, colours: Option<Numbers<'js>>, count: f64, p: Numbers<'js>, flags: f64| {
@@ -195,15 +199,36 @@ fn globals<'js>(ctx: &Ctx<'js>, dir: &str, keep: bool, shared: &Rc<RefCell<Share
             let colour = colours.and_then(|c| c.get(n * 3..n * 3 + 3)).map_or([1.0; 3], |c| c.try_into().unwrap());
             (m.try_into().unwrap(), colour)
         }));
-        let mut d = Draw { geometry: geometry as usize, maps: [map as usize, 0, 0, 0], flags: flags as u32, instances: [first, f.instances.len() - first], ..Default::default() };
-        d.material(floats(&p));
+        let mut d = Draw { geometry: geometry as usize, maps: [map as usize, 0, 0, 0], flags: flags as u32, instances: [first, f.instances.len() - first], nodes: std::mem::take(&mut f.next), ..Default::default() };
+        // The mesh's own place follows the material's numbers.
+        let p = floats(&p);
+        d.model = p.get(14..30).map_or(std::array::from_fn(|n| (n % 5 == 0) as u32 as f32), |m| m.try_into().unwrap());
+        d.material(p);
         f.draws.push(d);
     });
     set!("drawUnlit", |s, geometry: f64, shape: f64, p: Numbers<'js>, flags: f64| {
         let p = floats(&p);
         // A size that follows the distance comes as its pixels at distance 1.
         let point = if p[21] > 0.0 { [0.0, p[21]] } else { [p[20], 0.0] };
-        s.scene.frame.draws.push(Draw { geometry: geometry as usize, model: p[..16].try_into().unwrap(), colour: p[16..20].try_into().unwrap(), point, flags: flags as u32, shape: shape as u32, ..Default::default() });
+        let nodes = std::mem::take(&mut s.scene.frame.next);
+        s.scene.frame.draws.push(Draw { nodes, geometry: geometry as usize, model: p[..16].try_into().unwrap(), colour: p[16..20].try_into().unwrap(), point, flags: flags as u32, shape: shape as u32, ..Default::default() });
+    });
+    set!("setNodes", |s, digest: String, values: Numbers<'js>, textures: Numbers<'js>| {
+        let f = &mut s.scene.frame;
+        let (first, values) = (f.values.len(), floats(&values));
+        f.values.extend(values);
+        f.next = Nodes { digest: u32::from_str_radix(&digest, 16).unwrap_or(0), values: [first, values.len()], ..Default::default() };
+        for (map, pair) in f.next.maps.iter_mut().zip(floats(&textures).chunks_exact(2)) {
+            *map = (pair[0] as usize, pair[1] > 0.0);
+        }
+    });
+    set!("defineNodes", |_s, digest: String, graph: String| if keep {
+        std::fs::create_dir_all(&graphs).and_then(|()| std::fs::write(format!("{graphs}/{digest}.json"), graph)).unwrap();
+    });
+    set!("setShadow", |s, p: Opt<Numbers<'js>>| s.scene.frame.shadow = p.0.and_then(|p| floats(&p).try_into().ok()));
+    set!("setSkin", |s, id: f64, joints: TypedArray<'js, u16>, weights: Numbers<'js>| if let Some(Some(g)) = s.scene.geometries.get_mut(id as usize) { g.skin(items(&joints), floats(&weights)) });
+    set!("setBones", |s, id: f64, bones: Numbers<'js>, bind: Numbers<'js>| if let (Some(Some(g)), Some((bind, rest))) = (s.scene.geometries.get_mut(id as usize), floats(&bind).split_first_chunk()) {
+        g.pose(floats(&bones), bind, rest.try_into().unwrap());
     });
     set!("endFrame", |s| s.scene.count += 1);
     set!("spuMarchingCubes", |s, id: f64, n: f64, half: f64, iso: f64, _time: f64, mode: f64, balls: Numbers<'js>| {

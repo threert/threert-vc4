@@ -2,14 +2,16 @@
 //! `<dir>`; `vc4rt record <dir>` runs it on the build machine and writes down
 //! what the device will need.
 mod compute;
-mod js;
+pub mod js;
 mod scene;
 mod tables;
 mod view;
 
 use crate::{
-    bench::{write_ppm, Rig},
+    bench::{upright, write_ppm, Rig},
     gpu::{List, Target},
+    mem::Heap,
+    soft::{Soft, Work as Drawn},
     touch,
 };
 use js::Guest;
@@ -68,10 +70,65 @@ struct Options {
     control: Vec<(String, f32)>,
 }
 
+/// Reads one group of settings and hands the app those that are its own.
+fn options(group: &[String], guest: &Guest) -> Options {
+    let mut o = Options { seconds: 0.0, still: 0, turn: 1.0, multisample: true, pace: 0, control: Vec::new() };
+    for arg in group {
+        let (key, value) = arg.split_once('=').unwrap_or((arg, "1"));
+        let v: f32 = value.parse().unwrap_or(0.0);
+        match key {
+            "seconds" => o.seconds = v,
+            "still" => o.still = v as usize,
+            "landscape" => o.turn = v,
+            "msaa" => o.multisample = v > 0.0,
+            "pace" => o.pace = v as u32,
+            "soft" => {}
+            name => o.control.push((name.into(), v)),
+        }
+    }
+    let fields: Vec<String> = o.control.iter().map(|(k, v)| if ["bloom", "mirror", "hud", "autoRotate"].contains(&k.as_str()) { format!("\"{k}\":{}", *v > 0.0) } else { format!("\"{k}\":{v}") }).collect();
+    if !fields.is_empty() {
+        guest.shared.borrow_mut().control = Some(format!("{{{}}}", fields.join(",")));
+    }
+    o
+}
+
+/// The stills of `run` on a computer without the V3D block.
+fn soft(dir: &str, args: &[String]) -> io::Result<()> {
+    let mut heap = Heap::plain(200 << 20)?;
+    let mut renderer = Renderer::new(dir, &mut heap)?;
+    let guest = Guest::new(dir, false)?;
+    let mut slot = Slot::new(&mut heap)?;
+    let block = Soft::new(crate::mem::BUS_ALIAS);
+    let page = heap.alloc(720 * 1280 * 4, 4096)?;
+    for (n, group) in args.split(|a| a == "/").enumerate() {
+        let o = options(group, &guest);
+        let size = if o.turn != 0.0 { [720, 1280] } else { [1280, 720] };
+        let mut passes = Vec::new();
+        for _ in 0..o.still {
+            guest.frame(1.0 / 30.0, &[])?;
+            let target = Target { multisample: o.multisample, ..Target::new(page.bus, size) };
+            let lists = renderer.frame(&guest.shared.borrow().scene, &mut heap, &mut slot, target, o.turn)?;
+            passes = lists.into_iter().map(|list| block.run(&heap.map, list)).collect::<Vec<Drawn>>();
+        }
+        // Twelve QPUs at 300 MHz.
+        let ms: Vec<String> = passes.iter().map(|p| format!("{:.1}", (p.vertex_cycles + p.pixel_cycles) as f32 / 12.0 / 300e3)).collect();
+        println!("{n}: {} draws, {} triangles; QPU {} ms", renderer.draws, renderer.triangles, ms.join(" + "));
+        let ([w, h], rgb) = upright(&heap.map.bytes()[page.offset..], size[0] as usize, size, o.turn);
+        std::fs::write(format!("out/three-{n}.ppm"), [format!("P6\n{w} {h}\n255\n").into_bytes(), rgb].concat())?;
+    }
+    renderer.missing.iter().for_each(|name| println!("no program \"{name}\""));
+    Ok(())
+}
+
 /// `three <dir> [name=value]... [/ ...]`: each group of settings is one run.
+/// With `soft=1` first, `still=n` works without the V3D block.
 pub fn run(args: &[String]) -> io::Result<()> {
-    touch::catch_signals();
     let (dir, args) = args.split_first().ok_or_else(|| io::Error::other("three <dir>"))?;
+    if args.first().is_some_and(|a| a == "soft=1") {
+        return soft(dir, args);
+    }
+    touch::catch_signals();
     let mut rig = Rig::new(200 << 20)?;
     let start = Instant::now();
     let mut renderer = Renderer::new(dir, &mut rig.heap)?;
@@ -80,23 +137,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
     println!("programs {:.0} ms, script {:.0} ms", programs.as_secs_f32() * 1e3, (start.elapsed() - programs).as_secs_f32() * 1e3);
     let mut slots = [Slot::new(&mut rig.heap)?, Slot::new(&mut rig.heap)?, Slot::new(&mut rig.heap)?];
     for (n, group) in args.split(|a| a == "/").enumerate() {
-        let mut o = Options { seconds: 0.0, still: 0, turn: 1.0, multisample: true, pace: 0, control: Vec::new() };
-        for arg in group {
-            let (key, value) = arg.split_once('=').unwrap_or((arg, "1"));
-            let v: f32 = value.parse().unwrap_or(0.0);
-            match key {
-                "seconds" => o.seconds = v,
-                "still" => o.still = v as usize,
-                "landscape" => o.turn = v,
-                "msaa" => o.multisample = v > 0.0,
-                "pace" => o.pace = v as u32,
-                name => o.control.push((name.into(), v)),
-            }
-        }
-        let fields: Vec<String> = o.control.iter().map(|(k, v)| if ["bloom", "mirror", "hud", "autoRotate"].contains(&k.as_str()) { format!("\"{k}\":{}", *v > 0.0) } else { format!("\"{k}\":{v}") }).collect();
-        if !fields.is_empty() {
-            guest.shared.borrow_mut().control = Some(format!("{{{}}}", fields.join(",")));
-        }
+        let o = options(group, &guest);
         if o.still > 0 {
             still(&mut rig, &mut renderer, &guest, &mut slots[0], &o, n)?;
         }
@@ -150,7 +191,7 @@ fn play(rig: &mut Rig, renderer: &mut Renderer, guest: &Guest, slots: &mut [Slot
     let limit = Duration::from_millis(1500);
     let pace = o.pace;
     let step = panel.refresh().as_secs_f32() * pace.max(1) as f32;
-    let mut fingers = touch::Fingers::open(panel.size, o.turn);
+    let mut fingers = touch::Fingers::open(o.turn);
     let start = Instant::now();
     let counter = std::sync::atomic::AtomicUsize::new(0);
     let late = &counter;

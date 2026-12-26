@@ -1,22 +1,20 @@
 //! Memory the V3D block reads and writes.
 //!
-//! The V3D block has no MMU: control lists hold bus addresses. Two kinds of
-//! memory are used, both contiguous:
-//! - `Firmware`: the VideoCore firmware's own heap, allocated over the mailbox
-//!   (`/dev/vcio`). On this board it has 235 MiB that nothing uses. Linux does
-//!   not manage it, and `/dev/mem` maps it uncached.
-//! - KMS dumb buffers (`kms.rs`), which come from Linux's 64 MiB CMA region.
+//! The V3D block has no MMU: control lists hold bus addresses. The memory comes
+//! from the firmware's heap when that has room: M5Stack's system leaves it
+//! 256 MB, of which 235 are free, and Linux does not see them. A system with
+//! `gpu_mem=64` has them in Linux's CMA region instead, and this program takes
+//! pieces of that through the display driver's dumb buffers.
 use std::{
     fs::{self, File, OpenOptions},
     io,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    sync::Arc,
 };
 
 /// The bus alias that bypasses the VPU's L2 cache. The kernel's vc4 driver
 /// gives V3D addresses in the same alias.
 pub const BUS_ALIAS: u32 = 0xc000_0000;
-/// Handles of a run that died, for the next one to free.
-const HANDLES: &str = "/run/threert-vc4.handles";
 
 pub struct DevMem(File);
 
@@ -35,7 +33,7 @@ impl DevMem {
     }
 }
 
-/// Device memory: accesses are volatile and naturally aligned.
+/// Device or write-combined memory: accesses are volatile and naturally aligned.
 pub struct Mapping {
     at: *mut u8,
     len: usize,
@@ -54,6 +52,10 @@ impl Mapping {
     pub fn write(&self, offset: usize, value: u32) {
         assert!(offset % 4 == 0 && offset + 4 <= self.len);
         unsafe { self.at.add(offset).cast::<u32>().write_volatile(value) }
+    }
+    /// All of it, for a computer whose GPU memory is ordinary memory.
+    pub fn bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.at, self.len) }
     }
     /// Copies in 16-byte stores; `offset` is 16-aligned and the tail is padded
     /// with zeros to 16 bytes.
@@ -80,12 +82,66 @@ impl Drop for Mapping {
     }
 }
 
-struct Mailbox(File);
-impl Mailbox {
-    fn open() -> io::Result<Self> {
-        Ok(Self(OpenOptions::new().read(true).write(true).open("/dev/vcio")?))
+/// A buffer of the display driver: contiguous memory from Linux's CMA region,
+/// mapped write-combined. The kernel frees it when the process ends.
+pub struct Dumb {
+    pub handle: u32,
+    pub size: usize,
+}
+/// `_IOWR('d', code, [u8; size])`
+fn drm(card: &File, code: u8, words: &mut [u32]) -> io::Result<()> {
+    let request = (3u64 << 30) | ((words.len() as u64 * 4) << 16) | (0x64 << 8) | code as u64;
+    if unsafe { libc::ioctl(card.as_raw_fd(), request as _, words.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
     }
-    /// One property tag: https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface
+    Ok(())
+}
+impl Dumb {
+    pub fn new(card: &File, [width, height]: [u32; 2]) -> io::Result<Self> {
+        let mut m = [height, width, 32, 0, 0, 0, 0, 0];
+        drm(card, 0xb2, &mut m)?;
+        Ok(Self { handle: m[4], size: m[6] as usize })
+    }
+    /// Maps it, at `at` if that is not null.
+    fn map(&self, card: &File, at: *mut u8) -> io::Result<*mut u8> {
+        // The kernel's struct has 64-bit fields: keep the words aligned to them.
+        #[repr(align(8))]
+        struct Message([u32; 4]);
+        let mut m = Message([self.handle, 0, 0, 0]);
+        drm(card, 0xb3, &mut m.0)?;
+        let offset = m.0[2] as u64 | (m.0[3] as u64) << 32;
+        let flags = libc::MAP_SHARED | if at.is_null() { 0 } else { libc::MAP_FIXED };
+        let to = unsafe { libc::mmap(at.cast(), self.size, libc::PROT_READ | libc::PROT_WRITE, flags, card.as_raw_fd(), offset as libc::off_t) };
+        if to == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(to.cast())
+    }
+    pub fn free(&self, card: &File) {
+        let _ = drm(card, 0xb4, &mut [self.handle]);
+    }
+}
+/// The physical address behind one of this process's pages.
+pub fn physical(at: *const u8) -> io::Result<u32> {
+    use std::os::unix::fs::FileExt;
+    unsafe { at.read_volatile() };
+    let mut entry = [0; 8];
+    File::open("/proc/self/pagemap")?.read_exact_at(&mut entry, at as u64 / 4096 * 8)?;
+    let entry = u64::from_le_bytes(entry);
+    let frame = entry & ((1 << 55) - 1);
+    // V3D reaches the first gigabyte.
+    if entry >> 63 == 0 || frame == 0 || frame >= 1 << 18 {
+        return Err(io::Error::other(format!("no address for a page of the GPU's memory ({entry:#x})")));
+    }
+    Ok((frame as u32) << 12 | (at as usize as u32 & 0xfff))
+}
+
+/// The firmware's heap, by property tags:
+/// https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface
+struct Mailbox(File);
+/// Handles of a process that did not get to free them.
+const HANDLES: &str = "/run/threert-vc4.handles";
+impl Mailbox {
     fn property(&self, tag: u32, values: &[u32]) -> io::Result<u32> {
         #[repr(align(16))]
         struct Message([u32; 32]);
@@ -105,18 +161,46 @@ impl Mailbox {
         }
         Ok(m.0[5])
     }
+    /// A block's handle and bus address.
+    fn alloc(&self, size: usize) -> io::Result<(u32, u32)> {
+        for handle in fs::read_to_string(HANDLES).unwrap_or_default().split_whitespace().filter_map(|h| h.parse().ok()) {
+            self.free(handle);
+        }
+        // Flags: DIRECT (uncached alias) | NO_INIT.
+        let handle = self.property(0x3000c, &[size as u32, 4096, (1 << 2) | (1 << 5)])?;
+        if handle == 0 {
+            return Err(io::Error::other(format!("the firmware has no {size} contiguous bytes")));
+        }
+        fs::write(HANDLES, handle.to_string())?;
+        match self.property(0x3000d, &[handle])? {
+            0 => {
+                self.free(handle);
+                Err(io::Error::other("the firmware did not lock the block"))
+            }
+            bus => Ok((handle, bus | BUS_ALIAS)),
+        }
+    }
     fn free(&self, handle: u32) {
         let _ = self.property(0x3000e, &[handle]);
         let _ = self.property(0x3000f, &[handle]);
+        let _ = fs::remove_file(HANDLES);
     }
 }
 
-/// One block of the firmware's heap, carved up front to back.
-pub struct Firmware {
-    mailbox: Mailbox,
-    handle: u32,
-    pub map: Mapping,
-    phys: u32,
+/// Whose memory a heap is.
+enum Owner {
+    Process,
+    Firmware(Mailbox, u32),
+    Card(File, Vec<Dumb>),
+}
+
+/// Memory for the GPU, carved up front to back: one stretch of addresses for
+/// the CPU, and contiguous pieces behind it.
+pub struct Heap {
+    owner: Owner,
+    pub map: Arc<Mapping>,
+    /// First byte, size and bus address of each piece.
+    pieces: Vec<(usize, usize, u32)>,
     size: usize,
     used: usize,
 }
@@ -128,35 +212,71 @@ pub struct Block {
     pub size: usize,
 }
 
-impl Firmware {
-    pub fn new(mem: &DevMem, size: usize) -> io::Result<Self> {
-        let mailbox = Mailbox::open()?;
-        for handle in fs::read_to_string(HANDLES).unwrap_or_default().split_whitespace().filter_map(|h| h.parse().ok()) {
-            mailbox.free(handle);
+/// A row of a dumb buffer, the step of its size.
+const ROW: usize = 4096 * 4;
+impl Heap {
+    pub fn new(size: usize) -> io::Result<Self> {
+        let size = size.next_multiple_of(ROW);
+        Self::firmware(size).or_else(|firmware| Self::card(size).map_err(|e| io::Error::other(format!("{e}; {firmware}"))))
+    }
+    fn firmware(size: usize) -> io::Result<Self> {
+        let mailbox = Mailbox(OpenOptions::new().read(true).write(true).open("/dev/vcio")?);
+        let (handle, bus) = mailbox.alloc(size)?;
+        let owner = Owner::Firmware(mailbox, handle);
+        match DevMem::open().and_then(|m| m.map(bus & !BUS_ALIAS, size)) {
+            Ok(map) => Ok(Self { owner, map: Arc::new(map), pieces: vec![(0, size, bus)], size, used: 0 }),
+            Err(e) => {
+                release(&owner);
+                Err(e)
+            }
         }
-        // Flags: DIRECT (uncached alias) | NO_INIT.
-        let handle = mailbox.property(0x3000c, &[size as u32, 4096, (1 << 2) | (1 << 5)])?;
-        if handle == 0 {
-            return Err(io::Error::other(format!("the firmware has no {size} contiguous bytes")));
+    }
+    /// Pieces are as large as the CMA region allows; a block lies in one.
+    fn card(size: usize) -> io::Result<Self> {
+        let card = OpenOptions::new().read(true).write(true).open("/dev/dri/card0")?;
+        // The first to open the card may set modes: leave that to `kms.rs`.
+        unsafe { libc::ioctl(card.as_raw_fd(), (0x64 << 8 | 0x1f) as _) };
+        let at = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        if at == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
         }
-        fs::write(HANDLES, handle.to_string())?;
-        let bus = mailbox.property(0x3000d, &[handle])?;
-        let phys = bus & !BUS_ALIAS;
-        if bus == 0 {
-            mailbox.free(handle);
-            return Err(io::Error::other("the firmware did not lock the block"));
+        let map = Arc::new(Mapping { at: at.cast(), len: size });
+        let (mut pieces, mut dumbs) = (Vec::new(), Vec::new());
+        let (mut made, mut next) = (0, size);
+        while made < size {
+            next = next.min(size - made).next_multiple_of(ROW);
+            match Dumb::new(&card, [4096, (next / ROW) as u32]) {
+                Ok(piece) => {
+                    let at = piece.map(&card, unsafe { map.at.add(made) })?;
+                    pieces.push((made, piece.size, physical(at)? | BUS_ALIAS));
+                    dumbs.push(piece);
+                    made += next;
+                }
+                Err(error) if next <= 4 << 20 => return Err(io::Error::other(format!("{} MB of memory for the GPU, of {}: {error}", made >> 20, size >> 20))),
+                Err(_) => next /= 2,
+            }
         }
-        let map = mem.map(phys, size)?;
-        Ok(Self { mailbox, handle, map, phys, size, used: 0 })
+        Ok(Self { owner: Owner::Card(card, dumbs), map, pieces, size, used: 0 })
+    }
+    /// Ordinary memory in one piece, for `soft.rs`.
+    pub fn plain(size: usize) -> io::Result<Self> {
+        let size = size.next_multiple_of(4096);
+        let at = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        if at == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { owner: Owner::Process, map: Arc::new(Mapping { at: at.cast(), len: size }), pieces: vec![(0, size, BUS_ALIAS)], size, used: 0 })
     }
     pub fn alloc(&mut self, size: usize, align: usize) -> io::Result<Block> {
-        let offset = self.used.next_multiple_of(align.max(16));
-        let end = offset + size.next_multiple_of(16);
-        if end > self.size {
-            return Err(io::Error::other(format!("GPU memory: {size} bytes do not fit, {} of {} used", self.used, self.size)));
+        let full = size.next_multiple_of(16);
+        for (first, length, bus) in &self.pieces {
+            let offset = self.used.max(*first).next_multiple_of(align.max(16));
+            if offset + full <= first + length {
+                self.used = offset + full;
+                return Ok(Block { offset, bus: bus + (offset - first) as u32, size });
+            }
         }
-        self.used = end;
-        Ok(Block { offset, bus: (self.phys + offset as u32) | BUS_ALIAS, size })
+        Err(io::Error::other(format!("GPU memory: {size} bytes do not fit, {} of {} used", self.used, self.size)))
     }
     pub fn upload(&mut self, bytes: &[u8], align: usize) -> io::Result<Block> {
         let block = self.alloc(bytes.len(), align)?;
@@ -166,14 +286,20 @@ impl Firmware {
     pub fn used(&self) -> usize {
         self.used
     }
-    pub fn phys(&self) -> u32 {
-        self.phys
+    pub fn pieces(&self) -> Vec<(usize, u32)> {
+        self.pieces.iter().map(|&(_, size, bus)| (size, bus)).collect()
     }
 }
-impl Drop for Firmware {
+fn release(owner: &Owner) {
+    match owner {
+        Owner::Process => {}
+        Owner::Firmware(mailbox, handle) => mailbox.free(*handle),
+        Owner::Card(card, pieces) => pieces.iter().for_each(|p| p.free(card)),
+    }
+}
+impl Drop for Heap {
     fn drop(&mut self) {
-        self.mailbox.free(self.handle);
-        let _ = fs::remove_file(HANDLES);
+        release(&self.owner);
     }
 }
 

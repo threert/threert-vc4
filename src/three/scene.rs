@@ -9,6 +9,7 @@ pub const DOUBLE_SIDED: u32 = 1;
 pub const BACK_SIDE: u32 = 1 << 1;
 pub const TRANSPARENT: u32 = 1 << 2;
 pub const ADDITIVE: u32 = 1 << 3;
+pub const WIREFRAME: u32 = 1 << 4;
 pub const DEPTH_WRITE: u32 = 1 << 5;
 pub const DEPTH_TEST: u32 = 1 << 6;
 pub const REFLECTABLE: u32 = 1 << 7;
@@ -18,12 +19,17 @@ pub const EARTH: u32 = 1 << 11;
 pub const ATMO: u32 = 1 << 12;
 /// The strip of lines ends where it starts.
 pub const LOOP: u32 = 1 << 13;
+/// Its vertices move where only the program knows.
+pub const UNCULLED: u32 = 1 << 14;
+pub const CASTS: u32 = 1 << 15;
+pub const RECEIVES: u32 = 1 << 16;
 
-/// What a program does; its name says the same in words, for `materials.ts`.
+/// What a program does, and the digest of an app's nodes in it or 0; its name
+/// says the same in words, for `materials.ts`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-pub struct Program(pub u32);
+pub struct Program(pub u32, pub u32);
 impl Program {
-    const KINDS: [&'static str; 11] = ["lit", "unlit", "normal", "earth", "atmo", "sky", "points", "lines", "extract", "blur", "glow"];
+    const KINDS: [&'static str; 12] = ["lit", "unlit", "normal", "earth", "atmo", "sky", "points", "lines", "extract", "blur", "glow", "shadow"];
     pub const LIT: u32 = 0;
     pub const UNLIT: u32 = 1;
     pub const NORMAL: u32 = 2;
@@ -35,7 +41,8 @@ impl Program {
     pub const EXTRACT: u32 = 8;
     pub const BLUR: u32 = 9;
     pub const GLOW: u32 = 10;
-    const WORDS: [&'static str; 13] = ["map", "mrao", "emap", "nmap", "vcol", "fog", "sun", "floor", "emit", "p1", "p2", "alpha", "add"];
+    pub const SHADOW: u32 = 11;
+    const WORDS: [&'static str; 16] = ["map", "mrao", "emap", "nmap", "vcol", "fog", "sun", "floor", "emit", "p1", "p2", "alpha", "add", "both", "shade", "wire"];
     pub const MAP: u32 = 1 << 4;
     pub const MRAO: u32 = 1 << 5;
     pub const EMAP: u32 = 1 << 6;
@@ -50,6 +57,12 @@ impl Program {
     pub const P1: u32 = 1 << 13;
     pub const ALPHA: u32 = 1 << 15;
     pub const ADD: u32 = 1 << 16;
+    /// The normal of the back is the other way round.
+    pub const BOTH: u32 = 1 << 17;
+    /// Reads the sun's shadow map.
+    pub const SHADE: u32 = 1 << 18;
+    /// Triangles as lines.
+    pub const WIRE: u32 = 1 << 19;
     pub fn name(self) -> String {
         let mut name = Self::KINDS[(self.0 & 15) as usize].to_string();
         for (n, word) in Self::WORDS.iter().enumerate() {
@@ -57,6 +70,9 @@ impl Program {
                 name += " ";
                 name += word;
             }
+        }
+        if self.1 != 0 {
+            name += &format!(" node:{:08x}", self.1);
         }
         name
     }
@@ -194,6 +210,7 @@ pub struct Geometry {
     /// Written anew in most frames.
     pub dynamic: bool,
     pub version: u32,
+    pub skin: Option<Box<Skin>>,
 }
 pub fn halves(a: f32, b: f32) -> u32 {
     let q = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i32 as u16 as u32;
@@ -257,6 +274,68 @@ impl Geometry {
     }
 }
 
+/// Vertices at rest, and what each of them follows.
+pub struct Skin {
+    /// Position, normal, tangent.
+    rest: Vec<[f32; 9]>,
+    joints: Vec<[u16; 4]>,
+    weights: Vec<[f32; 4]>,
+}
+impl Geometry {
+    pub fn skin(&mut self, joints: &[u16], weights: &[f32]) {
+        if !self.parts.is_empty() {
+            return println!("a skinned mesh of more than 65535 vertices stays at rest");
+        }
+        let half = |w: u32, high: bool| (if high { w >> 16 } else { w } as u16 as i16) as f32 / 32767.0;
+        let rest = self.words.chunks_exact(WORDS).map(|w| {
+            let tangent = w[6].to_le_bytes().map(|b| b as f32 / 127.5 - 1.0);
+            [f32::from_bits(w[0]), f32::from_bits(w[1]), f32::from_bits(w[2]), half(w[3], false), half(w[3], true), half(w[4], false), tangent[0], tangent[1], tangent[2]]
+        });
+        let skin = Skin { rest: rest.collect(), joints: joints.as_chunks().0.to_vec(), weights: weights.as_chunks().0.to_vec() };
+        self.dynamic = true;
+        self.skin = Some(Box::new(skin));
+    }
+    /// Moves the skin with its bones, on all cores. Matrices lie by columns.
+    pub fn pose(&mut self, bones: &[f32], bind: &[f32; 16], unbind: &[f32; 16]) {
+        type Rows = [[f32; 4]; 3];
+        let Some(skin) = &self.skin else { return };
+        let mul = |a: &[f32], b: &[f32]| -> [f32; 16] { std::array::from_fn(|n| (0..4).map(|k| a[k * 4 + n % 4] * b[n / 4 * 4 + k]).sum()) };
+        let bones: Vec<Rows> = bones.chunks_exact(16).map(|bone| {
+            let m = mul(unbind, &mul(bone, bind));
+            std::array::from_fn(|r| std::array::from_fn(|c| m[c * 4 + r]))
+        }).collect();
+        let still: Rows = std::array::from_fn(|r| std::array::from_fn(|c| (r == c) as u32 as f32));
+        let (count, bones) = (skin.rest.len(), &bones);
+        let share = count.div_ceil(4).max(64);
+        std::thread::scope(|s| {
+            for (n, words) in self.words.chunks_mut(share * WORDS).enumerate() {
+                let from = n * share..(n * share + share).min(count);
+                let (rest, joints, weights) = (&skin.rest[from.clone()], &skin.joints[from.clone()], &skin.weights[from]);
+                s.spawn(move || {
+                    for (((out, p), joints), weights) in words.chunks_exact_mut(WORDS).zip(rest).zip(joints).zip(weights) {
+                        let mut m: Rows = [[0.0; 4]; 3];
+                        for (&joint, &weight) in joints.iter().zip(weights) {
+                            let bone = bones.get(joint as usize).unwrap_or(&still);
+                            for (sum, v) in m.as_flattened_mut().iter_mut().zip(bone.as_flattened()) {
+                                *sum += v * weight;
+                            }
+                        }
+                        let turn = |at: usize| -> [f32; 3] { std::array::from_fn(|r| m[r][0] * p[at] + m[r][1] * p[at + 1] + m[r][2] * p[at + 2]) };
+                        let unit = |v: [f32; 3]| { let size = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-9); v.map(|c| c / size) };
+                        let (place, normal, tangent) = (turn(0), unit(turn(3)), unit(turn(6)));
+                        for r in 0..3 {
+                            out[r] = (place[r] + m[r][3]).to_bits();
+                        }
+                        (out[3], out[4]) = (halves(normal[0], normal[1]), halves(normal[2], 0.0));
+                        out[6] = out[6] & 0xff00_0000 | bytes([tangent[0], tangent[1], tangent[2], -1.0].map(|c| c * 0.5 + 0.5)) & 0x00ff_ffff;
+                    }
+                });
+            }
+        });
+        self.version += 1;
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Draw {
     pub geometry: usize,
@@ -276,6 +355,22 @@ pub struct Draw {
     pub point: [f32; 2],
     /// Where its instances are in `Frame::instances`, and how many; 0 is none.
     pub instances: [usize; 2],
+    pub nodes: Nodes,
+}
+/// What the nodes of an app's material read in one draw.
+#[derive(Clone, Copy, Default)]
+pub struct Nodes {
+    /// 0 is a material without nodes of its own.
+    pub digest: u32,
+    /// Where its numbers are in `Frame::values`, and how many.
+    pub values: [usize; 2],
+    /// Textures, and whether each holds normals.
+    pub maps: [(usize, bool); 8],
+}
+impl Nodes {
+    pub fn textures(&self) -> impl Iterator<Item = (usize, usize, Usage)> + '_ {
+        self.maps.iter().enumerate().filter(|(_, m)| m.0 != 0).map(|(n, m)| (n, m.0, if m.1 { Usage::Normal } else { Usage::Colour }))
+    }
 }
 impl Draw {
     /// From `extractMaterialParams`: colour, opacity, emissive, roughness,
@@ -317,6 +412,12 @@ pub struct Frame {
     pub mirror: Mirror,
     pub draws: Vec<Draw>,
     pub instances: Vec<([f32; 16], [f32; 3])>,
+    /// Numbers that nodes read.
+    pub values: Vec<f32>,
+    /// Nodes of the next draw.
+    pub next: Nodes,
+    /// The sun's shadow camera by columns, and the width of its view.
+    pub shadow: Option<[f32; 17]>,
 }
 impl Frame {
     /// Point light `n`: position, falloff, colour.
@@ -376,15 +477,31 @@ impl Scene {
             set(emits, Program::EMIT);
             set(emits && d.maps[2] != 0, Program::EMAP);
             set(f.lights[3..6].iter().any(|&c| c > 0.0), Program::SUN);
+            set(d.flags & DOUBLE_SIDED != 0 && d.shape == 0, Program::BOTH);
             let points = (0..3).filter(|&n| f.point(n)[4..7].iter().any(|&c| c > 0.0)).count() as u32;
             bits |= points * Program::P1;
+        }
+        if d.shape == 0 && d.flags & WIREFRAME != 0 {
+            bits |= Program::WIRE;
+        }
+        if bits & Program::SUN != 0 && f.shadow.is_some() && d.flags & RECEIVES != 0 {
+            bits |= Program::SHADE;
         }
         if d.flags & ADDITIVE != 0 {
             bits |= Program::ADD;
         } else if d.flags & TRANSPARENT != 0 {
             bits |= Program::ALPHA;
         }
-        Program(bits)
+        Program(bits, d.nodes.digest)
+    }
+    /// The program that puts a draw into the shadow map.
+    pub fn caster(&self, d: &Draw) -> Program {
+        Program(Program::SHADOW, d.nodes.digest)
+    }
+    /// What the sun's shadow map shows.
+    pub fn casters(&self) -> impl Iterator<Item = &Draw> {
+        let on = self.frame.shadow.is_some();
+        self.frame.draws.iter().filter(move |d| on && d.shape == 0 && d.flags & CASTS != 0 && d.flags & (WIREFRAME | ADDITIVE) == 0)
     }
     pub fn floor(&self) -> Program {
         let mut p = self.program(&self.frame.mirror.floor);
@@ -398,28 +515,27 @@ impl Scene {
     /// Everything this frame needs that is made ahead of time.
     pub fn needs(&self, programs: &mut BTreeSet<Program>, textures: &mut BTreeSet<(usize, Usage)>) {
         let f = &self.frame;
-        let mut add = |p: u32| {
-            programs.insert(Program(p));
-        };
         if f.sky.on {
-            add(Program::SKY);
+            programs.insert(Program(Program::SKY, 0));
         }
         if f.glow.is_some() {
-            [Program::EXTRACT, Program::BLUR, Program::GLOW].into_iter().for_each(&mut add);
+            programs.extend([Program::EXTRACT, Program::BLUR, Program::GLOW].map(|p| Program(p, 0)));
         }
+        programs.extend(self.casters().map(|d| self.caster(d)));
         let mut read = |d: &Draw| {
             for (n, usage) in [Usage::Colour, Usage::Surface, Usage::Colour, Usage::Normal].into_iter().enumerate() {
                 if d.maps[n] != 0 {
                     textures.insert((d.maps[n], usage));
                 }
             }
+            textures.extend(d.nodes.textures().map(|(_, id, usage)| (id, usage)));
         };
         for d in &f.draws {
-            add(self.program(d).0);
+            programs.insert(self.program(d));
             read(d);
         }
         if f.mirror.on {
-            add(self.floor().0);
+            programs.insert(self.floor());
             read(&f.mirror.floor);
         }
         if f.environment != 0 {

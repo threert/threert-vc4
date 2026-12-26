@@ -1,12 +1,12 @@
-#![allow(dead_code)]
 mod bench;
 mod bundle;
+#[allow(dead_code)]
 mod cl;
-mod edinburgh;
 mod etc1;
 mod gpu;
 mod kms;
 mod mem;
+mod soft;
 mod texture;
 mod three;
 mod touch;
@@ -42,17 +42,8 @@ fn probe() -> io::Result<()> {
     let mem = mem::DevMem::open()?;
     let v3d = v3d::V3d::open(&mem)?;
     println!("ident {:x?}", v3d.ident());
-    let mut size = 200 << 20;
-    let mut heap = loop {
-        match mem::Firmware::new(&mem, size) {
-            Ok(heap) => break heap,
-            Err(error) => {
-                println!("{} MiB: {error}", size >> 20);
-                size -= 10 << 20;
-            }
-        }
-    };
-    println!("firmware heap: {} MiB at {:#x}", size >> 20, heap.phys());
+    let mut heap = mem::Heap::new(200 << 20)?;
+    println!("GPU memory: {:x?}", heap.pieces());
     let data: Vec<u8> = (0..16 << 20).map(|n: u32| (n * 7 + (n >> 9)) as u8).collect();
     let start = Instant::now();
     let block = heap.upload(&data, 4096)?;
@@ -61,7 +52,7 @@ fn probe() -> io::Result<()> {
     let same = (0..1 << 18).all(|n| heap.map.read(block.offset + n * 4) == u32::from_le_bytes(data[n * 4..n * 4 + 4].try_into().unwrap()));
     println!("CPU read {:.0} MB/s, same {same}", 1.05 / start.elapsed().as_secs_f32());
 
-    let mut panel = kms::Panel::open(&mem, 2)?;
+    let mut panel = kms::Panel::open(2)?;
     println!("panel {:?} pitch {} pages {:x?}", panel.size, panel.pitch, panel.pages.iter().map(|p| p.bus).collect::<Vec<_>>());
     for (n, rgba) in [0xff20_40ffu32, 0xffff_8020, 0xff40_c040, 0xff30_3030].into_iter().enumerate() {
         let cl = clear_list(panel.pages[n % 2].bus, panel.size, rgba);
@@ -106,7 +97,6 @@ fn main() {
     let result = match args.first().map(String::as_str) {
         None | Some("probe") => probe(),
         Some("bench") => bench::run(&args[1..]),
-        Some("edinburgh") => edinburgh::run(&args[1..]),
         Some("three") => three::run(&args[1..]),
         Some("record") => three::record(&args[1..]),
         Some("tex") => pack(&args[1..]),

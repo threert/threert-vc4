@@ -1,4 +1,4 @@
-//! Taps on the panel, from the kernel's event device.
+//! Fingers on the panel, from the kernel's event device.
 use std::{
     fs::{self, File, OpenOptions},
     io::Read,
@@ -7,52 +7,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-const EV_KEY: u16 = 1;
-const BTN_TOUCH: u16 = 0x14a;
 const ABS_MT_POSITION_X: u32 = 0x35;
-/// A contact that lasts this long is a hold.
-const HOLD: Duration = Duration::from_millis(900);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Touch {
-    Tap,
-    Hold,
-}
-pub struct Panel {
-    file: File,
-    down: Option<Instant>,
-}
-impl Panel {
-    /// The first event device with multi-touch positions.
-    pub fn open() -> Option<Self> {
-        let named = |n: u32| format!("/sys/class/input/event{n}/device/capabilities/abs");
-        let n = (0..32).find(|&n| {
-            let bits = fs::read_to_string(named(n)).unwrap_or_default();
-            u64::from_str_radix(bits.split_whitespace().last().unwrap_or("0"), 16).unwrap_or(0) >> ABS_MT_POSITION_X & 1 == 1
-        })?;
-        let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(format!("/dev/input/event{n}")).ok()?;
-        Some(Self { file, down: None })
-    }
-    /// What happened since the last call.
-    pub fn read(&mut self) -> Option<Touch> {
-        let mut found = None;
-        let mut event = [0u8; 24];
-        while matches!(self.file.read(&mut event), Ok(24)) {
-            let [kind, code] = [16, 18].map(|n| u16::from_le_bytes([event[n], event[n + 1]]));
-            if kind == EV_KEY && code == BTN_TOUCH {
-                if event[20] != 0 {
-                    self.down = Some(Instant::now());
-                } else if self.down.take().is_some() {
-                    found = Some(Touch::Tap);
-                }
-            }
-        }
-        if self.down.is_some_and(|at| at.elapsed() > HOLD) {
-            self.down = None;
-            found = Some(Touch::Hold);
-        }
-        found
-    }
+/// The first event device with multi-touch positions.
+fn device() -> Option<File> {
+    let named = |n: u32| format!("/sys/class/input/event{n}/device/capabilities/abs");
+    let n = (0..32).find(|&n| {
+        let bits = fs::read_to_string(named(n)).unwrap_or_default();
+        u64::from_str_radix(bits.split_whitespace().last().unwrap_or("0"), 16).unwrap_or(0) >> ABS_MT_POSITION_X & 1 == 1
+    })?;
+    OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(format!("/dev/input/event{n}")).ok()
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -86,19 +50,31 @@ pub struct Fingers {
     rest: Option<(Instant, [f32; 2])>,
 }
 impl Fingers {
-    pub fn open(_size: [u32; 2], turn: f32) -> Option<Self> {
-        let panel = Panel::open()?;
+    pub fn open(turn: f32) -> Option<Self> {
+        let file = device()?;
         // input_absinfo: value, minimum, maximum, fuzz, flat, resolution.
         let most = [ABS_MT_POSITION_X, ABS_MT_POSITION_X + 1].map(|axis| {
             let mut info = [0i32; 6];
             // _IOR('E', 0x40 + axis, struct input_absinfo)
             let request = (2u64 << 30) | (24 << 16) | (0x45 << 8) | (0x40 + axis as u64);
-            let ok = unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&panel.file), request as _, info.as_mut_ptr()) } >= 0;
+            let ok = unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&file), request as _, info.as_mut_ptr()) } >= 0;
             if ok && info[2] > 0 { info[2] as f32 } else { 4095.0 }
         });
-        Some(Self { file: panel.file, slots: [(false, [0.0; 2]); 10], slot: 0, most, turn, rest: None })
+        Some(Self { file, slots: [(false, [0.0; 2]); 10], slot: 0, most, turn, rest: None })
     }
     pub fn read(&mut self) -> Vec<f32> {
+        self.update();
+        self.down().iter().flat_map(|(_, at)| *at).collect()
+    }
+    /// The fingers that are down: the slot each has until it lifts, and where.
+    pub fn down(&self) -> Vec<(usize, [f32; 2])> {
+        // The panel's right edge is the picture's top when `turn` is 1.
+        let turn = self.turn;
+        let place = |[x, y]: [f32; 2]| if turn > 0.0 { [y, 1.0 - x] } else if turn < 0.0 { [1.0 - y, x] } else { [x, y] };
+        self.slots.iter().enumerate().filter(|(_, s)| s.0).map(|(n, s)| (n, place(s.1))).collect()
+    }
+    /// Takes in what the kernel has reported since the last call.
+    pub fn update(&mut self) {
         let mut event = [0u8; 24];
         while matches!(self.file.read(&mut event), Ok(24)) {
             let [kind, code] = [16, 18].map(|n| u16::from_le_bytes([event[n], event[n + 1]]));
@@ -115,18 +91,14 @@ impl Fingers {
                 _ => {}
             }
         }
-        // The panel's right edge is the picture's top when `turn` is 1.
-        let turn = self.turn;
-        let place = |[x, y]: [f32; 2]| if turn > 0.0 { [y, 1.0 - x] } else if turn < 0.0 { [1.0 - y, x] } else { [x, y] };
-        let down: Vec<[f32; 2]> = self.slots.iter().filter(|s| s.0).map(|s| place(s.1)).collect();
+        let down: Vec<[f32; 2]> = self.down().into_iter().map(|(_, at)| at).collect();
         self.rest = match (down.len(), self.rest) {
             (1, Some((at, from))) if (down[0][0] - from[0]).abs() + (down[0][1] - from[1]).abs() < 0.03 => Some((at, from)),
             (1, None) => Some((Instant::now(), down[0])),
             // A finger that moved is not resting, until it lifts.
-            (1, Some(_)) => Some((Instant::now() + HOLD * 1000, [9.0; 2])),
+            (1, Some(_)) => Some((Instant::now() + Duration::from_secs(900), [9.0; 2])),
             _ => None,
         };
-        down.concat()
     }
     /// A finger has rested in one place for a second and a half.
     pub fn held(&self) -> bool {

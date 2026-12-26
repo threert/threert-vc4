@@ -27,8 +27,6 @@ const PCS: usize = 0x130;
 const BFC: usize = 0x134;
 const RFC: usize = 0x138;
 const BPCS: usize = 0x304;
-const BPOA: usize = 0x308;
-const BPOS: usize = 0x30c;
 const VPMBASE: usize = 0x504;
 const PCTRC: usize = 0x670;
 const PCTRE: usize = 0x674;
@@ -96,11 +94,6 @@ impl V3d {
     pub fn clear_caches(&self) {
         self.regs.write(L2CACTL, 1 << 2);
         self.regs.write(SLCACTL, 0x0f0f_0f0f);
-    }
-    /// Memory the binner takes when a frame's tile lists outgrow the initial block.
-    pub fn overspill(&self, bus: u32, size: u32) {
-        self.regs.write(BPOA, bus);
-        self.regs.write(BPOS, size);
     }
     /// Starts control list executor `thread` (0 bins, 1 renders).
     pub fn run(&self, thread: usize, start: u32, end: u32) {

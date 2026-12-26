@@ -28,7 +28,7 @@ impl Format {
         }
     }
     pub fn from_code(code: u32) -> Option<Self> {
-        [Format::Rgba8888, Format::Rgb565, Format::Luminance, Format::LuminanceAlpha, Format::Etc1].into_iter().find(|f| f.code() == code)
+        [Format::Rgba8888, Format::Rgb565, Format::Luminance, Format::LuminanceAlpha, Format::Etc1, Format::Raster8888].into_iter().find(|f| f.code() == code)
     }
     /// Bytes of one element (a texel, or an ETC1 block) and the elements of a micro-tile.
     fn element(self) -> (usize, [usize; 2]) {
@@ -54,27 +54,52 @@ fn t_format(x: usize, y: usize, stride: usize) -> usize {
     4096 * (ty * tiles + tx) + 1024 * sub + 64 * (y % 4 * 4 + x % 4)
 }
 
+/// Micro-tiles across and down a level, and whether they are in raster order:
+/// so they are with up to four of them either way.
+fn micro_tiles(format: Format, size: [usize; 2]) -> ([usize; 2], bool) {
+    let (_, unit) = format.element();
+    let n = [0, 1].map(|k| format.elements(size[k]).div_ceil(unit[k]));
+    if n[0] <= 4 || n[1] <= 4 { (n, true) } else { (n.map(|n| n.next_multiple_of(8)), false) }
+}
+/// Bytes of one level.
+pub fn bytes(format: Format, size: [usize; 2]) -> usize {
+    if format == Format::Raster8888 {
+        return size[0].next_power_of_two() * size[1] * 4;
+    }
+    let ([w, h], _) = micro_tiles(format, size);
+    w * h * 64
+}
+/// Where element (x, y) of a level is.
+pub fn place(format: Format, size: [usize; 2], x: usize, y: usize) -> usize {
+    let (bytes, [uw, uh]) = format.element();
+    if format == Format::Raster8888 {
+        return (y * size[0].next_power_of_two() + x) * bytes;
+    }
+    let ([across, _], raster) = micro_tiles(format, size);
+    let (ux, uy) = (x / uw, y / uh);
+    (if raster { (uy * across + ux) * 64 } else { t_format(ux, uy, across) }) + (y % uh * uw + x % uw) * bytes
+}
 /// One level's elements, row by row, in the hardware's layout.
 fn tile(format: Format, size: [usize; 2], data: &[u8]) -> Vec<u8> {
-    let (bytes, [uw, uh]) = format.element();
-    let [w, h] = size.map(|n| format.elements(n));
-    assert_eq!(data.len(), w * h * bytes);
-    let [mut tw, mut th] = [w.div_ceil(uw), h.div_ceil(uh)];
-    // Up to four micro-tiles either way, the unit expects raster order.
-    let small = tw <= 4 || th <= 4;
-    if !small {
-        [tw, th] = [tw.next_multiple_of(8), th.next_multiple_of(8)];
-    }
-    let mut out = vec![0; tw * th * 64];
-    for y in 0..h {
-        for x in 0..w {
-            let (ux, uy) = (x / uw, y / uh);
-            let at = if small { (uy * tw + ux) * 64 } else { t_format(ux, uy, tw) } + (y % uh * uw + x % uw) * bytes;
-            let from = (y * w + x) * bytes;
-            out[at..at + bytes].copy_from_slice(&data[from..from + bytes]);
-        }
+    let (one, [w, h]) = (format.element().0, size.map(|n| format.elements(n)));
+    assert_eq!(data.len(), w * h * one);
+    let mut out = vec![0; bytes(format, size)];
+    for (n, element) in data.chunks_exact(one).enumerate() {
+        let at = place(format, size, n % w, n / w);
+        out[at..at + one].copy_from_slice(element);
     }
     out
+}
+/// The way back.
+pub fn untile(format: Format, size: [usize; 2], tiled: &[u8]) -> Vec<u8> {
+    let (one, [w, h]) = (format.element().0, size.map(|n| format.elements(n)));
+    (0..w * h)
+        .flat_map(|n| {
+            let at = place(format, size, n % w, n / w);
+            &tiled[at..at + one]
+        })
+        .copied()
+        .collect()
 }
 
 pub struct Texture {

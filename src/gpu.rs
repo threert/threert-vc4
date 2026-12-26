@@ -3,19 +3,15 @@
 use crate::{
     bundle::{Bundle, Material, Program, CONST, STEP, VALUE},
     cl::{self, Cl},
-    mem::{Block, Firmware, Mapping},
+    mem::{Block, Heap, Mapping},
 };
 use std::io;
 
 pub const FRONT: u32 = 1;
 pub const BACK: u32 = 1 << 1;
-/// Triangles whose screen order is clockwise face the viewer.
-pub const CLOCKWISE: u32 = 1 << 2;
-pub const DEPTH_OFFSET: u32 = 1 << 3;
 /// Depth passes when nearer or equal.
 pub const LESS_EQUAL: u32 = 3 << 12;
 pub const ALWAYS: u32 = 7 << 12;
-pub const EQUAL: u32 = 2 << 12;
 pub const Z_WRITE: u32 = 1 << 15;
 pub const EARLY_Z: u32 = 1 << 16;
 pub const EARLY_Z_WRITE: u32 = 1 << 17;
@@ -53,7 +49,7 @@ pub struct Arena {
     steps: Vec<f32>,
 }
 impl Arena {
-    pub fn new(heap: &mut Firmware, size: usize) -> io::Result<Self> {
+    pub fn new(heap: &mut Heap, size: usize) -> io::Result<Self> {
         Ok(Self { block: heap.alloc(size, 4096)?, copy: vec![0; size], used: 0, sent: 0, steps: Vec::new() })
     }
     pub fn reset(&mut self) {
@@ -113,7 +109,7 @@ pub struct Tiles {
     pub lists: Block,
 }
 impl Tiles {
-    pub fn new(heap: &mut Firmware, size: usize) -> io::Result<Self> {
+    pub fn new(heap: &mut Heap, size: usize) -> io::Result<Self> {
         Ok(Self { state: heap.alloc(48 * 64 * 64, 4096)?, lists: heap.alloc(size, 4096)? })
     }
 }
@@ -159,6 +155,8 @@ pub struct Mesh {
     pub vertices: u32,
     /// Bytes from one vertex to the next.
     pub stride: u32,
+    /// Address and stride of the buffers after the first.
+    pub more: [(u32, u32); 4],
     pub indices: u32,
     pub count: u32,
     pub last: u32,
@@ -191,12 +189,12 @@ impl Pass {
         list.u8(cl::TILE_BINNING_MODE).u32(tiles.lists.bus).u32(tiles.lists.size as u32).u32(tiles.state.bus).u8(tx as u8).u8(ty as u8).u8(flags);
         list.u8(cl::START_TILE_BINNING);
         list.u8(cl::PRIMITIVE_LIST_FORMAT).u8(0x12);
-        let [[x0, x1], [y0, y1]] = target.window;
-        list.u8(cl::CLIP_WINDOW).u16(x0 as u16).u16(y0 as u16).u16((x1 - x0) as u16).u16((y1 - y0) as u16);
         list.u8(cl::VIEWPORT_OFFSET).u16((w * 8) as u16).u16((h * 8) as u16);
         list.u8(cl::CLIPPER_XY_SCALING).f32(w as f32 * 8.0).f32(-(h as f32) * 8.0);
         list.u8(cl::CLIPPER_Z_SCALING).f32(0.5).f32(0.5);
-        Self { target, list, config: u32::MAX, draws: 0, triangles: 0 }
+        let mut pass = Self { target, list, config: u32::MAX, draws: 0, triangles: 0 };
+        pass.clip(target.window);
+        pass
     }
     /// The uniforms every vertex program reads. Clip space has y up and z in
     /// -w..w, as three's WebGL projection matrices give.
@@ -221,28 +219,35 @@ impl Pass {
     /// Draws with a fragment stream written before: draws of one material share it.
     pub fn draw_with(&mut self, arena: &mut Arena, m: &Material, fs: u32, env: &Env, mesh: &Mesh) -> io::Result<()> {
         let (vs, cs) = (arena.stream(&m.vs, env)?, arena.stream(&m.cs, env)?);
-        let arrays = m.vs.arrays.len() + m.cs.arrays.len();
-        assert!(arrays <= 7);
         let mut record = [0u8; 36 + 8 * 7];
         // Clipping on; bit 0 marks a program that runs alone on its QPU.
         record[0] = (1 << 2) | (m.sized as u8) << 1 | !m.fs.threaded as u8;
         record[3] = m.fs.varyings;
-        // The arrays of the vertex program, then those of the coordinate program.
-        let mut first = 0;
-        for (program, at) in [(&m.vs, 14), (&m.cs, 26)] {
+        // The arrays of the vertex program, then those only the coordinate
+        // program reads.
+        let mut arrays: Vec<[u32; 2]> = Vec::with_capacity(8);
+        for (program, at, place) in [(&m.vs, 14, 6), (&m.cs, 26, 7)] {
             let mut bytes = 0;
-            for (n, &[word, count]) in program.arrays.iter().enumerate() {
-                let entry = 36 + 8 * (first + n);
-                record[entry..entry + 4].copy_from_slice(&(mesh.vertices + word * 4).to_le_bytes());
-                record[entry + 4] = (count * 4 - 1) as u8;
-                record[entry + 5] = mesh.stride as u8;
-                record[entry + if at == 14 { 6 } else { 7 }] = bytes;
-                bytes += (count * 4) as u8;
+            for array in &program.arrays {
+                let n = arrays.iter().position(|a| a == array).unwrap_or(arrays.len());
+                let entry = 36 + 8 * n;
+                if n == arrays.len() {
+                    assert!(n < 7);
+                    arrays.push(*array);
+                    let [word, count] = *array;
+                    let stream = m.streams.iter().rposition(|&first| first <= word).unwrap_or(0);
+                    let (base, stride) = if stream == 0 { (mesh.vertices, mesh.stride) } else { mesh.more[stream - 1] };
+                    record[entry..entry + 4].copy_from_slice(&(base + (word - m.streams[stream]) * 4).to_le_bytes());
+                    record[entry + 4] = (count * 4 - 1) as u8;
+                    record[entry + 5] = stride as u8;
+                }
+                record[entry + place] = bytes;
+                record[at] |= 1 << n;
+                bytes += (array[1] * 4) as u8;
             }
-            record[at] = (((1 << program.arrays.len()) - 1) << first) as u8;
             record[at + 1] = bytes;
-            first += program.arrays.len();
         }
+        let arrays = arrays.len();
         let mut word = |at: usize, value: u32| record[at..at + 4].copy_from_slice(&value.to_le_bytes());
         word(4, m.fs.code);
         word(8, fs);
@@ -266,6 +271,10 @@ impl Pass {
         if mesh.shape == Shape::Triangles {
             self.triangles += mesh.count as usize / 3;
         }
+    }
+    /// Keeps what follows inside a part of the window.
+    pub fn clip(&mut self, [[x0, x1], [y0, y1]]: [[u32; 2]; 2]) {
+        self.list.u8(cl::CLIP_WINDOW).u16(x0 as u16).u16(y0 as u16).u16((x1 - x0) as u16).u16((y1 - y0) as u16);
     }
     pub fn line_width(&mut self, pixels: f32) {
         self.list.u8(cl::LINE_WIDTH).f32(pixels);

@@ -1,7 +1,7 @@
 //! The panel: dumb buffers the V3D block renders into, flipped at vblank.
 use crate::{
     gpu::Target,
-    mem::{DevMem, BUS_ALIAS},
+    mem::{physical, BUS_ALIAS},
 };
 use drm::{
     buffer::{Buffer, DrmFourcc},
@@ -69,11 +69,8 @@ pub struct Panel {
     shown: Duration,
 }
 
-/// The CMA region, from the kernel's log line at boot.
-const CMA: (u32, usize) = (0x0a40_0000, 64 << 20);
-
 impl Panel {
-    pub fn open(mem: &DevMem, pages: usize) -> io::Result<Self> {
+    pub fn open(pages: usize) -> io::Result<Self> {
         let card = Card(OpenOptions::new().read(true).write(true).open("/dev/dri/card0")?);
         let resources = card.resource_handles()?;
         let output = resources
@@ -88,28 +85,17 @@ impl Panel {
         let old = card.get_crtc(crtc)?;
         let size = [mode.size().0 as u32, mode.size().1 as u32];
         let mut panel = Self { card, crtc, connector: output.handle(), mode, old, size, pitch: 0, pages: Vec::new(), lit: false, pending: false, shown: Duration::ZERO };
-        let cma = mem.map(CMA.0, CMA.1)?;
-        for n in 0..pages {
+        for _ in 0..pages {
             // Texture units read plain rows when a power of two apart (HW-2898).
             let mut buffer = panel.card.create_dumb_buffer((size[0].next_power_of_two(), size[1]), DrmFourcc::Xrgb8888, 32)?;
             panel.pitch = buffer.pitch();
-            // KMS does not tell a buffer's address: write a mark and look for it.
-            let mark = [0x7ec0_0000 ^ n as u32, std::process::id(), 0x5eed_c0de, 0x1234_0000 + n as u32];
-            {
+            let bus = {
                 let mut map = panel.card.map_dumb_buffer(&mut buffer)?;
                 map.fill(0);
-                for (bytes, word) in map.chunks_exact_mut(4).zip(mark) {
-                    bytes.copy_from_slice(&word.to_le_bytes());
-                }
-            }
-            #[cfg(target_arch = "aarch64")]
-            unsafe {
-                std::arch::asm!("dsb sy")
+                physical(map.as_ptr())? | BUS_ALIAS
             };
-            let at = (0..CMA.1).step_by(4096).find(|&at| (0..4).all(|w| cma.read(at + w * 4) == mark[w]));
-            let at = at.ok_or_else(|| io::Error::other("a dumb buffer is not in the CMA region"))?;
             let fb = panel.card.add_planar_framebuffer(&Xbgr(&buffer, size), FbCmd2Flags::empty())?;
-            panel.pages.push(Page { buffer, fb, bus: (CMA.0 + at as u32) | BUS_ALIAS });
+            panel.pages.push(Page { buffer, fb, bus });
         }
         Ok(panel)
     }
