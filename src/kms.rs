@@ -1,5 +1,8 @@
 //! The panel: dumb buffers the V3D block renders into, flipped at vblank.
-use crate::mem::{DevMem, BUS_ALIAS};
+use crate::{
+    gpu::Target,
+    mem::{DevMem, BUS_ALIAS},
+};
 use drm::{
     buffer::{Buffer, DrmFourcc},
     control::{connector, crtc, dumbbuffer::DumbBuffer, framebuffer, Device as ControlDevice, Event, FbCmd2Flags, Mode, PageFlipFlags},
@@ -22,10 +25,10 @@ impl Device for Card {}
 impl ControlDevice for Card {}
 
 /// The format whose first byte is red, the order the tile buffer writes.
-struct Xbgr<'a>(&'a DumbBuffer);
+struct Xbgr<'a>(&'a DumbBuffer, [u32; 2]);
 impl drm::buffer::PlanarBuffer for Xbgr<'_> {
     fn size(&self) -> (u32, u32) {
-        self.0.size()
+        (self.1[0], self.1[1])
     }
     fn format(&self) -> DrmFourcc {
         DrmFourcc::Xbgr8888
@@ -87,7 +90,8 @@ impl Panel {
         let mut panel = Self { card, crtc, connector: output.handle(), mode, old, size, pitch: 0, pages: Vec::new(), lit: false, pending: false, shown: Duration::ZERO };
         let cma = mem.map(CMA.0, CMA.1)?;
         for n in 0..pages {
-            let mut buffer = panel.card.create_dumb_buffer((size[0], size[1]), DrmFourcc::Xrgb8888, 32)?;
+            // Texture units read plain rows when a power of two apart (HW-2898).
+            let mut buffer = panel.card.create_dumb_buffer((size[0].next_power_of_two(), size[1]), DrmFourcc::Xrgb8888, 32)?;
             panel.pitch = buffer.pitch();
             // KMS does not tell a buffer's address: write a mark and look for it.
             let mark = [0x7ec0_0000 ^ n as u32, std::process::id(), 0x5eed_c0de, 0x1234_0000 + n as u32];
@@ -104,10 +108,13 @@ impl Panel {
             };
             let at = (0..CMA.1).step_by(4096).find(|&at| (0..4).all(|w| cma.read(at + w * 4) == mark[w]));
             let at = at.ok_or_else(|| io::Error::other("a dumb buffer is not in the CMA region"))?;
-            let fb = panel.card.add_planar_framebuffer(&Xbgr(&buffer), FbCmd2Flags::empty())?;
+            let fb = panel.card.add_planar_framebuffer(&Xbgr(&buffer, size), FbCmd2Flags::empty())?;
             panel.pages.push(Page { buffer, fb, bus: (CMA.0 + at as u32) | BUS_ALIAS });
         }
         Ok(panel)
+    }
+    pub fn target(&self, page: usize) -> Target {
+        Target { row: self.pitch / 4, ..Target::new(self.pages[page].bus, self.size) }
     }
     /// Shows `page` at the next vblank. Waits for the flip before it, if that
     /// one is still to come.

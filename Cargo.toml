@@ -11,8 +11,9 @@ path = "src/main.rs"
 [dependencies]
 libc = "0.2"
 drm = "0.14"
+rquickjs = { version = "0.14", features = ["classes"] }
 
 [profile.release]
-debug = 1
+strip = "debuginfo"
 panic = "unwind"
 opt-level = 3

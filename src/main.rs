@@ -8,6 +8,7 @@ mod gpu;
 mod kms;
 mod mem;
 mod texture;
+mod three;
 mod touch;
 mod v3d;
 
@@ -106,6 +107,8 @@ fn main() {
         None | Some("probe") => probe(),
         Some("bench") => bench::run(&args[1..]),
         Some("edinburgh") => edinburgh::run(&args[1..]),
+        Some("three") => three::run(&args[1..]),
+        Some("record") => three::record(&args[1..]),
         Some("tex") => pack(&args[1..]),
         Some(other) => Err(io::Error::other(format!("no command {other}"))),
     };

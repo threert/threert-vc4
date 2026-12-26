@@ -176,3 +176,36 @@ impl Drop for Firmware {
         let _ = fs::remove_file(HANDLES);
     }
 }
+
+/// A file's bytes, read as they are used. The kernel can drop them under memory
+/// pressure and read them again; writes stay in this process.
+pub struct Mapped {
+    at: *mut u8,
+    len: usize,
+}
+unsafe impl Send for Mapped {}
+impl Mapped {
+    pub fn open(path: &str) -> io::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len() as usize;
+        let at = unsafe { libc::mmap(std::ptr::null_mut(), len.max(1), libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE, file.as_raw_fd(), 0) };
+        if at == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { at: at.cast(), len })
+    }
+    pub fn parts(&self) -> (*mut u8, usize) {
+        (self.at, self.len)
+    }
+}
+impl std::ops::Deref for Mapped {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.at, self.len) }
+    }
+}
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.at.cast(), self.len.max(1)) };
+    }
+}

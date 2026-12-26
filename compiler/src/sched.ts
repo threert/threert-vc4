@@ -49,6 +49,10 @@ class Rng {
   }
 }
 
+/** Erratum HW-2806: the result of a depth test that comes as a new thread's data
+ *  arrives is written to another quad. This many instructions, from the depth to
+ *  the one that ends the thread, keep them apart. */
+const Z_GAP = Number(process.env.Z_GAP ?? 4);
 const isTlb = (op: Op) => op.out === W.z || op.out === W.color || op.out === W.colorMs || op.sig === "loadc";
 const isTmuWrite = (out: number | undefined) => out !== undefined && out >= W.t0s;
 const isSfu = (out: number | undefined) => out !== undefined && out >= W.recip && out <= W.log;
@@ -168,7 +172,7 @@ class Trial {
     }
     if (op.sf && this.flagsOwner !== undefined && this.flagsLeft > 0) return false;
     if (isTlb(op) && this.t < 2) return false;
-    if (op.out === W.z && this.left > this.info.tail + 2) return false;
+    if (op.out === W.z && this.left > this.info.tail + Z_GAP * 2) return false;
     return true;
   }
 
@@ -525,6 +529,8 @@ class Trial {
     const reads = [last.raddrA, last.imm === undefined ? last.raddrB : undefined].some((r) => r === 14 || r === R.unif || r === R.vary || r === R.vpm);
     const vpm = [last.add, last.mul].some((x) => x && x.dst >= W.vpm && x.dst <= W.vpmAddr);
     if (last.sig || last.imm !== undefined || registers || reads || vpm) this.nop();
+    const z = this.slots.findLastIndex((slot) => slot.ops.some((op) => op.out === W.z));
+    if (z >= 0) while (this.slots.length - 1 - z < Z_GAP) this.nop();
     this.slots.at(-1)!.inst.sig = "thrend";
     this.nop();
     this.nop();

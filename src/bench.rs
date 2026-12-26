@@ -1,7 +1,7 @@
 //! What the block does per second: pixels, instructions, texels, triangles.
 use crate::{
     bundle::Bundle,
-    gpu::{self, Arena, Env, List, Mesh, Pass, Target, Tiles},
+    gpu::{self, Arena, Env, List, Mesh, Pass, Tiles},
     kms::Panel,
     mem::{DevMem, Firmware},
     texture::{self, Sampler, Texture},
@@ -60,7 +60,7 @@ fn grid(heap: &mut Firmware, n: u32, m: u32) -> io::Result<Mesh> {
             }
         }
     }
-    Ok(Mesh { vertices: heap.upload(&vertices, 16)?.bus, indices: heap.upload(&indices, 16)?.bus, stride: 20, count: n * m * 6, last: (n + 1) * (m + 1) - 1 })
+    Ok(Mesh { vertices: heap.upload(&vertices, 16)?.bus, indices: heap.upload(&indices, 16)?.bus, stride: 20, count: n * m * 6, last: (n + 1) * (m + 1) - 1, ..Default::default() })
 }
 
 pub fn write_ppm(path: &str, size: [u32; 2], pitch: u32, pixels: &[u8]) -> io::Result<()> {
@@ -110,7 +110,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let fine = grid(&mut rig.heap, 180, 320)?;
     let mut page = 0;
     let mut one = |rig: &mut Rig, env: &mut Env, name: &str, mesh: &Mesh, layers: usize, config: u32, scale: f32, shot: bool| -> io::Result<f32> {
-        let target = Target::new(rig.panel.pages[page].bus, rig.panel.size);
+        let target = rig.panel.target(page);
         let mut best = [f32::MAX; 2];
         let mut counters = [0; 16];
         let mut triangles = 0;

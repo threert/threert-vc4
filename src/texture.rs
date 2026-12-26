@@ -13,6 +13,8 @@ pub enum Format {
     LuminanceAlpha,
     /// 64-bit blocks of 4x4 texels.
     Etc1,
+    /// Plain rows a power of two apart, without smaller levels.
+    Raster8888,
 }
 impl Format {
     pub fn code(self) -> u32 {
@@ -22,6 +24,7 @@ impl Format {
             Format::Luminance => 5,
             Format::LuminanceAlpha => 7,
             Format::Etc1 => 8,
+            Format::Raster8888 => 16,
         }
     }
     pub fn from_code(code: u32) -> Option<Self> {
@@ -30,7 +33,7 @@ impl Format {
     /// Bytes of one element (a texel, or an ETC1 block) and the elements of a micro-tile.
     fn element(self) -> (usize, [usize; 2]) {
         match self {
-            Format::Rgba8888 => (4, [4, 4]),
+            Format::Rgba8888 | Format::Raster8888 => (4, [4, 4]),
             Format::Rgb565 | Format::LuminanceAlpha => (2, [8, 4]),
             Format::Luminance => (1, [8, 8]),
             Format::Etc1 => (8, [2, 4]),
@@ -109,10 +112,17 @@ impl Texture {
 /// A `.tex` file: magic, format, width, height, levels, offset of level 0, then
 /// the bytes as the hardware reads them.
 const MAGIC: u32 = 0x4234_5854;
+pub const HEAD: usize = 24;
 impl Texture {
     pub fn to_file(&self) -> Vec<u8> {
         let head = [MAGIC, self.format.code(), self.size[0], self.size[1], self.levels, self.base as u32];
         head.iter().flat_map(|w| w.to_le_bytes()).chain(self.data.iter().copied()).collect()
+    }
+    /// The texture without its data, which is the bytes from `HEAD` on.
+    pub fn head(bytes: &[u8]) -> Option<Self> {
+        let head: [u32; 6] = std::array::from_fn(|n| bytes.get(n * 4..n * 4 + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())));
+        (head[0] == MAGIC).then_some(())?;
+        Some(Self { format: Format::from_code(head[1])?, size: [head[2], head[3]], levels: head[4], base: head[5] as usize, data: Vec::new() })
     }
     pub fn from_file(bytes: &[u8]) -> Option<Self> {
         let (head, data) = bytes.split_at_checked(24)?;
@@ -140,7 +150,7 @@ impl Texture {
 pub fn encode(format: Format, size: [usize; 2], rgba: &[u8]) -> Vec<u8> {
     let texels = || rgba.chunks_exact(4).enumerate();
     match format {
-        Format::Rgba8888 => rgba.to_vec(),
+        Format::Rgba8888 | Format::Raster8888 => rgba.to_vec(),
         Format::Luminance => texels().map(|(_, p)| p[0]).collect(),
         Format::LuminanceAlpha => texels().flat_map(|(_, p)| [p[0], p[1]]).collect(),
         Format::Rgb565 => texels()

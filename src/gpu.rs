@@ -128,10 +128,12 @@ pub struct Target {
     /// First and last pixel to draw, across and down; tiles outside keep what
     /// they have.
     pub window: [[u32; 2]; 2],
+    /// Pixels from one row to the next, with those outside the picture.
+    pub row: u32,
 }
 impl Target {
     pub fn new(bus: u32, size: [u32; 2]) -> Self {
-        Self { bus, size, multisample: false, tiled: false, window: size.map(|n| [0, n]) }
+        Self { bus, size, multisample: false, tiled: false, window: size.map(|n| [0, n]), row: size[0] }
     }
     fn tile(&self) -> u32 {
         if self.multisample { 32 } else { 64 }
@@ -141,7 +143,17 @@ impl Target {
     }
 }
 
-/// Geometry in GPU memory: interleaved vertices and 16-bit triangle indices.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Shape {
+    Points = 0,
+    Lines = 1,
+    LineLoop = 2,
+    LineStrip = 3,
+    #[default]
+    Triangles = 4,
+}
+/// Geometry in GPU memory: interleaved vertices and 16-bit indices, or none for
+/// vertices in their order.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Mesh {
     pub vertices: u32,
@@ -150,10 +162,11 @@ pub struct Mesh {
     pub indices: u32,
     pub count: u32,
     pub last: u32,
+    pub shape: Shape,
 }
 
 pub struct Pass {
-    target: Target,
+    pub target: Target,
     list: Cl,
     config: u32,
     pub draws: usize,
@@ -239,13 +252,23 @@ impl Pass {
         word(32, cs);
         let record = arena.write(&record[..36 + 8 * arrays], 16)?;
         self.list.u8(cl::GL_SHADER_STATE).u32(record | arrays as u32);
-        self.triangles(mesh);
+        self.primitives(mesh);
         Ok(())
     }
-    pub fn triangles(&mut self, mesh: &Mesh) {
-        self.list.u8(cl::INDEXED_PRIMITIVES).u8(4 | (1 << 4)).u32(mesh.count).u32(mesh.indices).u32(mesh.last);
+    /// The mesh again, with the shaders the list has.
+    pub fn primitives(&mut self, mesh: &Mesh) {
+        if mesh.indices != 0 {
+            self.list.u8(cl::INDEXED_PRIMITIVES).u8(mesh.shape as u8 | (1 << 4)).u32(mesh.count).u32(mesh.indices).u32(mesh.last);
+        } else {
+            self.list.u8(cl::ARRAY_PRIMITIVES).u8(mesh.shape as u8).u32(mesh.count).u32(0);
+        }
         self.draws += 1;
-        self.triangles += mesh.count as usize / 3;
+        if mesh.shape == Shape::Triangles {
+            self.triangles += mesh.count as usize / 3;
+        }
+    }
+    pub fn line_width(&mut self, pixels: f32) {
+        self.list.u8(cl::LINE_WIDTH).f32(pixels);
     }
     /// Ends the lists. The renderer waits for the binner by the hardware's
     /// semaphore, so both can start at once.
@@ -256,7 +279,7 @@ impl Pass {
         let [[x0, x1], [y0, y1]] = t.window.map(|[from, to]| [from / t.tile(), to.div_ceil(t.tile())]);
         let mut r = Cl::default();
         r.u8(cl::CLEAR_COLORS).u32(clear).u32(clear).u32(0x00ff_ffff).u8(0);
-        r.u8(cl::TILE_RENDERING_MODE).u32(t.bus).u16(t.size[0] as u16).u16(t.size[1] as u16).u16(t.multisample as u16 | (1 << 2) | (t.tiled as u16) << 6);
+        r.u8(cl::TILE_RENDERING_MODE).u32(t.bus).u16(t.row as u16).u16(t.size[1] as u16).u16(t.multisample as u16 | (1 << 2) | (t.tiled as u16) << 6);
         r.u8(cl::TILE_COORDINATES).u8(0).u8(0).u8(cl::STORE_TILE_BUFFER_GENERAL).u16(0).u32(0);
         r.u8(cl::WAIT_ON_SEMAPHORE);
         for y in y0..y1 {

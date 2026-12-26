@@ -72,3 +72,64 @@ pub fn catch_signals() {
         libc::signal(libc::SIGINT, handler);
     }
 }
+
+/// Every finger on the panel, for an app: x and y in 0..1 of a picture turned
+/// as `view.rs` turns it.
+pub struct Fingers {
+    file: File,
+    /// By slot: whether it is down, and where, in 0..1 of the panel.
+    slots: [(bool, [f32; 2]); 10],
+    slot: usize,
+    most: [f32; 2],
+    turn: f32,
+    /// Since when the one finger rests, and where it came down.
+    rest: Option<(Instant, [f32; 2])>,
+}
+impl Fingers {
+    pub fn open(_size: [u32; 2], turn: f32) -> Option<Self> {
+        let panel = Panel::open()?;
+        // input_absinfo: value, minimum, maximum, fuzz, flat, resolution.
+        let most = [ABS_MT_POSITION_X, ABS_MT_POSITION_X + 1].map(|axis| {
+            let mut info = [0i32; 6];
+            // _IOR('E', 0x40 + axis, struct input_absinfo)
+            let request = (2u64 << 30) | (24 << 16) | (0x45 << 8) | (0x40 + axis as u64);
+            let ok = unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&panel.file), request as _, info.as_mut_ptr()) } >= 0;
+            if ok && info[2] > 0 { info[2] as f32 } else { 4095.0 }
+        });
+        Some(Self { file: panel.file, slots: [(false, [0.0; 2]); 10], slot: 0, most, turn, rest: None })
+    }
+    pub fn read(&mut self) -> Vec<f32> {
+        let mut event = [0u8; 24];
+        while matches!(self.file.read(&mut event), Ok(24)) {
+            let [kind, code] = [16, 18].map(|n| u16::from_le_bytes([event[n], event[n + 1]]));
+            let value = i32::from_le_bytes(event[20..].try_into().unwrap());
+            if kind != 3 {
+                continue;
+            }
+            let slot = &mut self.slots[self.slot.min(9)];
+            match code as u32 {
+                0x2f => self.slot = value.max(0) as usize,
+                0x39 => slot.0 = value >= 0,
+                ABS_MT_POSITION_X => slot.1[0] = value as f32 / self.most[0],
+                0x36 => slot.1[1] = value as f32 / self.most[1],
+                _ => {}
+            }
+        }
+        // The panel's right edge is the picture's top when `turn` is 1.
+        let turn = self.turn;
+        let place = |[x, y]: [f32; 2]| if turn > 0.0 { [y, 1.0 - x] } else if turn < 0.0 { [1.0 - y, x] } else { [x, y] };
+        let down: Vec<[f32; 2]> = self.slots.iter().filter(|s| s.0).map(|s| place(s.1)).collect();
+        self.rest = match (down.len(), self.rest) {
+            (1, Some((at, from))) if (down[0][0] - from[0]).abs() + (down[0][1] - from[1]).abs() < 0.03 => Some((at, from)),
+            (1, None) => Some((Instant::now(), down[0])),
+            // A finger that moved is not resting, until it lifts.
+            (1, Some(_)) => Some((Instant::now() + HOLD * 1000, [9.0; 2])),
+            _ => None,
+        };
+        down.concat()
+    }
+    /// A finger has rested in one place for a second and a half.
+    pub fn held(&self) -> bool {
+        self.rest.is_some_and(|(at, _)| at.elapsed() > Duration::from_millis(1500))
+    }
+}

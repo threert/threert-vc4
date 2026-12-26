@@ -344,7 +344,7 @@ fn dome(heap: &mut Firmware) -> io::Result<Mesh> {
         }
     }
     let count = indices.len() as u32 / 2;
-    Ok(Mesh { vertices: heap.upload(&vertices, 16)?.bus, indices: heap.upload(&indices, 16)?.bus, stride: 20, count, last: (nx as u32 + 1) * (ny as u32 + 1) - 1 })
+    Ok(Mesh { vertices: heap.upload(&vertices, 16)?.bus, indices: heap.upload(&indices, 16)?.bus, stride: 20, count, last: (nx as u32 + 1) * (ny as u32 + 1) - 1, ..Default::default() })
 }
 
 impl World {
@@ -480,7 +480,7 @@ impl World {
             let e = &self.street.entries[n];
             let b = &self.street.batches[e.batch];
             let (origin, unit, material) = (b.origin, b.unit, b.material);
-            let mesh = Mesh { vertices: b.vertices, stride: 20, indices: e.first, count: e.count, last: b.last };
+            let mesh = Mesh { vertices: b.vertices, stride: 20, indices: e.first, count: e.count, last: b.last, ..Default::default() };
             self.batch(cam, origin, unit, o.turn);
             pass.draw_with(&mut frame.arena, &self.bundle.materials[table[material]], streams[material], &self.env, &mesh)?;
         }
@@ -565,7 +565,7 @@ fn film(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], o: 
     }
     let Rig { v3d, heap, panel } = rig;
     let (v3d, map) = (&*v3d, &heap.map);
-    let targets: Vec<Target> = panel.pages.iter().map(|p| Target { multisample: o.multisample, ..Target::new(p.bus, panel.size) }).collect();
+    let targets: Vec<Target> = (0..panel.pages.len()).map(|n| Target { multisample: o.multisample, ..panel.target(n) }).collect();
     let limit = Duration::from_millis(1500);
     let (pace, step) = (o.pace, panel.refresh().as_secs_f32() * o.pace as f32);
     let mut panel_touch = touch::Panel::open();
@@ -726,7 +726,7 @@ fn play(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], arg
     let map = unsafe { &*map };
     for (n, &seconds) in o.at.iter().enumerate() {
         let page = n % 2;
-        let target = Target { multisample: o.multisample, ..Target::new(rig.panel.pages[page].bus, rig.panel.size) };
+        let target = Target { multisample: o.multisample, ..rig.panel.target(page) };
         let mut took = Vec::new();
         let mut built = None;
         for _ in 0..2 {
