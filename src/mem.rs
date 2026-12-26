@@ -121,19 +121,37 @@ impl Dumb {
         let _ = drm(card, 0xb4, &mut [self.handle]);
     }
 }
-/// The physical address behind one of this process's pages.
-pub fn physical(at: *const u8) -> io::Result<u32> {
-    use std::os::unix::fs::FileExt;
-    unsafe { at.read_volatile() };
-    let mut entry = [0; 8];
-    File::open("/proc/self/pagemap")?.read_exact_at(&mut entry, at as u64 / 4096 * 8)?;
-    let entry = u64::from_le_bytes(entry);
-    let frame = entry & ((1 << 55) - 1);
-    // V3D reaches the first gigabyte.
-    if entry >> 63 == 0 || frame == 0 || frame >= 1 << 18 {
-        return Err(io::Error::other(format!("no address for a page of the GPU's memory ({entry:#x})")));
+/// The physical address of a buffer of the display driver, mapped at `at`. The
+/// kernel does not tell it, not even in `/proc/self/pagemap`: this writes a mark
+/// into the buffer's first bytes and looks for it at the start of every page.
+pub fn physical(at: *mut u8) -> io::Result<u32> {
+    use std::sync::atomic::{fence, AtomicU32, Ordering};
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let mark = [0x7ec0_0000 | COUNT.fetch_add(1, Ordering::Relaxed), std::process::id(), time.subsec_nanos(), time.as_secs() as u32];
+    let words = at.cast::<u32>();
+    (0..4).for_each(|n| unsafe { words.add(n).write_volatile(mark[n]) });
+    fence(Ordering::SeqCst);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("dsb sy")
+    };
+    let memory = DevMem::open()?;
+    for line in fs::read_to_string("/proc/iomem")?.lines().filter(|l| !l.starts_with(' ') && l.ends_with("System RAM")) {
+        let range = line.split(' ').next().and_then(|r| r.split_once('-'));
+        let Some((Ok(from), Ok(to))) = range.map(|(a, b)| (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))) else { continue };
+        // V3D reaches the first gigabyte.
+        let end = (to + 1).min(1 << 30);
+        if from >= end {
+            continue;
+        }
+        let map = memory.map(from as u32, end - from)?;
+        if let Some(page) = (0..end - from).step_by(4096).find(|&page| (0..4).all(|n| map.read(page + n * 4) == mark[n])) {
+            (0..4).for_each(|n| unsafe { words.add(n).write_volatile(0) });
+            return Ok((from + page) as u32);
+        }
     }
-    Ok((frame as u32) << 12 | (at as usize as u32 & 0xfff))
+    Err(io::Error::other("a buffer of the display driver is not in the memory that V3D reaches"))
 }
 
 /// The firmware's heap, by property tags:

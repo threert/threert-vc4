@@ -92,7 +92,7 @@ impl Panel {
             let bus = {
                 let mut map = panel.card.map_dumb_buffer(&mut buffer)?;
                 map.fill(0);
-                physical(map.as_ptr())? | BUS_ALIAS
+                physical(map.as_mut_ptr())? | BUS_ALIAS
             };
             let fb = panel.card.add_planar_framebuffer(&Xbgr(&buffer, size), FbCmd2Flags::empty())?;
             panel.pages.push(Page { buffer, fb, bus });
