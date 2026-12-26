@@ -9,6 +9,7 @@
 // one varying, texel or uniform. Sums of products become dot products.
 import { Graph, hoist, lift, plant, type Node, type Portable } from "./hir.ts";
 import type { Material } from "./material.ts";
+import { type Argument, Steps } from "./once.ts";
 import type { Attribute, Link } from "./tsl.ts";
 
 export type Kind = "float" | "half";
@@ -548,6 +549,47 @@ export function compileCg(m: Material & { link: Link }): CgMaterial {
     samplers: [...fs.samplers].map((name) => ({ name, bias: [...(biases.get(name) ?? [0])][0]! })),
     blend: !out.blend ? "none" : left ? "premultiplied" : "add", depth: out.depth !== false, shape: m.shape ?? "triangles",
   };
+}
+const FORMATS: Attribute["format"][] = ["f32", "f16", "i16", "i16n", "u8", "u8n"];
+/** The file the Vita's runtime reads: little-endian 32-bit words, with text and
+ *  GXP programs padded to whole ones. A component of a uniform is a pair as in
+ *  `bundle` of material.ts: 0 and a constant, 1 and a name's index, 5 and a step's. */
+export function bundleCg(materials: { material: CgMaterial; vertex: Uint8Array; fragment: Uint8Array }[]): Uint8Array {
+  const words: number[] = [], names: string[] = [];
+  const name = (key: string) => { let at = names.indexOf(key); if (at < 0) at = names.push(key) - 1; return at; };
+  const bytes = (b: Uint8Array) => {
+    words.push(b.length);
+    for (let n = 0; n < b.length; n += 4) words.push(((b[n] ?? 0) | ((b[n + 1] ?? 0) << 8) | ((b[n + 2] ?? 0) << 16) | ((b[n + 3] ?? 0) << 24)) >>> 0);
+  };
+  const text = (s: string) => bytes(new TextEncoder().encode(s));
+  const stage = ({ f, h }: CgStage, gxp: Uint8Array) => {
+    const steps = new Steps(), argument = (a: Argument): [number, number] => ("word" in a ? [0, a.word] : "name" in a ? [1, name(a.name)] : [5, a.step]);
+    for (const keys of [f, h]) {
+      words.push(keys.length);
+      for (const key of keys) {
+        if (key === undefined) words.push(0, 0);
+        else if (key.startsWith("=")) words.push(...argument(steps.add(key.slice(1))));
+        else if (key.startsWith("const:")) words.push(0, Number(key.slice(6)));
+        else words.push(1, name(key));
+      }
+    }
+    words.push(steps.list.length);
+    for (const { op, args } of steps.list) words.push(op, args.length, ...args.flatMap(argument));
+    bytes(gxp);
+  };
+  words.push(0x314d5847, 1, materials.length);
+  for (const { material: m, vertex, fragment } of materials) {
+    text(m.name);
+    words.push(["none", "premultiplied", "add"].indexOf(m.blend), m.depth ? 1 : 0, m.shape === "lines" ? 1 : 0, m.strides.length, ...m.strides, m.attributes.length);
+    for (const a of m.attributes) { text(`a_${identifier(a.name)}`); words.push(a.stream, a.offset, FORMATS.indexOf(a.format), a.size); }
+    words.push(m.samplers.length);
+    for (const s of m.samplers) { text(`s_${identifier(s.name)}`); words.push(name(s.name), new Uint32Array(new Float32Array([s.bias]).buffer)[0]!); }
+    stage(m.vertex, vertex);
+    stage(m.fragment, fragment);
+  }
+  words.push(names.length);
+  names.forEach(text);
+  return new Uint8Array(new Uint32Array(words).buffer);
 }
 /** The graph's vectors of which all components matter to `roots`. */
 function live(g: Graph, roots: Node[]): Node[][] {
