@@ -50,6 +50,7 @@ Levels of detail follow what the thing is (`scenes/edinburgh/lods.py`): stones o
 
 - The arithmetic of a pixel is the limit. Each street material has programs for what is there: lamps lit or none, wet ground or dry, shade of people and cars or none, beams of headlights or none. A wall by day takes 40 instructions of the 55 with lamps, wet paving 102 to 131.
 - The mortar between stones is one sheet that goes on below them. `sight` finds the triangles that have other paving over them, and they are drawn after everything else; before that, each pixel of the ground was shaded twice.
+- Linux keeps 6 MB free while a program runs, not the 16 MB of Raspberry Pi OS (`tools/play.sh`). With 16, the script's pages went to compressed swap and single ticks took 100 to 370 ms.
 - When a picture takes too long, people and cars get coarser and rain thinner (`src/play/stage.rs`). A frame that comes a refresh late is followed by one that comes earlier.
 
 The cars' coat mirrors the street at every pixel, so their normals matter more than their shape. `scenes/edinburgh/cars.py` fits the normals of 13,500 triangles to the original 829,000 by least squares, and of the two levels after it, which have the same coat and glass.
