@@ -26,6 +26,10 @@ export const street: Layout = {
   },
 };
 const LAMP = 16, GLOW = 8;
+/** Normals come from a level coarser: two bytes a texel from SDRAM are what a
+ *  pixel waits for most. */
+const SOFT = Number(process.env.SOFT ?? 1);
+const normals = (name: string, uv: any): any => { const t = texture(map(`${name}-n`, "linear"), uv); return SOFT ? t.bias(SOFT) : t; };
 
 const map = (name: string, encoding = "sqrt"): N => {
   const t = new THREE.Texture();
@@ -79,101 +83,98 @@ const circuit = select(signed.lessThan(0), number("arcade"), number("lamps"));
 const lampLight = signed.mul(signed).mul(LAMP).mul(circuit);
 const flux = attr("flux").mul(attr("flux"));
 const sunLight = dot(flux, uniform(new THREE.Vector2()).setName("sunMix"));
-const tint = attr("tint").mul(attr("tint"));
-/** three's FogExp2: exp(-(density d)^2); \`fog\` is density^2 log2(e). */
+/** three's FogExp2: exp(-(density d)^2); `fog` is density^2 log2(e). */
 const clear = dot(fromEye, fromEye).mul(number("fog").negate()).exp2();
 
-const smooth = varying(tint.mul(sky.add(sun.mul(sunLight))), "smooth");
+// Light uniforms carry the exposure, and each vertex the share the haze leaves,
+// so a pixel multiplies its maps by these and adds `fogged`.
+const tint = attr("tint").mul(attr("tint")).mul(clear);
+const daylight = tint.mul(sky.add(sun.mul(sunLight)));
+const lampTint = tint.mul(lampColour);
+const glow = tint.mul(attr("glow").mul(attr("glow")).mul(GLOW).mul(number("signs")));
+const fogged = haze.mul(float(1).sub(clear));
 // Divided by its own cosine, so a flat normal gives the baked value back.
-const lampVector = varying(vec4(L.mul(lampLight.div(max(L.z, 0.3))), 0).xyz, "lampVector");
-const lampTint = varying(tint.mul(lampColour), "lampTint");
-const fogged = varying(vec4(haze.mul(float(1).sub(clear)), clear), "fogged");
-const glow = varying(tint.mul(attr("glow").mul(attr("glow")).mul(GLOW).mul(number("signs"))), "glow");
+const lampVector = L.mul(lampLight.div(max(L.z, 0.3)));
+/** All light on a surface without a normal map. */
+const flat = daylight.add(lampTint.mul(lampVector.z.max(0))).add(glow);
+const fog = (c: N): N => c.add(varying(fogged, "fogged"));
 
-/** Exposure, a filmic curve and the display's square root in one step per
- *  channel: sqrt(n / d) = n / sqrt(n d). */
-export function display(c: N): N {
-  const x = c.mul(number("exposure"));
-  const n = x.mul(x.mul(2.35).add(0.06));
-  const d = x.mul(x.mul(2.35).add(0.92)).add(0.17);
-  return n.mul(n.mul(d).add(1e-6).inverseSqrt());
-}
-/** The mirror image's code: sqrt(x / (1 + x)), without exposure. */
+/** A filmic curve and the display's square root, fitted together within 0.02:
+ *  x / sqrt(x^2 + a x + b). `Options::exposure` in edinburgh.rs has its scale. */
+export const display = (c: N): N => c.mul(c.mul(c.add(0.3178)).add(0.0217).inverseSqrt());
+/** The mirror image's code: sqrt(x / (1 + x)). */
 const encode = (c: N): N => c.mul(c.mul(c.add(1)).add(1e-6).inverseSqrt());
-const fog = (c: N): N => c.mul(fogged.w).add(fogged.xyz);
-/** x and y of a normal map; z stays near one for these gentle maps. */
-const bump = (name: string, uv: N, strength: number): N => texture(map(name, "linear"), uv).xw.mul(2).sub(1).mul(strength);
 
-const masonry = (name: string, strength: number, scale = 2): Material => {
+const masonry = (name: string): Material => {
   const uv = attr("uv");
   const albedo = texture(map(name), uv).rgb;
-  const n = bump(`${name}-n`, uv, strength);
-  const lit = max(dot(lampVector.xy, n).add(lampVector.z), 0);
+  const t = normals(name, uv);
+  // The normal is (1.2 t - 0.6, near 1). Its product with the lamp vector, in t:
+  const v = lampVector;
+  const lamp = varying(vec3(v.x.mul(1.2), v.y.mul(1.2), v.z.sub(v.x.add(v.y).mul(0.6))), "lamp");
+  const lit = max(lamp.x.mul(t.x).add(lamp.y.mul(t.w)).add(lamp.z), 0);
   // The sky lights upward tilts more than downward ones.
-  const open = n.y.mul(0.35).add(1);
-  return material({ name, layout: street, clipWords: 2, color: display(fog(albedo.mul(scale).mul(smooth.mul(open).add(lampTint.mul(lit))))) });
+  const open = t.w.mul(0.42).add(0.79);
+  return material({ name, layout: street, clipWords: 2, color: display(fog(albedo.mul(varying(daylight.mul(2), "daylight").mul(open).add(varying(lampTint.mul(2), "lampTint").mul(lit))))) });
 };
 
 /** Railings, doors, glass, lamps: one colour, no maps. */
-const plain = material({ name: "plain", layout: street, clipWords: 2, color: display(fog(smooth.add(lampTint.mul(lampVector.z.max(0))).add(glow))) });
-/** Lit shop fronts and rooms. */
-const lit = (name: string): Material => {
-  const picture = texture(map(name), attr("uv")).rgb;
-  return material({ name, layout: street, clipWords: 2, color: display(fog(picture.mul(smooth.add(lampTint.mul(lampVector.z.max(0))).add(glow)))) });
-};
+const plain = (name: string, finish: (c: N) => N) => material({ name, layout: street, clipWords: 2, color: finish(varying(flat.add(fogged), "flat")) });
+/** One map under vertex light: lit shop fronts and rooms, and everything in
+ *  the mirror. */
+const simple = (name: string, picture: string, scale: number, finish: (c: N) => N): Material =>
+  material({ name, layout: street, clipWords: 2, color: finish(fog(texture(map(picture), attr("uv")).rgb.mul(varying(flat.mul(scale), "light")))) });
 
-/** Wet paving: the stone's own colour, darkened, under a film that mirrors
- *  the street. `mirror` holds the scene seen from below the pavement. */
 /** World directions across and up the picture, times how far a slope of the
- *  film moves the mirror image: \`rippleX\`, \`rippleY\`. */
+ *  film moves the mirror image: `rippleX`, `rippleY`. */
 const ripples = varying(vec4(...["rippleX", "rippleY"].flatMap((name) => { const v = colour(name); return [dot(v, T), dot(v, up)]; })), "ripples");
-const eyeInFrame = varying(inFrame(fromEye.negate()), "eyeInFrame");
+const eyeInFrame = varying(inFrame(normalize(fromEye.negate())), "eyeInFrame");
+/** How much of the mirror image arrives: none from the sides of the slabs, and
+ *  none on the bed below near slabs, which stand in its light. */
+const standing = smoothstep(0.77, 0.965, abs(N.z)).mul(clear).mul(number("mirrorGain"));
+/** The same stone without any water: what `ground` is while `wet` is zero. */
+const dryGround = (name: string, albedo: N, grain: string, uv: N): Material => {
+  const n = normals(grain, uv).xy;
+  const v = lampVector;
+  const lamp = varying(vec3(v.x.mul(1.1), v.y.mul(1.1), v.z.sub(v.x.add(v.y).mul(0.55))), "lamp");
+  const lit = max(lamp.x.mul(n.x).add(lamp.y.mul(n.y)).add(lamp.z), 0);
+  return material({ name, layout: street, clipWords: 2, color: display(fog(albedo.mul(varying(daylight.mul(2), "daylight").add(varying(lampTint.mul(2), "lampTint").mul(lit))))) });
+};
 interface Paving { name: string; colour?: N; grain: string; uv: N; far?: boolean }
-const ground = ({ name, colour, grain: map1, uv, far }: Paving): Material => {
-  const grain = texture(map(`${map1}-n`, "linear"), uv);
+/** Wet paving: the stone's own colour, darkened, under a film that mirrors the
+ *  street. `mirror` holds the scene seen from below the pavement. */
+const ground = ({ name, colour: albedo, grain: map1, uv, far }: Paving): Material => {
+  const grain = normals(map1, uv);
   const n = grain.xy.mul(2).sub(1);
-  const rough = grain.z;
-  const wet = number("wet");
   const place = varying(positionLocal.xy.mul(number("unit")).add(uniform(new THREE.Vector2()).setName("basinOrigin")).mul(vec2(1 / 160, 1 / 104)), "place");
-  // As walk/pavement.ts: standing water where the paving is low.
+  // As walk/pavement.ts: standing water where the paving is low. `flood` holds
+  // what depends on the wetness alone.
   const level = texture(map("basin", "linear"), place).x.add(n.x.mul(0.35)).saturate();
-  const flood = colour ? smoothstep(0.185, 1.23, wet.mul(0.79).add(level.mul(0.67))).mul(wet) : float(1);
-  const calm = float(1).sub(flood.mul(0.8));
-  const tilt = n.mul(calm).mul(0.55);
-  const lampShare = max(dot(lampVector.xy, tilt).add(lampVector.z), 0);
-  const light = smooth.add(lampTint.mul(lampShare));
-  const body = colour ? colour.mul(float(1).sub(flood.mul(0.43))).mul(light) : light.mul(0.5);
+  const deep = level.mul(0.641).add(number("flood")).saturate();
+  const wet = number("wet");
+  const flood = albedo ? deep.mul(deep).mul(float(3).sub(deep.mul(2))).mul(wet) : float(1);
+  const tilt = n.mul(flood.mul(-0.44).add(0.55));
+  const v = varying(lampVector, "lampVector");
+  const light = varying(daylight, "daylight").add(varying(lampTint, "lampTint").mul(max(dot(v.xy, tilt).add(v.z), 0)));
+  const body = albedo ? albedo.mul(light).mul(flood.mul(-0.86).add(2)) : light.mul(0.5);
   // The mirror image, moved along the screen by the slope of the film.
-  const inverse = eyeInFrame.dot(eyeInFrame).inverseSqrt();
-  const cosine = eyeInFrame.z.add(dot(eyeInFrame.xy, tilt)).mul(inverse).saturate();
-  const shift = vec2(dot(ripples.xy, tilt), dot(ripples.zw, tilt));
-  const image = texture(map("mirror", "linear"), screenUV.add(shift)).rgb;
+  const edge = float(1).sub(eyeInFrame.z.add(dot(eyeInFrame.xy, tilt))).saturate();
+  const image = texture(map("mirror", "linear"), screenUV.add(vec2(dot(ripples.xy, tilt), dot(ripples.zw, tilt)))).rgb;
   const seen = image.mul(image);
   const radiance = seen.div(vec3(1.004).sub(seen));
-  const edge = float(1).sub(cosine);
   const e2 = edge.mul(edge);
   const fresnel = e2.mul(e2).mul(edge).mul(0.95).add(0.035);
-  const film = mix(float(1).sub(rough).mul(0.55), 1, flood).mul(wet);
-  // Seen through the joints of near slabs, the bed is in their shadow.
-  const gloss = far ? film.mul(inverse.mul(-14).add(1.6).saturate()) : film;
-  return material({ name, layout: street, clipWords: 2, color: display(fog(body.add(radiance.mul(fresnel.mul(gloss)).mul(number("mirrorGain"))))) });
+  const dry = grain.z.mul(-0.55).add(0.55);
+  const gloss = mix(dry, 1, flood).mul(varying(far ? standing.mul(dot(fromEye, fromEye).mul(0.004).sub(0.4).saturate()) : standing, "standing")).mul(wet);
+  return material({ name, layout: street, clipWords: 2, color: display(fog(body.add(radiance.mul(fresnel.mul(gloss))))) });
 };
 const metres = varying(positionLocal.xy.mul(number("unit")), "metres");
-const paving = (name: string): Material => ground({ name, colour: texture(map(name), attr("uv")).rgb.mul(2), grain: name, uv: attr("uv") });
+const paving = (name: string): Material => ground({ name, colour: texture(map(name), attr("uv")).rgb, grain: name, uv: attr("uv") });
 /** Under the setts, and in place of them from about 15 m on. */
-const bed = ground({ name: "bed", colour: texture(map("bed"), attr("uv")).rgb, grain: "road", uv: metres.mul(0.696), far: true });
+const bed = ground({ name: "bed", colour: texture(map("bed"), attr("uv")).rgb.mul(0.5), grain: "road", uv: metres.mul(0.696), far: true });
+const picture = (name: string): N => texture(map(name), attr("uv")).rgb;
+const dry = [...["road", "flags", "paving"].map((name) => dryGround(`${name}.dry`, picture(name), name, attr("uv"))), dryGround("bed.dry", picture("bed").mul(0.5), "road", metres.mul(0.696))];
 const water = ground({ name: "water", grain: "road", uv: metres.mul(0.3) });
-
-/** In the mirror image: vertex light only. */
-const far = (name: string): Material => material({
-  name: `${name}.far`, layout: street, clipWords: 2,
-  color: encode(fog(texture(map(name), attr("uv")).rgb.mul(2).mul(smooth.add(lampTint.mul(lampVector.z.max(0)))))),
-});
-const farPlain = material({ name: "plain.far", layout: street, clipWords: 2, color: encode(fog(smooth.add(lampTint.mul(lampVector.z.max(0))).add(glow))) });
-const farLit = (name: string): Material => material({
-  name: `${name}.far`, layout: street, clipWords: 2,
-  color: encode(fog(texture(map(name), attr("uv")).rgb.mul(smooth.add(lampTint.mul(lampVector.z.max(0))).add(glow)))),
-});
 
 /** The dome. walk/daylight.ts: clouds times a gradient, and the sun's glare. */
 const dome: Layout = { words: 5, attributes: { position: { word: 0, format: "f32", size: 3 }, uv: { word: 3, format: "f32", size: 2 } } };
@@ -185,22 +186,39 @@ const heavens = (name: string, finish: (c: N) => N): Material => {
   return material({ name, layout: dome, clipWords: 3, perspective: false, color: finish(cloud.mul(gradient)) });
 };
 
+const stones = ["blocks", "roof", "rubble", "plaster", "stone", "kirk"];
 export const materials: Material[] = [
-  plain, masonry("blocks", 0.6), masonry("roof", 0.6), masonry("rubble", 0.6), masonry("plaster", 0.6), masonry("stone", 0.6), masonry("kirk", 0.6),
-  lit("fronts"), lit("fabric"), paving("road"), paving("flags"), paving("paving"), bed, water,
-  ...["blocks", "roof", "rubble", "plaster", "stone", "kirk"].map(far), ...["fronts", "fabric"].map(farLit), farPlain, heavens("sky", display), heavens("sky.far", encode),
+  plain("plain", display), ...stones.map(masonry), simple("fronts", "fronts", 1, display), simple("fabric", "fabric", 1, display),
+  paving("road"), paving("flags"), paving("paving"), bed, water, ...dry, heavens("sky", display),
+  plain("plain.far", encode), ...stones.map((name) => simple(`${name}.far`, name, 2, encode)),
+  simple("fronts.far", "fronts", 1, encode), simple("fabric.far", "fabric", 1, encode), heavens("sky.far", encode),
 ];
+
+/** One process per material: `--json` answers with the compiled programs. */
+async function compileApart(names: string[]): Promise<CompiledMaterial[]> {
+  const waiting = names.map((name, n) => ({ name, n })), made: CompiledMaterial[] = [];
+  const worker = async () => {
+    for (let job = waiting.shift(); job; job = waiting.shift()) {
+      const child = Bun.spawn([process.execPath, import.meta.path, job.name, "--json"], { stdout: "pipe", stderr: "inherit" });
+      made[job.n] = JSON.parse(await new Response(child.stdout).text());
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(2, navigator.hardwareConcurrency >> 1) }, worker));
+  return made;
+}
 
 if (import.meta.main) {
   const trials = Number(process.env.TRIALS ?? 300);
   const only = process.argv.slice(2).filter((a) => !a.startsWith("--"));
-  const made: CompiledMaterial[] = [];
-  for (const m of materials.filter((m) => !only.length || only.includes(m.name))) {
-    const start = performance.now();
-    const c = compileMaterial(m, { trials });
-    made.push(c);
-    console.log(`${m.name.padEnd(12)} fs ${String(c.fs.length).padStart(3)} (${c.fs.estimate}) ${c.fs.threaded ? "2 threads" : "1 thread "} ${String(c.fs.varyings.length).padStart(2)} varyings  vs ${String(c.vs.length).padStart(3)}  cs ${c.cs.length}  ${((performance.now() - start) / 1000).toFixed(1)} s`);
-    if (process.argv.includes("--show")) console.log(c.fs.code.map((i, n) => `  ${String(n).padStart(3)} ${show(i)}`).join("\n"));
+  const chosen = materials.filter((m) => !only.length || only.includes(m.name));
+  if (process.argv.includes("--json")) {
+    process.stdout.write(JSON.stringify(compileMaterial(chosen[0]!, { trials })));
+  } else {
+    const made = await compileApart(chosen.map((m) => m.name));
+    for (const c of made) {
+      console.log(`${c.name.padEnd(12)} fs ${String(c.fs.length).padStart(3)} (${c.fs.estimate}) ${c.fs.threaded ? "2 threads" : "1 thread "} ${String(c.fs.varyings.length).padStart(2)} varyings  vs ${String(c.vs.length).padStart(3)}  cs ${c.cs.length}`);
+      if (process.argv.includes("--show")) console.log(c.fs.code.map((i, n) => `  ${String(n).padStart(3)} ${show(i)}`).join("\n"));
+    }
+    await Bun.write(new URL("../../out/edinburgh/materials.qpu", import.meta.url).pathname, bundle(made));
   }
-  await Bun.write(new URL("../../out/edinburgh/materials.qpu", import.meta.url).pathname, bundle(made));
 }

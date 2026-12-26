@@ -61,6 +61,20 @@ root.name = "root";
 root.userData.encoding = "sqrt";
 check("a texture read at a colour of another", texture(root, texture(map, uv()).yx).rgb, (u, v) => [v * v, u * u, (64 / 255) ** 2]);
 
+test("four textures at once keep two threads, on both TMUs", () => {
+  const maps = [0, 1, 2, 3].map((n) => { const t = new THREE.Texture(); t.name = `map${n}`; return t; });
+  const at4 = [uv(), uv().yx, uv().mul(0.5), uv().yx.mul(0.25)];
+  const color = maps.map((m, n) => texture(m, at4[n]).xy).reduce((a, b) => a.add(b)).mul(0.5);
+  const { made, at } = run(vec3(color, texture(root, texture(maps[0], uv()).yx).x), true);
+  expect(made.fs.threaded).toBe(true);
+  const signals = made.fs.code.map((i) => i.sig);
+  expect(signals.includes("ldtmu0") && signals.includes("ldtmu1")).toBe(true);
+  for (const l of lanes) {
+    const [u, v] = [U(l), V(l)], want = [(u * 1.5 + v * 1.25) / 2, (v * 1.5 + u * 1.25) / 2, v * v];
+    want.forEach((w, i) => expect(Math.abs(at(l)[i]! - Math.min(w, 1))).toBeLessThan(0.02));
+  }
+});
+
 test("Discard leaves pixels alone", () => {
   const { out } = run(Fn(() => { Discard(x.greaterThan(0.5)); return vec3(x); })());
   expect(out.colorMask).toEqual(lanes.map((l) => U(l) <= 0.5));

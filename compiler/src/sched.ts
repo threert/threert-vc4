@@ -52,6 +52,8 @@ class Rng {
 const isTlb = (op: Op) => op.out === W.z || op.out === W.color || op.out === W.colorMs;
 const isTmuWrite = (out: number | undefined) => out !== undefined && out >= W.t0s;
 const isSfu = (out: number | undefined) => out !== undefined && out >= W.recip && out <= W.log;
+/** The TMU of a request or of a load. */
+const unit = (op: Op) => (op.sig === "ldtmu1" || (op.out !== undefined && op.out >= W.t1s) ? 1 : 0);
 const isPeripheral = (op: Op) => isTlb(op) || isTmuWrite(op.out) || isSfu(op.out) || !!op.sig;
 
 class Trial {
@@ -75,12 +77,13 @@ class Trial {
   phase = 0;
   /** The request being written, and the ones whose texels are to load. */
   openRequest?: number;
-  requests: number[] = [];
+  /** What each TMU's receive FIFO will give, in order. */
+  requests: number[][] = [[], []];
   uniforms: string[] = [];
   varyings: string[] = [];
   switches: number[] = [];
   stalls = 0;
-  lastTexture: number[] = [];
+  lastTexture: number[][] = [[], []];
 
   constructor(readonly p: Program, readonly info: Info, readonly o: Required<Options>, readonly rng: Rng, readonly noise: number) {
     const size = o.threaded ? 16 : 32;
@@ -147,6 +150,7 @@ class Trial {
       if (before < 0) return false;
       const b = this.p.ops[id]!;
       if (b.out === W.vpmSetup && b.note === "read" ? this.t < before + 4 : this.t <= before && !(isTlb(b) && false)) return false;
+      if (b.out === W.noswap && this.t < before + 3) return false;
       if (op.sig && !o.threaded && b.out !== undefined && this.t < before + 1) return false;
     }
     for (const s of op.src) {
@@ -160,7 +164,7 @@ class Trial {
       if (at < 0 || at >= this.t || this.flagsOwner !== op.flags) return false;
     }
     if (op.request !== undefined) {
-      if (op.sig ? this.requests[0] !== op.request : this.openRequest !== undefined && this.openRequest !== op.request) return false;
+      if (op.sig ? this.requests[unit(op)]![0] !== op.request : this.openRequest !== undefined && this.openRequest !== op.request) return false;
     }
     if (op.sf && this.flagsOwner !== undefined && this.flagsLeft > 0) return false;
     if (isTlb(op) && this.t < 2) return false;
@@ -274,7 +278,7 @@ class Trial {
       return next;
     }
     const limit = this.o.threaded ? 2 : 4;
-    if ((op.out === W.t0t || op.out === W.t1t) && this.requests.length >= limit) return;
+    if ((op.out === W.t0t || op.out === W.t1t) && this.requests[unit(op)]!.length >= limit) return;
     if (op.r4) {
       const next = this.encode(slot, op, undefined);
       if (next) next.dsts.push([op.dst!, { file: "r4", n: 4, ready: this.t + 3 }]);
@@ -452,10 +456,10 @@ class Trial {
       if (op.src.some((s) => s.k === "vary")) this.r5Reader = op.id;
       if (op.sf) { this.flagsOwner = op.id; this.flagsLeft = this.info.flagUsers[op.id]!; }
       if (op.flags !== undefined) this.flagsLeft--;
-      if (op.out === W.t0s || op.out === W.t1s) { this.requests.push(op.request!); this.openRequest = undefined; this.lastTexture.push(t); } else if (op.out === W.t0t || op.out === W.t1t) this.openRequest = op.request;
+      if (op.out === W.t0s || op.out === W.t1s) { this.requests[unit(op)]!.push(op.request!); this.openRequest = undefined; this.lastTexture[unit(op)]!.push(t); } else if (op.out === W.t0t || op.out === W.t1t) this.openRequest = op.request;
       if (op.sig === "ldtmu0" || op.sig === "ldtmu1") {
-        this.requests.shift();
-        const asked = this.lastTexture.shift()!;
+        this.requests[unit(op)]!.shift();
+        const asked = this.lastTexture[unit(op)]!.shift()!;
         if (!this.o.threaded) this.stalls += Math.max(0, this.o.textureLatency - (t + this.stalls - asked));
       }
     }
@@ -553,7 +557,7 @@ function analyze(p: Program, latency: number): Info {
   const height = Array(p.ops.length).fill(0);
   for (let n = p.ops.length - 1; n >= 0; n--) {
     const op = p.ops[n]!;
-    const cost = op.r4 && !op.sig ? 3 : op.out === W.t0s ? latency : 1;
+    const cost = op.r4 && !op.sig ? 3 : op.out === W.t0s || op.out === W.t1s ? latency : 1;
     let h = 0;
     if (op.dst !== undefined) for (const u of users[op.dst]!) h = Math.max(h, height[u.id]);
     for (const f of followers[op.id]!) h = Math.max(h, height[f.id]);

@@ -1,7 +1,6 @@
-//! The EdinburghRT street on bare V3D: the survey `scenes/edinburgh/cook.py`
-//! wrote, the walk `record.ts` recorded, and the materials `materials.ts`
-//! compiled. Selection of batches and detail follows that project's
-//! `vita/src/city.rs`.
+//! The EdinburghRT street on bare V3D: the triangles that `sight` found along
+//! the walk, the walk `record.ts` recorded, and the materials `materials.ts`
+//! compiled.
 use crate::{
     bench::{write_ppm, Rig},
     bundle::Bundle,
@@ -16,10 +15,14 @@ use std::{
 };
 
 type Vec3 = [f32; 3];
-const LEVELS: usize = 16;
-const NAMES: [&str; 13] = ["plain", "blocks", "roof", "rubble", "plaster", "stone", "kirk", "fronts", "fabric", "road", "flags", "paving", "water"];
+const NAMES: [&str; 14] = ["plain", "blocks", "roof", "rubble", "plaster", "stone", "kirk", "fronts", "fabric", "road", "flags", "paving", "water", "bed"];
 /// Materials from here on lie on the ground and carry the mirror image.
 const WET: usize = 9;
+/// Puddles, there after rain, and the land under the paving.
+const WATER: usize = 12;
+const LAND: usize = 13;
+/// Less rain than this leaves no mark.
+const DRY: f32 = 0.02;
 const TOUR: usize = 144;
 const LIGHT: usize = 22;
 /// The surveyed paving, as `cook.py` has it.
@@ -56,18 +59,19 @@ impl Camera {
         let eye = sub(self.eye, scale(n, k * (self.eye[2] - z)));
         Self { eye, axes: self.axes.map(|a| sub(a, scale(n, k * dot(a, n)))), tan: self.tan }
     }
-    /// Local units at `origin` to clip space, z in -w..w. `turned` rotates the
-    /// picture by a quarter turn, for a panel that lies on its side.
     /// z in clip space is the first times w plus the second. The street ends at
     /// 0.998 of the depth range; the dome is behind it.
     const DEPTH: [f32; 2] = {
         let (near, far) = (0.125, 790.0);
         [0.998 * (far + near) / (far - near), -0.998 * 2.0 * near * far / (far - near)]
     };
-    fn matrix(&self, origin: Vec3, unit: f32, turned: bool) -> [f32; 16] {
+    /// Local units at `origin` to clip space, z in -w..w. `turn` is a quarter
+    /// turn of the picture, for a panel that lies on its side: 1 puts its top
+    /// at the panel's right edge, -1 at the left.
+    fn matrix(&self, origin: Vec3, unit: f32, turn: f32) -> [f32; 16] {
         let offset = sub(origin, self.eye);
         let [x, y, f] = self.axes;
-        let [x, y] = if turned { [y, scale(x, -1.0)] } else { [x, y] };
+        let [x, y] = if turn != 0.0 { [scale(y, turn), scale(x, -turn)] } else { [x, y] };
         let [a, b] = Self::DEPTH;
         let depth = dot(f, offset);
         let row = |v: Vec3, w: f32| [v[0] * unit, v[1] * unit, v[2] * unit, w];
@@ -98,43 +102,26 @@ struct Batch {
     /// The strongest lamps here: index and candela.
     lamps: [(usize, f32); 3],
 }
-struct Prefixes {
+/// Triangles of one batch that a place shows, and the box around them.
+struct Entry {
+    center: Vec3,
+    half: Vec3,
     batch: usize,
-    indices: u32,
-    counts: [u16; LEVELS],
+    first: u32,
+    count: u32,
 }
-impl Prefixes {
-    fn count(&self, bias: i32, level: usize) -> u32 {
-        if level > LEVELS {
-            return 0;
-        }
-        self.counts[((level as i32 - bias).max(0) as usize).min(LEVELS - 1)] as u32
-    }
-}
-struct Draw {
-    list: usize,
-    indices: u32,
-    distance2: f32,
-}
-#[derive(Default)]
-struct Draws {
-    ranges: Vec<Draw>,
-    scratch: Vec<(usize, i32, f32)>,
-    triangles: u32,
-    potential: u32,
+/// A stretch of the walk: ranges of `Street::entries` for the view and for the
+/// mirror.
+struct Place {
+    center: Vec3,
+    shown: [std::ops::Range<usize>; 2],
 }
 
 struct Street {
     batches: Vec<Batch>,
-    lists: Vec<Prefixes>,
-    size: [i32; 2],
-    grid: Vec3,
-    heights: Vec<f32>,
-    starts: Vec<u32>,
-    entries: Vec<(u16, i16)>,
+    entries: Vec<Entry>,
+    places: Vec<Place>,
     lamps: Vec<[f32; 5]>,
-    bed: Mesh,
-    inside: Mesh,
 }
 
 fn words(bytes: &[u8]) -> Vec<u32> {
@@ -149,7 +136,7 @@ impl Street {
         let mut file = File::open(path)?;
         let mut head = [0; 8];
         file.read_exact(&mut head)?;
-        if &head[..4] != b"EDZ1" {
+        if &head[..4] != b"EDZ2" {
             return Err(io::Error::other("not a scene"));
         }
         let mut parts = std::collections::HashMap::new();
@@ -160,7 +147,7 @@ impl Street {
             let name = String::from_utf8_lossy(&head[..16]).trim_end_matches('\0').to_string();
             let [size, pad] = [16, 20].map(|n| u32::from_le_bytes(head[n..n + 4].try_into().unwrap()) as usize);
             file.read_exact(&mut vec![0; pad])?;
-            if ["bed.v", "bed.i", "inside.v", "inside.i", "index", "vertices"].contains(&name.as_str()) {
+            if ["index", "vertices"].contains(&name.as_str()) {
                 // Straight to the GPU's memory, a piece at a time.
                 let block = heap.alloc(size, 16)?;
                 let mut piece = vec![0; 1 << 20];
@@ -207,98 +194,41 @@ impl Street {
                 }
             })
             .collect();
-        let lists = parts["lists"]
-            .chunks_exact(40)
+        let entries = parts["entries"]
+            .chunks_exact(36)
             .map(|row| {
-                let w = words(&row[..8]);
-                Prefixes { batch: w[0] as usize, indices: index + w[1], counts: std::array::from_fn(|n| u16::from_le_bytes([row[8 + n * 2], row[9 + n * 2]])) }
+                let (f, w) = (floats(&row[..24]), words(&row[24..]));
+                Entry { center: [f[0], f[1], f[2]], half: [f[3], f[4], f[5]], batch: w[0] as usize, first: index + w[1], count: w[2] }
             })
             .collect();
-        let cells = &parts["cells"];
-        let size = words(&cells[..8]);
-        let grid = floats(&cells[8..20]);
-        let n = (size[0] * size[1]) as usize;
-        let mesh = |name: &str| {
-            let (v, i) = (placed[&format!("{name}.v")], placed[&format!("{name}.i")]);
-            Mesh { vertices: v.bus, indices: i.bus, count: i.size as u32 / 2, last: v.size as u32 / 20 - 1 }
-        };
-        Ok(Self {
-            batches,
-            lists,
-            size: [size[0] as i32, size[1] as i32],
-            grid: [grid[0], grid[1], grid[2]],
-            heights: floats(&cells[20..20 + n * 4]),
-            starts: words(&cells[20 + n * 4..]),
-            entries: parts["entries"].as_chunks::<4>().0.iter().map(|e| (u16::from_le_bytes([e[0], e[1]]), u16::from_le_bytes([e[2], e[3]]) as i16 - 16)).collect(),
-            bed: mesh("bed"),
-            inside: mesh("inside"),
-            lamps,
-        })
+        let places = parts["cells"]
+            .chunks_exact(28)
+            .map(|row| {
+                let (f, w) = (floats(&row[..12]), words(&row[12..]));
+                Place { center: [f[0], f[1], f[2]], shown: [0, 2].map(|k| w[k] as usize..(w[k] + w[k + 1]) as usize) }
+            })
+            .collect();
+        Ok(Self { batches, entries, places, lamps })
     }
-    fn cell(&self, eye: Vec3) -> Option<usize> {
-        let [i, j] = [0, 1].map(|k| ((eye[k] - self.grid[k]) / self.grid[2]).round() as i32);
-        if i < 0 || j < 0 || i >= self.size[0] || j >= self.size[1] {
-            return None;
-        }
-        let cell = (i + j * self.size[0]) as usize;
-        let z = self.heights[cell];
-        (z > 0.0 && (eye[2] - z).abs() < 2.2 && self.starts[cell] < self.starts[cell + 1]).then_some(cell)
+    fn place(&self, eye: Vec3) -> usize {
+        let far = |p: &Place| dot(sub(p.center, eye), sub(p.center, eye));
+        (0..self.places.len()).min_by(|&a, &b| far(&self.places[a]).total_cmp(&far(&self.places[b]))).unwrap_or(0)
     }
-    /// What `cam` sees from `cell`, with detail lowered until `budget`
-    /// triangles remain, near batches first.
-    fn choose(&self, cam: &Camera, draws: &mut Draws, budget: u32, cell: usize, mirror: bool) {
-        draws.ranges.clear();
-        draws.scratch.clear();
-        let mut sums = [0u32; LEVELS + 2];
-        for &(id, bias) in &self.entries[self.starts[cell] as usize..self.starts[cell + 1] as usize] {
-            let (id, bias) = (id as usize, bias as i32);
-            let list = &self.lists[id];
-            let b = &self.batches[list.batch];
-            if mirror && b.material >= WET {
+    /// What `cam` sees from `place`, near things first and the land under them
+    /// last: entries with their distance.
+    fn choose(&self, cam: &Camera, draws: &mut Vec<(f32, usize)>, place: usize, kind: usize, wet: bool) {
+        draws.clear();
+        for n in self.places[place].shown[kind].clone() {
+            let e = &self.entries[n];
+            let material = self.batches[e.batch].material;
+            if material == WATER && !wet {
                 continue;
             }
-            let Some(d2) = cam.distance2(b.center, b.half) else { continue };
-            let bias = bias - b.paving_lod(d2);
-            if list.count(bias, 0) == 0 {
-                continue;
-            }
-            draws.scratch.push((id, bias, d2));
-            for (level, sum) in sums.iter_mut().enumerate() {
-                let count = list.count(bias, level);
-                if count == 0 {
-                    break;
-                }
-                *sum += count;
+            if let Some(d2) = cam.distance2(e.center, e.half) {
+                draws.push((if material == LAND { d2 + 1e9 } else { d2 }, n));
             }
         }
-        draws.potential = sums[0];
-        let shift = sums.iter().position(|&n| n <= budget).unwrap();
-        // Between two levels of detail, so no step shows across the street.
-        let finer = shift.saturating_sub(1);
-        let factor = if shift == 0 { 0 } else { (((budget - sums[shift]) as u64) << 16) / (sums[finer] - sums[shift]) as u64 } as u32;
-        draws.triangles = 0;
-        let mut carry = 0;
-        for &(id, bias, d2) in &draws.scratch {
-            let list = &self.lists[id];
-            let low = list.count(bias, shift);
-            let extra = (list.count(bias, finer) - low) * factor + carry;
-            let n = low + (extra >> 16);
-            carry = extra & 65535;
-            if n > 0 {
-                draws.ranges.push(Draw { list: id, indices: n * 3, distance2: d2 });
-                draws.triangles += n;
-            }
-        }
-        draws.ranges.sort_by(|a, b| a.distance2.total_cmp(&b.distance2));
-    }
-}
-impl Batch {
-    /// Paving slabs are separate solids near the camera only.
-    fn paving_lod(&self, d2: f32) -> i32 {
-        if !matches!(self.material, 10 | 11) || self.center[0].abs() + self.half[0] > 92.0 || (self.center[1] - 328.0).abs() + self.half[1] > 46.0 || self.half[2] > 0.8 {
-            return 0;
-        }
-        (((d2.to_bits() >> 23) as i32 - 134) * 2).clamp(0, 12)
+        draws.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
 }
 
@@ -333,15 +263,14 @@ struct Options {
     seconds: f32,
     mirror: bool,
     multisample: bool,
-    turned: bool,
-    budget: u32,
-    mirror_budget: u32,
+    turn: f32,
     exposure: f32,
     ripple: f32,
     gain: f32,
     cull: bool,
     tall: f32,
     shot: bool,
+    flat: bool,
     from: f32,
     counters: bool,
     set: Vec<(String, f32)>,
@@ -370,13 +299,14 @@ struct World {
     slots: Slots,
     dome: Mesh,
     mirror: u32,
+    maps: Vec<(String, Texture, u32, [u32; 2])>,
     /// Bundle indices of each street material: near and in the mirror.
-    near: [usize; 13],
-    far: [usize; 13],
+    near: [usize; 14],
+    far: [usize; 14],
+    /// As `near`, for dry ground.
+    dry: [usize; 14],
     sky: [usize; 2],
-    bed: usize,
-    draws: [Draws; 2],
-    cell: usize,
+    draws: [Vec<(f32, usize)>; 2],
     wet: f32,
     debug: bool,
 }
@@ -412,6 +342,7 @@ impl World {
         let street = Street::load(&format!("{dir}/scene.bin"), heap)?;
         let bundle = Bundle::load(&std::fs::read(format!("{dir}/materials.qpu"))?, heap)?;
         let mut env = Env::new(&bundle);
+        let mut maps = Vec::new();
         for name in bundle.names.clone() {
             let Ok(bytes) = std::fs::read(format!("{dir}/{name}.tex")) else { continue };
             let map = Texture::from_file(&bytes).ok_or_else(|| io::Error::other(format!("{name}.tex")))?;
@@ -422,6 +353,7 @@ impl World {
                 _ => [0, 0],
             };
             env.texture(&bundle, &name, map.config(at.bus, Sampler { wrap: clamp, ..Default::default() }));
+            maps.push((name, Texture { data: Vec::new(), ..map }, at.bus, clamp));
         }
         let mirror = heap.alloc((MIRROR[0] * MIRROR[1] * 4) as usize, 4096)?.bus;
         env.texture(&bundle, "mirror", texture::config(Format::Rgba8888, MIRROR, 1, mirror, Sampler { wrap: [1, 1], ..Default::default() }));
@@ -434,12 +366,19 @@ impl World {
             basin: ["x", "y"].map(|c| slot(&format!("basinOrigin.{c}"))),
         };
         let near = NAMES.map(|n| bundle.material(n));
-        let far = NAMES.map(|n| if ["road", "flags", "paving", "water"].contains(&n) { 0 } else { bundle.material(&format!("{n}.far")) });
+        let far = NAMES.map(|n| if ["road", "flags", "paving", "water", "bed"].contains(&n) { 0 } else { bundle.material(&format!("{n}.far")) });
+        let dry = NAMES.map(|n| bundle.material(if n == "bed" || ["road", "flags", "paving"].contains(&n) { format!("{n}.dry") } else { n.to_string() }.as_str()));
         let sky = ["sky", "sky.far"].map(|n| bundle.material(n));
-        let bed = bundle.material("bed");
         let dome = dome(heap)?;
-        println!("{} batches, {} lists; {:.1} MB of GPU memory, {:.1} s to load", street.batches.len(), street.lists.len(), heap.used() as f32 / 1e6, start.elapsed().as_secs_f32());
-        Ok(Self { street, bundle, env, slots, dome, mirror, near, far, sky, bed, draws: Default::default(), cell: 0, wet: 0.0, debug: false })
+        println!("{} batches, {} places; {:.1} MB of GPU memory, {:.1} s to load", street.batches.len(), street.places.len(), heap.used() as f32 / 1e6, start.elapsed().as_secs_f32());
+        Ok(Self { street, bundle, env, slots, dome, mirror, maps, near, far, dry, sky, draws: Default::default(), wet: 0.0, debug: false })
+    }
+    /// Which maps blend two levels of detail: 0 all, 1 all but normals, 2 none.
+    fn filter(&mut self, mode: usize) {
+        for (name, map, bus, wrap) in &self.maps {
+            let bilinear = mode == 2 || mode == 1 && (name.ends_with("-n") || name == "basin");
+            self.env.texture(&self.bundle, name, map.config(*bus, Sampler { wrap: *wrap, bilinear, ..Default::default() }));
+        }
     }
     fn set(&mut self, name: &str, value: f32) {
         self.env.set(&self.bundle, name, value);
@@ -452,41 +391,43 @@ impl World {
     fn light(&mut self, m: &Moment, cam: &Camera, o: &Options) {
         const PI: f32 = std::f32::consts::PI;
         let (s, l) = (&m.state, &m.light);
-        self.set3("sky", &l[16..19]);
-        self.set3("sun", &[l[9], l[10], l[11]].map(|v| v / PI));
+        // The picture adapts by about half of the change in light. 0.7575 fits
+        // the display curve of `materials.ts` to the filmic one.
+        let level = (l[17] + 0.35 * l[10] / PI).max(0.02);
+        let e = 0.7575 * o.exposure * (1.5 / level).powf(0.5).clamp(0.4, 3.4);
+        let lit = |v: &[f32], by: f32| [v[0] * by * e, v[1] * by * e, v[2] * by * e];
+        self.set3("sky", &lit(&l[16..19], 1.0));
+        self.set3("sun", &lit(&l[9..12], 1.0 / PI));
         // Flux is baked for 13.24 h and 16.51 h.
         let late = ((s[16] - 13.24) / 3.27).clamp(0.0, 1.0);
         self.set3("sunMix", &[1.0 - late, late]);
-        self.set3("lampColour", &[1.0, 0.691, 0.417].map(|v| v / PI));
+        self.set3("lampColour", &lit(&[1.0, 0.691, 0.417], 1.0 / PI));
         self.set("lamps", s[20]);
         self.set("arcade", s[21]);
-        self.set("signs", 0.05 + 0.95 * s[20]);
-        self.set3("haze", &l[12..15]);
+        self.set("signs", (0.05 + 0.95 * s[20]) * e);
+        self.set3("haze", &lit(&l[12..15], 1.0));
         self.set("fog", l[15] * l[15] * std::f32::consts::LOG2_E);
-        self.set3("zenith", &l[0..3]);
-        self.set3("horizonColour", &l[3..6]);
-        self.set3("forward", &l[6..9]);
+        self.set3("zenith", &lit(&l[0..3], 1.0));
+        self.set3("horizonColour", &lit(&l[3..6], 1.0));
+        self.set3("forward", &lit(&l[6..9], 1.0));
         self.set3("sunDirection", &s[27..30]);
         self.set("wet", s[18]);
+        self.set("flood", (s[18] * 0.79 - 0.185) / 1.045);
         self.wet = s[18];
-        // The picture adapts by about half of the change in light.
-        let level = (l[17] + 0.35 * l[10] / PI).max(0.02);
-        self.set("exposure", o.exposure * (1.5 / level).powf(0.5).clamp(0.4, 3.4));
         self.set("mirrorGain", o.gain);
-        let [x, y, f] = cam.axes;
-        let (x, y) = if o.turned { (y, scale(x, -1.0)) } else { (x, y) };
         // A film tilted by d turns the reflected ray by 2 d along the view and
         // by its share of the downward look across it.
-        let _ = y;
+        let [x, _, f] = cam.axes;
         let across = scale(x, 0.12 * o.ripple);
         let along = scale([f[0], f[1], 0.0], -o.ripple / cam.tan[1]);
-        self.set3("rippleX", &across);
-        self.set3("rippleY", &along);
+        let (u, v) = if o.turn != 0.0 { (scale(along, -o.turn), scale(across, o.turn)) } else { (across, along) };
+        self.set3("rippleX", &u);
+        self.set3("rippleY", &v);
         for (name, value) in &o.set {
             self.set(name, *value);
         }
     }
-    fn batch(&mut self, cam: &Camera, origin: Vec3, unit: f32, lamps: &[(usize, f32); 3], turned: bool) {
+    fn batch(&mut self, cam: &Camera, origin: Vec3, unit: f32, lamps: &[(usize, f32); 3], turn: f32) {
         let v = &mut self.env.values;
         let mut put = |slot: Option<usize>, value: f32| {
             if let Some(n) = slot {
@@ -498,7 +439,7 @@ impl World {
         for k in 0..3 {
             put(self.slots.offset[k], offset[k]);
         }
-        for (slot, value) in self.slots.clip.iter().zip(cam.matrix(origin, unit, turned)) {
+        for (slot, value) in self.slots.clip.iter().zip(cam.matrix(origin, unit, turn)) {
             put(*slot, value);
         }
         for (slots, &(n, cd)) in self.slots.lamps.iter().zip(lamps) {
@@ -521,9 +462,9 @@ impl World {
         self.set("depthB", 0.5 * Camera::DEPTH[1]);
         self.set("screen.invX", 1.0 / target.size[0] as f32);
         self.set("screen.invY", 1.0 / target.size[1] as f32);
-        let table = if mirror { self.far } else { self.near };
+        let table = if o.flat { [self.near[0]; 14] } else if mirror { self.far } else if self.wet > DRY { self.near } else { self.dry };
         // One stream of fragment uniforms for each material.
-        let mut streams = [0u32; 13];
+        let mut streams = [0u32; 14];
         for (n, stream) in streams.iter_mut().enumerate() {
             if !(mirror && n >= WET) {
                 *stream = frame.arena.stream(&self.bundle.materials[table[n]].fs, &self.env)?;
@@ -532,29 +473,17 @@ impl World {
         // The mirror turns every triangle's winding around.
         pass.config(gpu::OPAQUE | if o.cull { if mirror { gpu::FRONT } else { gpu::BACK } } else { gpu::FRONT | gpu::BACK });
         let draws = std::mem::take(&mut self.draws[which]);
-        for d in &draws.ranges {
-            let list = &self.street.lists[d.list];
-            let b = &self.street.batches[list.batch];
-            // Puddles are their own shapes, there after rain.
-            if b.material == 12 && self.wet < 0.5 {
-                continue;
-            }
+        for &(_, n) in &draws {
+            let e = &self.street.entries[n];
+            let b = &self.street.batches[e.batch];
             let (origin, unit, material, lamps) = (b.origin, b.unit, b.material, b.lamps);
-            let mesh = Mesh { vertices: b.vertices, indices: list.indices, count: d.indices, last: b.last };
-            self.batch(cam, origin, unit, &lamps, o.turned);
+            let mesh = Mesh { vertices: b.vertices, indices: e.first, count: e.count, last: b.last };
+            self.batch(cam, origin, unit, &lamps, o.turn);
             pass.draw_with(&mut frame.arena, &self.bundle.materials[table[material]], streams[material], &self.env, &mesh)?;
         }
         self.draws[which] = draws;
-        // The bed under the setts shows through gaps smaller than a pixel.
-        let first = self.street.batches[0].lamps;
-        pass.config(gpu::OPAQUE | gpu::FRONT | gpu::BACK);
-        self.batch(cam, [0.0, 320.0, 86.0], 1.0 / 128.0, &first, o.turned);
-        if !mirror {
-            pass.draw(&mut frame.arena, &self.bundle.materials[self.bed], &self.env, &self.street.bed)?;
-        }
-        pass.draw_with(&mut frame.arena, &self.bundle.materials[table[0]], streams[0], &self.env, &self.street.inside)?;
         // The dome sits before the far plane, by more than the clipper's rounding.
-        let mut clip = cam.matrix(cam.eye, 1.0, o.turned);
+        let mut clip = cam.matrix(cam.eye, 1.0, o.turn);
         for k in 0..4 {
             clip[8 + k] = clip[12 + k] * 0.999;
         }
@@ -590,16 +519,17 @@ fn build(map: &Mapping, world: &mut World, tour: &Tour, frame: &mut Frame, targe
     let m = tour.at(seconds);
     let [w, h] = target.size.map(|n| n as f32);
     let ty = (m.state[5].to_radians() * 0.5).tan();
-    let tan = if o.turned { [ty * h / w, ty] } else { [ty * o.tall * w / h, ty * o.tall] };
+    let tan = if o.turn != 0.0 { [ty * h / w, ty] } else { [ty * o.tall * w / h, ty * o.tall] };
     let cam = Camera::new([m.state[0], m.state[1], m.state[2]], m.state[3], m.state[4], tan);
-    world.cell = world.street.cell(cam.eye).unwrap_or(world.cell);
+    let place = world.street.place(cam.eye);
+    let wet = m.state[18] >= 0.5;
     let mirrored = cam.mirror([m.light[19], m.light[20], m.light[21]]);
     // Dry ground mirrors nothing.
-    let mirror = o.mirror && m.state[18] > 0.02;
+    let mirror = o.mirror && m.state[18] > DRY;
     let mut draws = std::mem::take(&mut world.draws);
-    world.street.choose(&cam, &mut draws[0], o.budget, world.cell, false);
+    world.street.choose(&cam, &mut draws[0], place, 0, wet);
     if mirror {
-        world.street.choose(&mirrored, &mut draws[1], o.mirror_budget, world.cell, true);
+        world.street.choose(&mirrored, &mut draws[1], place, 1, wet);
     }
     world.draws = draws;
     world.light(&m, &cam, o);
@@ -735,7 +665,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
 }
 
 fn play(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], args: &[String], shots: &mut usize) -> io::Result<()> {
-    let mut o = Options { at: Vec::new(), seconds: 0.0, mirror: true, multisample: true, turned: false, budget: 90_000, mirror_budget: 20_000, exposure: 1.0, ripple: 0.3, gain: 1.0, cull: true, tall: 1.6, shot: true, from: 0.0, counters: false, set: Vec::new() };
+    let mut o = Options { at: Vec::new(), seconds: 0.0, mirror: true, multisample: true, turn: 1.0, exposure: 1.0, ripple: 0.3, gain: 1.0, cull: true, tall: 1.6, shot: true, flat: false, from: 0.0, counters: false, set: Vec::new() };
     for arg in args {
         let (key, value) = arg.split_once('=').unwrap_or((arg, "1"));
         let n: f32 = value.split(',').next().unwrap().parse().unwrap_or(0.0);
@@ -744,14 +674,14 @@ fn play(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], arg
             "seconds" => o.seconds = n,
             "mirror" => o.mirror = n > 0.0,
             "msaa" => o.multisample = n > 0.0,
-            "landscape" => o.turned = n > 0.0,
-            "budget" => o.budget = n as u32,
-            "mirror-budget" => o.mirror_budget = n as u32,
+            "landscape" => o.turn = n,
             "exposure" => o.exposure = n,
             "ripple" => o.ripple = n,
             "gain" => o.gain = n,
             "cull" => o.cull = n > 0.0,
             "tall" => o.tall = n,
+            "filter" => world.filter(n as usize),
+            "flat" => o.flat = n > 0.0,
             "shot" => o.shot = n > 0.0,
             "from" => o.from = n,
             "counters" => o.counters = n > 0.0,
@@ -780,10 +710,9 @@ fn play(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], arg
         let made = built.unwrap();
         let ([bin, frame], left) = took.last().unwrap();
         println!(
-            "{seconds:>5.1} s: {} draws, {} triangles of {}, {} mirrored; select {:.2} ms, lists {:.2} ms ({} KB); mirror {:.2} ms, bin {bin:.2} ms, frame {frame:.2} ms; {} KB of tile lists",
+            "{seconds:>5.1} s: {} draws, {} triangles, {} mirrored; select {:.2} ms, lists {:.2} ms ({} KB); mirror {:.2} ms, bin {bin:.2} ms, frame {frame:.2} ms; {} KB of tile lists",
             made.draws,
             made.triangles,
-            world.draws[0].potential,
             made.mirrored,
             made.cpu[0],
             made.cpu[1],

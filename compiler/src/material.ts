@@ -42,8 +42,9 @@ export function compileMaterial(m: Material, options: Options = {}): CompiledMat
   let fs = compile(program, options);
   if (options.threaded === undefined && program.phases > 1) {
     try {
+      // A texel is far from its request on a busy frame: 40 cycles and more.
       const threaded = compile(program, { ...options, threaded: true });
-      if (threaded.length <= fs.estimate + 2) fs = threaded;
+      if (threaded.length <= fs.estimate + 16) fs = threaded;
     } catch { /* Too many registers for two threads. */ }
   }
   const stage = (full: boolean): Compiled => {

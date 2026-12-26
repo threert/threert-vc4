@@ -1,0 +1,15 @@
+[package]
+name = "sight"
+version = "0.1.0"
+edition = "2024"
+description = "Runs on the host: finds the triangles a walk can see and the detail each needs"
+
+[dependencies]
+bytemuck = "1"
+pollster = "0.4"
+wgpu = "25"
+
+[profile.dev]
+opt-level = 3
+
+[workspace]

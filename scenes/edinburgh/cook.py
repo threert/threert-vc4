@@ -1,22 +1,26 @@
 """The EdinburghRT street for the CardputerZero.
 
 Reads the survey that EdinburghRT's Vita cook made (`out/vita` of that
-checkout: batches, detail levels, visibility lists and light transport) and
-writes `out/edinburgh/scene.bin`, plus each texture's levels as raw RGBA for
+checkout: batches and light transport) and writes `out/edinburgh/pieces.bin`,
+from which `sight` makes `scene.bin`, plus each texture's levels as raw RGBA for
 `vc4rt etc1`. Light goes back from the Vita's display curve to linear values,
 stored as square roots. Vertices gain a normal and an emission.
 
-    uv run --with numpy --with scipy --with pillow python cook.py <EdinburghRT checkout>
+    uv run --with numpy --with scipy --with pillow --with meshoptimizer python cook.py <EdinburghRT checkout>
 """
 
 import json
 import struct
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 from scipy.spatial import cKDTree
+
+import lods
+from lods import ERRORS, octahedral
 
 ROOT = Path(sys.argv[1]).resolve()
 VITA = ROOT / "out/vita"
@@ -27,6 +31,8 @@ MATERIALS = ["white", "blocks", "roof", "rubble", "plaster", "stone", "kirk", "f
 # Full scale of the 8-bit lamp irradiance and of the emission.
 LAMP = 16.0
 GLOW = 8.0
+# Pieces of a batch are about this wide, in metres.
+PIECE = 8.0
 
 
 def asset(name):
@@ -34,7 +40,6 @@ def asset(name):
 
 
 BATCH = np.dtype([("center", "<f4", 3), ("half", "<f4", 3), ("origin", "<f4", 3), ("unit", "<f4"), ("material", "<u4"), ("part", "<u4"), ("offset", "<u4"), ("vertices", "<u4"), ("counts", "<u2", 16)])
-LIST = np.dtype([("batch", "<u2"), ("part", "<u2"), ("offset", "<u4"), ("counts", "<u2", 16)])
 
 
 def display_curve(plain):
@@ -76,13 +81,6 @@ def emitters():
             tags.append(np.full(n // 3, ("lamp", "pane", "fabric", "fronts").index(g["tag"])))
         at += n * 11
     return cKDTree(np.concatenate(centres)), np.concatenate(colours), np.concatenate(glow), np.concatenate(tags)
-
-
-def octahedral(n):
-    n = n / np.maximum(np.abs(n).sum(1, keepdims=True), 1e-9)
-    xy = n[:, :2]
-    fold = (1 - np.abs(xy[:, ::-1])) * np.where(xy >= 0, 1, -1)
-    return np.where(n[:, 2:] < 0, fold, xy)
 
 
 def frames(p, uv, faces):
@@ -140,33 +138,14 @@ def convert(raw, faces, unit, material, glow=None):
 
 
 def scene():
+    """Every piece of the street at every level, for `sight` to choose from."""
     city = asset("city")
     n, parts = struct.unpack_from("<II", city, 4)
     batches = np.frombuffer(city, BATCH, n, 12)
-    at = 12 + n * BATCH.itemsize
-    w, h = struct.unpack_from("<II", city, at)
-    grid = np.frombuffer(city, "<f4", 3, at + 8)
-    heights = np.frombuffer(city, "<f4", w * h, at + 20)
-    views = asset("views")
-    count, _, cells = struct.unpack_from("<III", views, 4)
-    lists = np.frombuffer(views, LIST, count, 16)
-    at = 16 + count * LIST.itemsize
-    sectors = []
-    for _ in range(cells):
-        size = struct.unpack_from("<H", views, at)[0]
-        sectors.append(np.frombuffer(views, "<u2", size * 2, at + 2).reshape(-1, 2))
-        at += 2 + size * 4
-    used = np.unique(np.concatenate([lists["batch"][s[:, 0]] for s in sectors]))
-    print(f"{len(used)} of {n} batches can be seen from the street")
-
     mesh = [np.frombuffer(asset(f"mesh{i}"), "u1") for i in range(parts)]
-    index = np.frombuffer(asset("index0"), "u1")
-    tree, colours, strengths, tags = emitters()
-    vertices, rows, offset = [], [], 0
-    renumber = np.full(n, 0xFFFF, "<u2")
-    for new, i in enumerate(used):
-        b = batches[i]
-        renumber[i] = new
+    tree, colours, strengths, _ = emitters()
+    jobs, places = [], []
+    for b in batches:
         start = int(b["offset"])
         end = start + int(b["vertices"]) * 16
         data = mesh[b["part"]]
@@ -181,37 +160,54 @@ def scene():
                 colour[faces[hit, k]] = colours[near[hit]]
                 strength[faces[hit, k]] = strengths[near[hit]]
             glow = (colour, strength)
-        out = convert(data[start:end], faces, float(b["unit"]), int(b["material"]), glow)
-        vertices.append(out)
-        rows.append(struct.pack("<10f3I", *b["center"], *b["half"], *b["origin"], b["unit"], b["material"], offset, len(out)))
-        offset += len(out) * 20
-    vertices = np.concatenate(vertices)
-    table = [struct.pack("<II", int(renumber[row["batch"]]), int(row["offset"])) + row["counts"].tobytes() for row in lists]
-    starts = np.cumsum([0] + [len(s) for s in sectors]).astype("<u4")
-    entries = np.concatenate(sectors).astype("<u2")
-
+        rows = convert(data[start:end], faces, float(b["unit"]), int(b["material"]), glow)
+        jobs.append((rows, faces.astype("i8"), float(b["unit"]), int(b["material"]), PIECE))
+        places.append((*b["origin"], b["unit"], b["material"]))
+    # The land under the setts, and the rooms behind windows.
     ground = asset("ground")
-    surfaces, at = [], 4
-    for material in (11, 0):
+    at = 4
+    for material, key in ((11, 13), (0, 0)):
         v, i = struct.unpack_from("<II", ground, at)
-        faces = np.frombuffer(ground, "<u2", i, at + 8 + v * 16)
-        out = convert(np.frombuffer(ground, "u1", v * 16, at + 8), faces.reshape(-1, 3), 1 / 128, material)
-        surfaces.append((out.tobytes(), faces.tobytes()))
+        faces = np.frombuffer(ground, "<u2", i, at + 8 + v * 16).reshape(-1, 3)
+        rows = convert(np.frombuffer(ground, "u1", v * 16, at + 8), faces, 1 / 128, material)
+        p = rows[:, :6].copy().view("<i2")[faces].astype("f8")
+        if key:
+            # Land faces up.
+            down = lods.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])[:, 2] < 0
+            faces = np.where(down[:, None], faces[:, ::-1], faces)
+        else:
+            # Rooms show both sides of their walls.
+            faces = np.concatenate([faces, faces[:, ::-1]])
+        jobs.append((rows, faces.astype("i8"), 1 / 128, key, PIECE * 2))
+        places.append((0, 320, 86, 1 / 128, key))
         at += 8 + v * 16 + i * 2
-    light = asset("light")
-    lamps = np.frombuffer(light, "<f4", 16 * 5, 28)
-
-    sections = {
-        "batches": b"".join(rows), "lists": b"".join(table), "cells": struct.pack("<II3f", w, h, *grid) + heights.tobytes() + starts.tobytes(),
-        "entries": entries.tobytes(), "lamps": lamps.tobytes(),
-        "bed.v": surfaces[0][0], "bed.i": surfaces[0][1], "inside.v": surfaces[1][0], "inside.i": surfaces[1][1],
-        "index": index.tobytes(), "vertices": vertices.tobytes(),
-    }
-    with open(OUT / "scene.bin", "wb") as file:
-        file.write(struct.pack("<4sI", b"EDZ1", len(sections)))
+    with ProcessPoolExecutor() as pool:
+        made = list(pool.map(lods.pieces, jobs, chunksize=8))
+    # A level is a range of vertices and a range of faces.
+    table, vertices, triangles = [], [], []
+    at_v = at_f = 0
+    totals = np.zeros(len(ERRORS), "i8")
+    for batch, (place, pieces) in enumerate(zip(places, made)):
+        for levels in pieces:
+            row, last = [], None
+            for l, (v, f) in enumerate(levels):
+                totals[l] += len(f)
+                if last is None or f is not last[0]:
+                    last = (f, (at_v, len(v), at_f, len(f)))
+                    vertices.append(v)
+                    triangles.append(f.astype("<u4"))
+                    at_v += len(v)
+                    at_f += len(f)
+                row += last[1]
+            table.append(struct.pack(f"<4fII{len(row)}I", *place, batch, *row))
+    print(len(table), "pieces; triangles by level", dict(zip(ERRORS, totals.tolist())), "vertices", at_v)
+    lamps = np.frombuffer(asset("light"), "<f4", 16 * 5, 28)
+    sections = {"errors": np.array(ERRORS, "<f4"), "pieces": b"".join(table), "lamps": lamps, "faces": np.concatenate(triangles), "vertices": np.concatenate(vertices)}
+    with open(OUT / "pieces.bin", "wb") as file:
+        file.write(struct.pack("<4sI", b"EDP1", len(sections)))
         for name, data in sections.items():
-            pad = -(file.tell() + 16 + 8) % 16
-            file.write(struct.pack("<16sII", name.encode(), len(data), pad) + bytes(pad) + data)
+            data = data if isinstance(data, bytes) else data.tobytes()
+            file.write(struct.pack("<16sQ", name.encode(), len(data)) + data)
             print(f"  {name:9} {len(data) / 1e6:7.2f} MB")
     print("v by material (floor +y/-y, wall +z/-z):")
     for name, d in zip(MATERIALS, DIRECTION):

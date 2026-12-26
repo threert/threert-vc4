@@ -330,6 +330,23 @@ function assignPhases(ops: Op[]): number {
   return last + 1;
 }
 
+/** Each of a slice's two TMUs has a FIFO of four requests per QPU, two per
+ *  thread, and a cache of its own. Requests of a phase alternate between them. */
+function shareUnits(ops: Op[]): void {
+  const asked = new Map<number, number>(), second = new Set<number>();
+  for (const op of ops) {
+    if (op.out !== W.t0s) continue;
+    const n = asked.get(op.phase) ?? op.phase;
+    asked.set(op.phase, n + 1);
+    if (n % 2) second.add(op.request!);
+  }
+  for (const op of ops) {
+    if (op.request === undefined || !second.has(op.request)) continue;
+    if (op.sig) op.sig = "ldtmu1";
+    else op.out = op.out! + W.t1s - W.t0s;
+  }
+}
+
 export function fragment(g: Graph, out: FragmentOutputs): Program { return build(g, out, false) ?? build(g, out, true)!; }
 function build(g: Graph, out: FragmentOutputs, split: boolean): Program | undefined {
   const b = new Builder(g, "fragment", split);
@@ -341,9 +358,17 @@ function build(g: Graph, out: FragmentOutputs, split: boolean): Program | undefi
   const after: number[] = [];
   if (depth) after.push(b.mov(depth, undefined as never, { out: W.z, dst: undefined, ...keep }).id);
   b.op({ add: "or", mul: "v8min", src: [color ?? { k: "c", word: 0 }, color ?? { k: "c", word: 0 }], out: W.color, ...keep, after });
+  if (b.textures > 1) {
+    // Two of a slice's QPUs would exchange the TMUs, and both caches hold every
+    // texture. This keeps each texture in one.
+    const one: Operand = { k: "c", word: 1 };
+    const fixed = b.op({ add: "or", mul: "v8min", src: [one, one], out: W.noswap, note: "noswap" });
+    for (const op of b.ops) if (op.out !== undefined && op.out >= W.t0s) op.after.push(fixed.id);
+  }
   if (!orderR4(b.ops)) return;
   const ops = sorted(b.ops);
   const phases = assignPhases(ops);
+  shareUnits(ops);
   return { ops, regs: b.regs, start: b.start, phases, kind: "fragment", textures: b.textures };
 }
 

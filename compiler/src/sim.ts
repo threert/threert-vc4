@@ -98,7 +98,7 @@ export function simulate(program: Inst[], input: SimInput): SimOutput {
   const tmu = [0, 1].map(() => ({ config: [] as number[], pending: {} as Record<string, Vec>, fifo: [] as Vec[] }));
   let ended = -1;
   let switchAt = -1;
-  let lastSwitch = !input.threaded;
+  let lastSwitch = !input.threaded, swapFixed: number | undefined;
   let discarded: boolean[] = Array(LANES).fill(false);
   const nextUniform = () => {
     if (uniform >= input.uniforms.length) throw new Error("reads past the uniforms");
@@ -246,6 +246,7 @@ export function simulate(program: Inst[], input: SimInput): SimOutput {
       }
       if (dst >= W.t0s) {
         units++;
+        if (swapFixed !== undefined && pc < swapFixed + 3) fail("a texture request right after the swap was fixed");
         const unit = tmu[dst >= W.t1s ? 1 : 0]!, part = "strb"[(dst - W.t0s) & 3]!;
         if (part === "s" && Object.keys(unit.pending).length === 0) {
           unit.fifo.push(input.texture!(dst >= W.t1s ? 1 : 0, [], { s: value }));
@@ -276,7 +277,8 @@ export function simulate(program: Inst[], input: SimInput): SimOutput {
         out.color = value; out.colorMask = mask.map((m, l) => m && !discarded[l]);
         continue;
       }
-      if (dst === W.noswap || dst === W.stencil || dst === W.ms) continue;
+      if (dst === W.noswap) { swapFixed = pc; continue; }
+      if (dst === W.stencil || dst === W.ms) continue;
       fail(`write address ${dst}`);
     }
     if (units > 1 && !(units === 2 && i.sig === "loadc")) fail("two peripheral accesses");
