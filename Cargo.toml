@@ -1,0 +1,18 @@
+[package]
+name = "threert-vc4"
+version = "0.1.0"
+edition = "2021"
+description = "Three.js TSL on VideoCore IV without OpenGL ES: own QPU code, control lists and KMS output"
+
+[[bin]]
+name = "vc4rt"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+drm = "0.14"
+
+[profile.release]
+debug = 1
+panic = "unwind"
+opt-level = 3

@@ -1,0 +1,170 @@
+//! Textures in the layouts the texture units read: micro-tiles of 64 bytes in
+//! T-format (4 KiB tiles) or LT-format (raster order) for small levels, the
+//! levels from small to large with level 0 last. VideoCoreIV-AG100-R, sections
+//! 4 and 11.
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Format {
+    Rgba8888,
+    Rgb565,
+    /// One byte per texel; reads as (l, l, l, 1).
+    Luminance,
+    /// 64-bit blocks of 4x4 texels.
+    Etc1,
+}
+impl Format {
+    pub fn code(self) -> u32 {
+        match self {
+            Format::Rgba8888 => 0,
+            Format::Rgb565 => 4,
+            Format::Luminance => 5,
+            Format::Etc1 => 8,
+        }
+    }
+    /// Bytes of one element (a texel, or an ETC1 block) and the elements of a micro-tile.
+    fn element(self) -> (usize, [usize; 2]) {
+        match self {
+            Format::Rgba8888 => (4, [4, 4]),
+            Format::Rgb565 => (2, [8, 4]),
+            Format::Luminance => (1, [8, 8]),
+            Format::Etc1 => (8, [2, 4]),
+        }
+    }
+    fn elements(self, texels: usize) -> usize {
+        if self == Format::Etc1 { texels.div_ceil(4) } else { texels }
+    }
+}
+
+/// Byte offset of micro-tile (x, y) in a T-format image `stride` micro-tiles wide.
+fn t_format(x: usize, y: usize, stride: usize) -> usize {
+    let (tiles, tx, ty) = (stride / 8, x / 8, y / 8);
+    let odd = ty % 2 == 1;
+    let tx = if odd { tiles - 1 - tx } else { tx };
+    let sub = (y / 4 % 2) * 2 + x / 4 % 2;
+    let sub = if odd { [2, 1, 3, 0] } else { [0, 3, 1, 2] }[sub];
+    4096 * (ty * tiles + tx) + 1024 * sub + 64 * (y % 4 * 4 + x % 4)
+}
+
+/// One level's elements, row by row, in the hardware's layout.
+fn tile(format: Format, size: [usize; 2], data: &[u8]) -> Vec<u8> {
+    let (bytes, [uw, uh]) = format.element();
+    let [w, h] = size.map(|n| format.elements(n));
+    assert_eq!(data.len(), w * h * bytes);
+    let [mut tw, mut th] = [w.div_ceil(uw), h.div_ceil(uh)];
+    // Up to four micro-tiles either way, the unit expects raster order.
+    let small = tw <= 4 || th <= 4;
+    if !small {
+        [tw, th] = [tw.next_multiple_of(8), th.next_multiple_of(8)];
+    }
+    let mut out = vec![0; tw * th * 64];
+    for y in 0..h {
+        for x in 0..w {
+            let (ux, uy) = (x / uw, y / uh);
+            let at = if small { (uy * tw + ux) * 64 } else { t_format(ux, uy, tw) } + (y % uh * uw + x % uw) * bytes;
+            let from = (y * w + x) * bytes;
+            out[at..at + bytes].copy_from_slice(&data[from..from + bytes]);
+        }
+    }
+    out
+}
+
+pub struct Texture {
+    pub format: Format,
+    pub size: [u32; 2],
+    pub levels: u32,
+    /// Bytes before level 0.
+    pub base: usize,
+    pub data: Vec<u8>,
+}
+
+impl Texture {
+    /// `levels[n]` is the image at half the size of `levels[n - 1]`.
+    pub fn new(format: Format, size: [u32; 2], levels: &[Vec<u8>]) -> Self {
+        assert!(size.iter().all(|n| n.is_power_of_two() || levels.len() == 1));
+        let mut data = Vec::new();
+        let mut base = 0;
+        for (n, level) in levels.iter().enumerate().rev() {
+            let level = tile(format, size.map(|s| (s as usize >> n).max(1)), level);
+            if n == 0 {
+                // Level 0 starts on a 4 KiB boundary and the others end there.
+                let pad = data.len().next_multiple_of(4096) - data.len();
+                data.splice(0..0, std::iter::repeat_n(0, pad));
+                base = data.len();
+            }
+            data.extend(level);
+        }
+        Self { format, size, levels: levels.len() as u32, base, data }
+    }
+    /// The unit's configuration words, with `bus` the address of `data`.
+    pub fn config(&self, bus: u32, sampler: Sampler) -> [u32; 3] {
+        config(self.format, self.size, self.levels, bus + self.base as u32, sampler)
+    }
+}
+#[derive(Clone, Copy)]
+pub struct Sampler {
+    /// 0 repeat, 1 clamp, 2 mirror.
+    pub wrap: [u32; 2],
+    pub nearest: bool,
+    /// Nearest level instead of a blend of two.
+    pub bilinear: bool,
+}
+impl Default for Sampler {
+    fn default() -> Self {
+        Self { wrap: [0; 2], nearest: false, bilinear: false }
+    }
+}
+pub fn config(format: Format, size: [u32; 2], levels: u32, level0: u32, s: Sampler) -> [u32; 3] {
+    assert_eq!(level0 % 4096, 0);
+    let min = match (levels > 1, s.nearest, s.bilinear) {
+        (false, nearest, _) => nearest as u32,
+        (true, true, _) => 2,
+        // Bilinear of the nearest level (3), or of two (5).
+        (true, false, bilinear) => if bilinear { 3 } else { 5 },
+    };
+    let code = format.code();
+    [
+        level0 | (code & 15) << 4 | (levels - 1),
+        (code >> 4) << 31 | (size[1] & 2047) << 20 | (size[0] & 2047) << 8 | (s.nearest as u32) << 7 | min << 4 | s.wrap[1] << 2 | s.wrap[0],
+        0,
+    ]
+}
+
+/// Half-size levels by averaging, down to one texel.
+pub fn mipmaps(size: [u32; 2], rgba: &[u8]) -> Vec<Vec<u8>> {
+    let mut levels = vec![rgba.to_vec()];
+    let [mut w, mut h] = size.map(|n| n as usize);
+    while w > 1 || h > 1 {
+        let last = levels.last().unwrap();
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let mut next = Vec::with_capacity(nw * nh * 4);
+        for y in 0..nh {
+            for x in 0..nw {
+                for c in 0..4 {
+                    let at = |x: usize, y: usize| last[((y.min(h - 1)) * w + x.min(w - 1)) * 4 + c] as u32;
+                    next.push(((at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1) + 2) / 4) as u8);
+                }
+            }
+        }
+        levels.push(next);
+        [w, h] = [nw, nh];
+    }
+    levels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn t_format_places_every_micro_tile_once() {
+        let stride = 24;
+        let mut seen: Vec<usize> = (0..16).flat_map(|y| (0..stride).map(move |x| t_format(x, y, stride))).collect();
+        seen.sort();
+        assert!(seen.iter().enumerate().all(|(n, &at)| at == n * 64));
+    }
+    #[test]
+    fn level_zero_is_page_aligned_and_last() {
+        let size = [256, 128];
+        let texture = Texture::new(Format::Rgba8888, size, &mipmaps(size, &vec![7; 256 * 128 * 4]));
+        assert_eq!((texture.levels, texture.base % 4096, texture.data.len() - texture.base), (9, 0, 256 * 128 * 4));
+    }
+}

@@ -1,0 +1,90 @@
+#![allow(dead_code)]
+mod bench;
+mod bundle;
+mod cl;
+mod gpu;
+mod kms;
+mod mem;
+mod texture;
+mod v3d;
+
+use cl::Cl;
+use std::{
+    io,
+    time::{Duration, Instant},
+};
+
+/// Clears `size` to `rgba` through the tile buffer: no binning, no shader.
+fn clear_list(target: u32, size: [u32; 2], rgba: u32) -> Cl {
+    let mut cl = Cl::default();
+    cl.u8(cl::CLEAR_COLORS).u32(rgba).u32(rgba).u32(0x00ff_ffff).u8(0);
+    // Linear rgba8888, no multisampling.
+    cl.u8(cl::TILE_RENDERING_MODE).u32(target).u16(size[0] as u16).u16(size[1] as u16).u16(1 << 2);
+    // The clear colours reach the tile buffer after a first store.
+    cl.u8(cl::TILE_COORDINATES).u8(0).u8(0);
+    cl.u8(cl::STORE_TILE_BUFFER_GENERAL).u16(0).u32(0);
+    let tiles = size.map(|n| n.div_ceil(64));
+    for y in 0..tiles[1] {
+        for x in 0..tiles[0] {
+            cl.u8(cl::TILE_COORDINATES).u8(x as u8).u8(y as u8);
+            let last = x + 1 == tiles[0] && y + 1 == tiles[1];
+            cl.u8(if last { cl::STORE_MS_TILE_BUFFER_AND_EOF } else { cl::STORE_MS_TILE_BUFFER });
+        }
+    }
+    cl
+}
+
+fn probe() -> io::Result<()> {
+    let mem = mem::DevMem::open()?;
+    let v3d = v3d::V3d::open(&mem)?;
+    println!("ident {:x?}", v3d.ident());
+    let mut size = 200 << 20;
+    let mut heap = loop {
+        match mem::Firmware::new(&mem, size) {
+            Ok(heap) => break heap,
+            Err(error) => {
+                println!("{} MiB: {error}", size >> 20);
+                size -= 10 << 20;
+            }
+        }
+    };
+    println!("firmware heap: {} MiB at {:#x}", size >> 20, heap.phys());
+    let data: Vec<u8> = (0..16 << 20).map(|n: u32| (n * 7 + (n >> 9)) as u8).collect();
+    let start = Instant::now();
+    let block = heap.upload(&data, 4096)?;
+    println!("CPU write {:.0} MB/s", 16.8 / start.elapsed().as_secs_f32());
+    let start = Instant::now();
+    let same = (0..1 << 18).all(|n| heap.map.read(block.offset + n * 4) == u32::from_le_bytes(data[n * 4..n * 4 + 4].try_into().unwrap()));
+    println!("CPU read {:.0} MB/s, same {same}", 1.05 / start.elapsed().as_secs_f32());
+
+    let mut panel = kms::Panel::open(&mem, 2)?;
+    println!("panel {:?} pitch {} pages {:x?}", panel.size, panel.pitch, panel.pages.iter().map(|p| p.bus).collect::<Vec<_>>());
+    for (n, rgba) in [0xff20_40ffu32, 0xffff_8020, 0xff40_c040, 0xff30_3030].into_iter().enumerate() {
+        let cl = clear_list(panel.pages[n % 2].bus, panel.size, rgba);
+        let list = heap.upload(&cl.0, 16)?;
+        let next = v3d.frames().wrapping_add(1);
+        let start = Instant::now();
+        v3d.run(1, list.bus, list.bus + cl.len() as u32);
+        v3d.wait_frame(next, Duration::from_millis(500))?;
+        let took = start.elapsed();
+        let pixels = panel.pixels(n % 2)?;
+        let good = pixels.chunks_exact(4).filter(|p| u32::from_le_bytes((*p).try_into().unwrap()) == rgba).count();
+        println!("clear {n}: {:.2} ms, {good} of {} pixels", took.as_secs_f32() * 1e3, pixels.len() / 4);
+        panel.flip(n % 2)?;
+        std::thread::sleep(Duration::from_millis(700));
+    }
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        None | Some("probe") => probe(),
+        Some("bench") => bench::run(&args[1..]),
+        Some(other) => Err(io::Error::other(format!("no command {other}"))),
+    };
+    if let Err(error) = result {
+        eprintln!("vc4rt: {error}");
+        std::process::exit(1);
+    }
+}
