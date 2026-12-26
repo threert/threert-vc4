@@ -1,7 +1,7 @@
 //! One frame's memory and lists: binning, shader records, uniform streams and
 //! the render list that plays the tile lists back.
 use crate::{
-    bundle::{Bundle, Material, Program, CONST, VALUE},
+    bundle::{Bundle, Material, Program, CONST, STEP, VALUE},
     cl::{self, Cl},
     mem::{Block, Firmware, Mapping},
 };
@@ -50,10 +50,11 @@ pub struct Arena {
     copy: Vec<u8>,
     used: usize,
     sent: usize,
+    steps: Vec<f32>,
 }
 impl Arena {
     pub fn new(heap: &mut Firmware, size: usize) -> io::Result<Self> {
-        Ok(Self { block: heap.alloc(size, 4096)?, copy: vec![0; size], used: 0, sent: 0 })
+        Ok(Self { block: heap.alloc(size, 4096)?, copy: vec![0; size], used: 0, sent: 0, steps: Vec::new() })
     }
     pub fn reset(&mut self) {
         self.used = 0;
@@ -84,10 +85,20 @@ impl Arena {
     /// Writes a program's uniform stream and returns its address.
     pub fn stream(&mut self, program: &Program, env: &Env) -> io::Result<u32> {
         let (at, bus) = self.take(program.uniforms.len() * 4, 4)?;
+        self.steps.clear();
+        for step in &program.steps {
+            let made = step.run(|(kind, value)| match kind {
+                CONST => f32::from_bits(value),
+                VALUE => f32::from_bits(env.values[value as usize]),
+                _ => self.steps[value as usize],
+            });
+            self.steps.push(made);
+        }
         for (to, &(kind, value)) in self.copy[at..].chunks_exact_mut(4).zip(&program.uniforms) {
             let word = match kind {
                 CONST => value,
                 VALUE => env.values[value as usize],
+                STEP => self.steps[value as usize].to_bits(),
                 texture => env.textures[value as usize][texture as usize - 2],
             };
             to.copy_from_slice(&word.to_le_bytes());
@@ -134,6 +145,8 @@ impl Target {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Mesh {
     pub vertices: u32,
+    /// Bytes from one vertex to the next.
+    pub stride: u32,
     pub indices: u32,
     pub count: u32,
     pub last: u32,
@@ -195,27 +208,37 @@ impl Pass {
     /// Draws with a fragment stream written before: draws of one material share it.
     pub fn draw_with(&mut self, arena: &mut Arena, m: &Material, fs: u32, env: &Env, mesh: &Mesh) -> io::Result<()> {
         let (vs, cs) = (arena.stream(&m.vs, env)?, arena.stream(&m.cs, env)?);
-        let (all, clip) = (m.words * 4, m.clip_words * 4);
-        let arrays = if all > clip { 2 } else { 1 };
-        let mut record = [0u8; 36 + 8 * 2];
+        let arrays = m.vs.arrays.len() + m.cs.arrays.len();
+        assert!(arrays <= 7);
+        let mut record = [0u8; 36 + 8 * 7];
         // Clipping on; bit 0 marks a program that runs alone on its QPU.
-        record[0] = (1 << 2) | !m.fs.threaded as u8;
+        record[0] = (1 << 2) | (m.sized as u8) << 1 | !m.fs.threaded as u8;
         record[3] = m.fs.varyings;
+        // The arrays of the vertex program, then those of the coordinate program.
+        let mut first = 0;
+        for (program, at) in [(&m.vs, 14), (&m.cs, 26)] {
+            let mut bytes = 0;
+            for (n, &[word, count]) in program.arrays.iter().enumerate() {
+                let entry = 36 + 8 * (first + n);
+                record[entry..entry + 4].copy_from_slice(&(mesh.vertices + word * 4).to_le_bytes());
+                record[entry + 4] = (count * 4 - 1) as u8;
+                record[entry + 5] = mesh.stride as u8;
+                record[entry + if at == 14 { 6 } else { 7 }] = bytes;
+                bytes += (count * 4) as u8;
+            }
+            record[at] = (((1 << program.arrays.len()) - 1) << first) as u8;
+            record[at + 1] = bytes;
+            first += program.arrays.len();
+        }
         let mut word = |at: usize, value: u32| record[at..at + 4].copy_from_slice(&value.to_le_bytes());
         word(4, m.fs.code);
         word(8, fs);
-        word(12, ((1 << arrays) - 1) << 16 | all << 24);
         word(16, m.vs.code);
         word(20, vs);
-        word(24, 1 << 16 | clip << 24);
         word(28, m.cs.code);
         word(32, cs);
-        word(36, mesh.vertices);
-        word(40, (clip - 1) | all << 8);
-        word(44, mesh.vertices + clip);
-        word(48, (all - clip).wrapping_sub(1) & 255 | all << 8 | clip << 16);
-        let record = arena.write(&record[..36 + 8 * arrays as usize], 16)?;
-        self.list.u8(cl::GL_SHADER_STATE).u32(record | arrays);
+        let record = arena.write(&record[..36 + 8 * arrays], 16)?;
+        self.list.u8(cl::GL_SHADER_STATE).u32(record | arrays as u32);
         self.triangles(mesh);
         Ok(())
     }

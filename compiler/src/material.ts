@@ -1,9 +1,10 @@
 // A material: the vertex and the fragment function over scalars, compiled to
 // the three programs the hardware runs. The fragment program decides the order
 // of the varyings, so it compiles first.
-import { Graph, type Node } from "./hir.ts";
+import { Graph, hoist, type Node } from "./hir.ts";
 import { encode, type Cond } from "./isa.ts";
 import { fragment, vertex } from "./lir.ts";
+import { type Argument, Steps } from "./once.ts";
 import { compile, type Compiled, type Options } from "./sched.ts";
 
 export interface VertexResult {
@@ -11,18 +12,31 @@ export interface VertexResult {
   varyings: Record<string, Node>;
   /** z is `depthA` w + `depthB` for every vertex: a perspective camera. */
   perspective?: boolean;
+  /** Pixels across, for a material of points. */
+  pointSize?: Node;
 }
-export interface FragmentResult { color?: Node; depth?: boolean; keep?: { test: Node; cond: Cond } }
+export interface FragmentResult {
+  color?: Node;
+  depth?: boolean;
+  keep?: { test: Node; cond: Cond };
+  /** Adds the colour to the tile's times `keep`; `samples` is 4 for a
+   *  multisampled target. */
+  blend?: { keep?: Node; samples: 1 | 4 };
+}
 export interface Material {
   name: string;
-  /** 32-bit words of one vertex; the coordinate program fetches the first
-   *  `clipWords` of them. */
+  /** The words of one vertex. Each vertex program fetches those it reads. */
   attributes: string[];
-  clipWords: number;
+  /** What it draws. The rasteriser puts varyings of its own before a line's
+   *  (one) and a point's (two): `line.x`, `point.x`, `point.y`. */
+  shape?: "triangles" | "lines" | "points";
   vertex(g: Graph): VertexResult;
   fragment(g: Graph): FragmentResult;
 }
-export interface CompiledMaterial { name: string; attributes: number; clipWords: number; fs: Compiled; vs: Compiled; cs: Compiled }
+/** Runs of vertex words: the first one and how many. */
+export type Arrays = [first: number, count: number][];
+export interface CompiledMaterial { name: string; sized: boolean; fs: Compiled; vs: Compiled & { arrays: Arrays }; cs: Compiled & { arrays: Arrays } }
+export const OWN: Record<string, string[]> = { triangles: [], lines: ["line.x"], points: ["point.x", "point.y"] };
 
 /** Rows of the shaded vertex: XsYs, Zs, 1/Wc. The viewport's half size is in
  *  sixteenths of a pixel. */
@@ -38,7 +52,8 @@ function shaded(g: Graph, [x, y, z, w]: VertexResult["clip"], perspective = fals
 export function compileMaterial(m: Material, options: Options = {}): CompiledMaterial {
   const g = new Graph();
   const out = m.fragment(g);
-  const program = fragment(g, { color: out.color, depth: out.depth === false ? undefined : g.leaf("z"), keep: out.keep });
+  const own = OWN[m.shape ?? "triangles"]!;
+  const program = fragment(g, { color: out.color, depth: out.depth === false ? undefined : g.leaf("z"), keep: out.keep, blend: out.blend, own });
   let fs = compile(program, options);
   if (options.threaded === undefined && program.phases > 1) {
     try {
@@ -47,21 +62,34 @@ export function compileMaterial(m: Material, options: Options = {}): CompiledMat
       if (threaded.length <= fs.estimate + 16) fs = threaded;
     } catch { /* Too many registers for two threads. */ }
   }
-  const stage = (full: boolean): Compiled => {
+  fs = { ...fs, varyings: fs.varyings.slice(own.length) };
+  let sized = false;
+  const stage = (full: boolean): Compiled & { arrays: Arrays } => {
     const v = new Graph();
-    const { clip, varyings, perspective } = m.vertex(v);
-    const rows = full
-      ? [...shaded(v, clip, perspective), ...fs.varyings.map((key) => varyings[key] ?? fail(`${m.name}: no varying ${key}`))]
-      : [...clip, ...shaded(v, clip, perspective)];
-    return compile(vertex(v, { rows, attributes: full ? m.attributes : m.attributes.slice(0, m.clipWords) }), { trials: options.trials ?? 200 });
+    const { clip, varyings, perspective, pointSize } = m.vertex(v);
+    sized = !!pointSize;
+    const position = [...shaded(v, clip, perspective), ...(pointSize ? [pointSize] : [])];
+    const rows = hoist(v, full ? [...position, ...fs.varyings.map((key) => varyings[key] ?? fail(`${m.name}: no varying ${key}`))] : [...clip, ...position]);
+    const read = new Set<Node>();
+    const walk = (n: Node) => { if (!read.has(n)) { read.add(n); n.args.forEach(walk); } };
+    rows.forEach(walk);
+    const used = [...read].filter((n) => n.op === "attribute").map((n) => m.attributes.indexOf(n.key!)).sort((a, b) => a - b);
+    if (!used.length) used.push(0);
+    const arrays: Arrays = [];
+    for (const word of used) {
+      const last = arrays.at(-1);
+      if (last && last[0] + last[1] === word) last[1]++;
+      else arrays.push([word, 1]);
+    }
+    return { ...compile(vertex(v, { rows, attributes: used.map((n) => m.attributes[n]!) }), { trials: options.trials ?? 200 }), arrays };
   };
-  return { name: m.name, attributes: m.attributes.length, clipWords: m.clipWords, fs, vs: stage(true), cs: stage(false) };
+  return { name: m.name, fs, vs: stage(true), cs: stage(false), sized };
 }
 function fail(text: string): never { throw new Error(text); }
 
 /** The file the runtime reads: little-endian 32-bit words, strings padded.
- *  A uniform is a pair: kind (0 constant, 1 named value, 2.. texture words)
- *  and the constant or the name's index. */
+ *  A uniform is a pair: kind (0 constant, 1 named value, 2.. texture words,
+ *  5 the result of a step) and the constant, the name's index or the step's. */
 export function bundle(materials: CompiledMaterial[]): Uint8Array {
   const words: number[] = [];
   const names: string[] = [];
@@ -71,27 +99,32 @@ export function bundle(materials: CompiledMaterial[]): Uint8Array {
     words.push(bytes.length);
     for (let n = 0; n < bytes.length; n += 4) words.push(((bytes[n] ?? 0) | ((bytes[n + 1] ?? 0) << 8) | ((bytes[n + 2] ?? 0) << 16) | ((bytes[n + 3] ?? 0) << 24)) >>> 0);
   };
-  const program = (c: Compiled, vpm?: { read: number; write: number }) => {
+  const program = (c: Compiled & { arrays?: Arrays }) => {
+    // 32-bit horizontal rows, one apart; the count of rows to read is 4 bits.
+    const rows = (c.arrays ?? []).reduce((n, [, count]) => n + count, 0);
+    const vpm = { read: 0x1a00 | ((rows & 15) << 20), write: 0x1a00 };
+    const steps = new Steps(), argument = (a: Argument): [number, number] => ("word" in a ? [0, a.word] : "name" in a ? [1, name(a.name)] : [5, a.step]);
     words.push(c.threaded ? 1 : 0, c.varyings.length, c.uniforms.length, c.code.length);
     for (const key of c.uniforms) {
       const tex = /^tex(\d):(.*)$/.exec(key);
-      if (key === "vpm:read") words.push(0, vpm!.read);
-      else if (key === "vpm:write") words.push(0, vpm!.write);
+      if (key === "vpm:read") words.push(0, vpm.read);
+      else if (key === "vpm:write") words.push(0, vpm.write);
+      else if (key.startsWith("=")) words.push(...argument(steps.add(key.slice(1))));
       else if (key.startsWith("const:")) words.push(0, Number(key.slice(6)));
       else if (tex) words.push(2 + Number(tex[1]), name(tex[2]!));
       else words.push(1, name(key));
     }
+    words.push(steps.list.length);
+    for (const { op, args } of steps.list) words.push(op, args.length, ...args.flatMap(argument));
+    words.push(c.arrays?.length ?? 0, ...(c.arrays ?? []).flat());
     for (const inst of c.code) words.push(...encode(inst));
   };
   const body: (() => void)[] = materials.map((m) => () => {
     text(m.name);
-    words.push(m.attributes, m.clipWords);
-    // 32-bit horizontal rows, one apart; the count of rows to read is 4 bits.
-    program(m.fs);
-    program(m.vs, { read: 0x1a00 | ((m.attributes & 15) << 20), write: 0x1a00 });
-    program(m.cs, { read: 0x1a00 | ((m.clipWords & 15) << 20), write: 0x1a00 });
+    words.push(m.sized ? 1 : 0);
+    [m.fs, m.vs, m.cs].forEach(program);
   });
-  words.push(0x42344356, 1, materials.length);
+  words.push(0x42344356, 2, materials.length);
   body.forEach((f) => f());
   const programs = words.splice(0);
   words.push(names.length);

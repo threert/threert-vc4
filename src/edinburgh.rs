@@ -344,7 +344,7 @@ fn dome(heap: &mut Firmware) -> io::Result<Mesh> {
         }
     }
     let count = indices.len() as u32 / 2;
-    Ok(Mesh { vertices: heap.upload(&vertices, 16)?.bus, indices: heap.upload(&indices, 16)?.bus, count, last: (nx as u32 + 1) * (ny as u32 + 1) - 1 })
+    Ok(Mesh { vertices: heap.upload(&vertices, 16)?.bus, indices: heap.upload(&indices, 16)?.bus, stride: 20, count, last: (nx as u32 + 1) * (ny as u32 + 1) - 1 })
 }
 
 impl World {
@@ -480,7 +480,7 @@ impl World {
             let e = &self.street.entries[n];
             let b = &self.street.batches[e.batch];
             let (origin, unit, material) = (b.origin, b.unit, b.material);
-            let mesh = Mesh { vertices: b.vertices, indices: e.first, count: e.count, last: b.last };
+            let mesh = Mesh { vertices: b.vertices, stride: 20, indices: e.first, count: e.count, last: b.last };
             self.batch(cam, origin, unit, o.turn);
             pass.draw_with(&mut frame.arena, &self.bundle.materials[table[material]], streams[material], &self.env, &mesh)?;
         }

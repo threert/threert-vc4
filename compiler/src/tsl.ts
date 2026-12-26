@@ -23,6 +23,9 @@ export interface Attribute {
   /** The first component's part of its word: a half or a byte. */
   part?: number;
   size: number;
+  /** Uniforms the stored value is multiplied by, and then added to. */
+  scale?: string;
+  offset?: string;
 }
 export interface Layout {
   words: number;
@@ -103,6 +106,8 @@ export class Tracer {
       const key = kind === "VertexColorNode" ? "color" : (node._attributeName ?? node.getAttributeName?.());
       return pure(this.attribute(key));
     }
+    // Where in a point the pixel is, 0 to 1 across and down.
+    if (kind === "PointUVNode") return pure([g.varying("point.x"), g.varying("point.y")]);
     if (node.isVaryingNode) {
       if (this.stage === "vertex") return open(this.trace(node.node));
       return pure(this.varying(node.name || `v${node.uuid ?? node.id}`, (t) => t.trace(node.node)));
@@ -143,7 +148,12 @@ export class Tracer {
     const { g } = this;
     const a = this.link.layout.attributes[key];
     if (!a) throw new Error(`TSL: the geometry has no attribute ${key}`);
-    return Array.from({ length: a.size }, (_, i) => {
+    const placed = (value: Node, i: number): Node => {
+      const c = "xyzw"[i];
+      if (a.scale) value = g.mul(value, g.uniform(`${a.scale}.${c}`));
+      return a.offset ? g.add(value, g.uniform(`${a.offset}.${c}`)) : value;
+    };
+    return Array.from({ length: a.size }, (_, i) => placed(((): Node => {
       const at = (a.part ?? 0) + i;
       const word = (per: number) => g.attribute(`w${a.word + Math.floor(at / per)}`);
       switch (a.format) {
@@ -154,7 +164,7 @@ export class Tracer {
         case "u8n": return g.unpack(word(4), `8${"abcd"[at % 4]}`);
         case "u8": return g.itof(g.unpack(word(4), `8${"abcd"[at % 4]}`));
       }
-    });
+    })(), i));
   }
 
   private matrix(key: string, rows: number, v: Vec, w: number): Vec {
@@ -186,7 +196,7 @@ export class Tracer {
       case "positionWorld": return this.matrix("world", 3, this.position(), 1);
       case "positionView": return this.matrix("view", 3, this.position(), 1);
       case "normalLocal": case "normalGeometry": return this.attribute("normal");
-      case "normalWorld": case "normalWorldGeometry": case "transformedNormalWorld": return this.matrix("world", 3, this.attribute("normal"), 0);
+      case "normalWorld": case "normalWorldGeometry": case "transformedNormalWorld": return this.matrix("normal", 3, this.attribute("normal"), 0);
       case "toPixel": { const p = this.builtin("positionWorld"), c = this.builtin("cameraPosition"); return p.map((x, i) => g.sub(x, c[i]!)); }
       case "positionWorldDirection": return this.normalize(this.builtin("toPixel"));
       case "tangentLocal": return this.attribute("tangent");
@@ -421,8 +431,6 @@ export function constant(v: Any): number[] {
 export interface Nodes {
   name: string;
   layout: Layout;
-  /** Words of the vertex that hold the position. */
-  clipWords: number;
   /** Local position; the geometry's by default. */
   position?: Any;
   /** Clip coordinates, instead of the camera's transform of the position. */
@@ -433,6 +441,15 @@ export interface Nodes {
   /** The colour written to the frame buffer: vec3, or vec4 with coverage. */
   color: Any;
   depth?: boolean;
+  /** How the colour joins the picture: `alpha` as three's NormalBlending, times
+   *  its fourth component over the rest; `add` as AdditiveBlending;
+   *  `premultiplied` takes the colour as it is. */
+  blend?: "alpha" | "add" | "premultiplied";
+  /** Samples of a pixel of the target; blended colours need to know. */
+  samples?: 1 | 4;
+  shape?: Material["shape"];
+  /** Pixels across, for points. */
+  pointSize?: Any;
 }
 
 /** A material whose stages are TSL expressions. */
@@ -442,12 +459,16 @@ export function material(m: Nodes): Material & { link: Link } {
     name: m.name,
     link,
     attributes: Array.from({ length: m.layout.words }, (_, n) => `w${n}`),
-    clipWords: m.clipWords,
+    shape: m.shape,
     fragment(g) {
       const t = new Tracer(g, "fragment", link);
       const color = t.trace(m.color);
       while (color.length < 3) color.push(color[0]!);
-      return { color: g.pack8([color[0], color[1], color[2], color[3]]), depth: m.depth, keep: t.keep ? { test: t.keep, cond: "nc" } : undefined };
+      const rest = { depth: m.depth, keep: t.keep ? { test: t.keep, cond: "nc" as const } : undefined };
+      if (!m.blend) return { color: g.pack8([color[0], color[1], color[2], color[3]]), ...rest };
+      const alpha = color[3] ?? g.f(1), left = g.sub(g.f(1), alpha);
+      const rgb = color.slice(0, 3).map((c) => (m.blend === "premultiplied" ? c : g.mul(m.blend === "alpha" ? g.sat(c) : c, alpha)));
+      return { color: g.pack8(rgb), ...rest, blend: { samples: m.samples ?? 4, keep: m.blend === "add" ? undefined : g.pack8([left, left, left, left]) } };
     },
     vertex(g) {
       const t = new Tracer(g, "vertex", link);
@@ -455,7 +476,7 @@ export function material(m: Nodes): Material & { link: Link } {
       const clip = (m.clip ? t.trace(m.clip) : t.clip(t.position())) as [Node, Node, Node, Node];
       const varyings: Record<string, Node> = {};
       for (const v of link.varyings.values()) v.compute(t).forEach((n, i) => { varyings[`${v.key}.${i}`] = n; });
-      return { clip, varyings, perspective: m.perspective && !m.clip };
+      return { clip, varyings, perspective: m.perspective && !m.clip, pointSize: m.pointSize === undefined ? undefined : t.one(m.pointSize) };
     },
   };
 }

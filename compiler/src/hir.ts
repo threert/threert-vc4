@@ -111,10 +111,58 @@ export class Graph {
   unpack(a: Node, part: string): Node { return this.make("unpack", [a], { part }); }
   /** Floats in 0..1 (saturated) as rgba8888. Absent channels are undefined. */
   pack8(channels: (Node | undefined)[]): Node {
+    // One value in all four bytes is one operation.
+    if (channels.length === 4 && channels.every((c) => c && c === channels[0])) return this.make("pack8", [channels[0]!], { part: "*" });
     return this.make("pack8", channels.filter((c): c is Node => !!c), { part: channels.map((c, n) => (c ? "abcd"[n] : "")).join("") });
   }
   /** Two floats as halves of one word. */
   pack16(a: Node, b: Node): Node { return this.make("pack16", [a, b]); }
+}
+
+/** Operations the CPU does as well. */
+const ONCE = new Set(["fadd", "fsub", "fmul", "fmin", "fmax", "fmaxabs", "recip", "recipsqrt", "exp", "log", "select"]);
+/** The graph with every value that depends on uniforms alone replaced by one
+ *  uniform, whose key is the expression: the runtime computes it once per draw.
+ *  `(a * u) * v` becomes `a * (u * v)`, and sums alike. */
+export function hoist(g: Graph, roots: Node[]): Node[] {
+  const pure = new Map<Node, boolean>(), text = new Map<Node, string>(), memo = new Map<Node, Node>();
+  const isPure = (n: Node): boolean => {
+    let known = pure.get(n);
+    if (known === undefined) pure.set(n, (known = n.op === "const" || n.op === "uniform" || (ONCE.has(n.op) && n.args.every(isPure))));
+    return known;
+  };
+  const show = (n: Node): string => {
+    let known = text.get(n);
+    if (known === undefined) {
+      if (n.op === "const") known = `#${n.word}`;
+      else if (n.op === "uniform") known = n.key!.startsWith("=") ? n.key!.slice(1) : `$${n.key}`;
+      else known = `(${n.cond ? `${n.op}:${n.cond}` : n.op} ${n.args.map(show).join(" ")})`;
+      text.set(n, known);
+    }
+    return known;
+  };
+  const walk = (n: Node): Node => {
+    const known = memo.get(n);
+    if (known) return known;
+    let made = n;
+    if (n.op !== "const" && n.op !== "uniform") {
+      if (isPure(n)) made = g.uniform(`=${show(n)}`);
+      else if (n.args.length) {
+        const args = n.args.map(walk);
+        const [a, b] = args as [Node, Node];
+        const joins = n.op === "fmul" || n.op === "fadd";
+        const inner = joins && isPure(b) ? a : joins && isPure(a) ? b : undefined, outer = inner === a ? b : a;
+        const late = inner?.op === n.op ? inner.args.find(isPure) : undefined;
+        if (late) {
+          const both = n.op === "fmul" ? g.mul(late, outer) : g.add(late, outer);
+          made = walk(g.make(n.op, [inner!.args.find((x) => x !== late)!, both]));
+        } else made = args.every((x, i) => x === n.args[i]) ? n : g.make(n.op, args, { word: n.word, key: n.key, part: n.part, cond: n.cond });
+      }
+    }
+    memo.set(n, made);
+    return made;
+  };
+  return roots.map(walk);
 }
 
 export const isAdd = (op: string) => op in ADD_OPS && op !== "nop";

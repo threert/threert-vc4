@@ -1,6 +1,6 @@
 // Operations of the two ALUs over virtual registers, from the graph.
 import { type AddOp, type Cond, type MulOp, type Sig, SMALL_IMM, type Unpack, W } from "./isa.ts";
-import { Graph, isAdd, isMul, type Node } from "./hir.ts";
+import { Graph, hoist, isAdd, isMul, type Node } from "./hir.ts";
 
 export type Operand =
   | { k: "v"; v: number; un?: Unpack }
@@ -57,7 +57,11 @@ export interface FragmentOutputs {
   depth?: Node;
   /** The pixel stays when `cond` holds for the flags of `test`. */
   keep?: { test: Node; cond: Cond };
-  /** dst colour is read with `tile` nodes. */
+  /** Mixes `color` with the tile buffer, sample by sample: what is there times
+   *  `keep` (four equal bytes; all of it if absent) plus the colour. */
+  blend?: { keep?: Node; samples: 1 | 4 };
+  /** Varyings that come before all others, read or not. */
+  own?: string[];
 }
 export interface VertexOutputs { rows: Node[]; attributes: string[] }
 
@@ -70,7 +74,8 @@ class Builder {
   start = new Map<number, { file: "a" | "b"; n: number }>();
   private value = new Map<Node, Operand>();
   private uses = new Map<Node, number>();
-  private lastVary?: { read: number; use: number };
+  /** The last of the varyings that come first. */
+  private first: number[] = [];
   textures = 0;
   constructor(readonly g: Graph, readonly kind: "fragment" | "vertex", readonly split = false) {}
 
@@ -108,6 +113,15 @@ class Builder {
       this.mov(s, dst);
       return { k: "v", v: dst };
     });
+  }
+  /** Reads the varyings the rasteriser puts before a point's or a line's. */
+  own(keys: string[]): void {
+    for (const key of keys) {
+      const n = this.g.varying(key);
+      if (this.uses.has(n)) this.read(n);
+      else this.op({ mul: "v8min", src: [{ k: "vary", key }, { k: "vary", key }], out: W.nop, after: this.first, note: "unread" });
+      this.first = [this.ops.findLast((op) => op.src.some((s) => s.k === "vary"))!.id];
+    }
   }
   op(o: Omit<Op, "id" | "after" | "phase"> & { after?: number[] }): Op {
     o = { ...o, src: this.legal(o.src, !!o.config) };
@@ -152,7 +166,7 @@ class Builder {
       case "varying": {
         const w = this.read(this.g.leaf("w"));
         const part = this.reg(), dst = this.reg();
-        const read = this.op({ mul: "fmul", src: [{ k: "vary", key: n.key! }, w], dst: part });
+        const read = this.op({ mul: "fmul", src: [{ k: "vary", key: n.key! }, w], dst: part, after: this.first });
         this.op({ add: "fadd", src: [{ k: "v", v: part }, { k: "r5" }], dst, after: [read.id] });
         return { k: "v", v: dst };
       }
@@ -187,7 +201,7 @@ class Builder {
       case "pack8": {
         const dst = this.reg();
         [...n.part!].forEach((part, index) => {
-          const pack = { mul: true, code: 4 + "abcd".indexOf(part) };
+          const pack = { mul: true, code: part === "*" ? 3 : 4 + "abcd".indexOf(part) };
           const c = n.args[index]!;
           // The MUL ALU saturates as it packs, so a clamp before it is not needed.
           const bare = this.unclamped(c);
@@ -272,7 +286,7 @@ function orderR4(ops: Op[]): boolean {
       if (op.after.some((id) => below.has(ops[id]!)) || (op.flags !== undefined && below.has(ops[op.flags]!)) || op.src.some((s) => s.k === "v" && [...below].some((b) => b.dst === s.v))) below.add(op);
     }
     for (const op of ops) {
-      if (!op.r4 || op === load) continue;
+      if (!op.r4 || op === load || op.sig === "loadc") continue;
       if (below.has(op)) return false;
       if (op.sig && op.id > load.id) return false;
       load.after.push(op.id);
@@ -347,17 +361,42 @@ function shareUnits(ops: Op[]): void {
   }
 }
 
-export function fragment(g: Graph, out: FragmentOutputs): Program { return build(g, out, false) ?? build(g, out, true)!; }
+export function fragment(g: Graph, all: FragmentOutputs): Program {
+  const list = [all.color, all.depth, all.keep?.test, all.blend?.keep];
+  const once = hoist(g, list.filter((n): n is Node => !!n));
+  const [color, depth, test, keep] = list.map((n) => (n ? once.shift() : undefined));
+  const out: FragmentOutputs = { own: all.own, color, depth, keep: all.keep && { ...all.keep, test: test! }, blend: all.blend && { ...all.blend, keep } };
+  return build(g, out, false) ?? build(g, out, true)!;
+}
 function build(g: Graph, out: FragmentOutputs, split: boolean): Program | undefined {
   const b = new Builder(g, "fragment", split);
-  const roots = [out.color, out.depth, out.keep?.test].filter((n): n is Node => !!n);
+  const roots = [out.color, out.depth, out.keep?.test, out.blend?.keep].filter((n): n is Node => !!n);
   b.count(roots);
+  b.own(out.own ?? []);
   const color = out.color ? b.read(out.color) : undefined;
+  const share = out.blend?.keep ? b.read(out.blend.keep) : undefined;
   const depth = out.depth ? b.read(out.depth) : undefined;
   const keep = out.keep ? { flags: b.flags(out.keep.test), cond: out.keep.cond } : {};
   const after: number[] = [];
   if (depth) after.push(b.mov(depth, undefined as never, { out: W.z, dst: undefined, ...keep }).id);
-  b.op({ add: "or", mul: "v8min", src: [color ?? { k: "c", word: 0 }, color ?? { k: "c", word: 0 }], out: W.color, ...keep, after });
+  const source: Operand = color ?? { k: "c", word: 0 };
+  if (out.blend) {
+    // Samples are read in a fixed order and written in the same one. The first
+    // read locks the pixel, so everything else is done before it.
+    const made = b.ops.filter((op) => op.dst !== undefined && [source, share].some((s) => s?.k === "v" && s.v === op.dst)).map((op) => op.id);
+    let read = [...after, ...made], written = after;
+    for (let n = 0; n < out.blend.samples; n++) {
+      const tile = b.reg();
+      read = [b.op({ src: [], dst: tile, sig: "loadc", r4: true, after: read }).id];
+      let there: Operand = { k: "v", v: tile };
+      if (share) {
+        const left = b.reg();
+        b.op({ mul: "v8muld", src: [there, share], dst: left });
+        there = { k: "v", v: left };
+      }
+      written = [b.op({ add: "v8adds", mul: "v8adds", src: [there, source], out: W.colorMs, ...keep, after: written }).id];
+    }
+  } else b.op({ add: "or", mul: "v8min", src: [source, source], out: W.color, ...keep, after });
   if (b.textures > 1) {
     // Two of a slice's QPUs would exchange the TMUs, and both caches hold every
     // texture. This keeps each texture in one.
@@ -374,7 +413,8 @@ function build(g: Graph, out: FragmentOutputs, split: boolean): Program | undefi
 
 export function vertex(g: Graph, out: VertexOutputs): Program {
   const b = new Builder(g, "vertex");
-  b.count(out.rows);
+  const rows = hoist(g, out.rows);
+  b.count(rows);
   // The attributes come from the VPM in their order in memory.
   const setup = b.op({ add: "or", mul: "v8min", src: [{ k: "u", key: "vpm:read" }, { k: "u", key: "vpm:read" }], out: W.vpmSetup, port: "a", note: "read" });
   let last = setup.id;
@@ -385,6 +425,6 @@ export function vertex(g: Graph, out: VertexOutputs): Program {
     (b as unknown as { value: Map<Node, Operand> }).value.set(node, { k: "v", v: dst });
   }
   let at = b.op({ add: "or", mul: "v8min", src: [{ k: "u", key: "vpm:write" }, { k: "u", key: "vpm:write" }], out: W.vpmSetup, port: "b", note: "write" }).id;
-  for (const row of out.rows) at = b.write(row, W.vpm, { after: [at] }).id;
+  for (const row of rows) at = b.write(row, W.vpm, { after: [at] }).id;
   return { ops: b.ops, regs: b.regs, start: b.start, phases: 1, kind: "vertex", textures: 0 };
 }

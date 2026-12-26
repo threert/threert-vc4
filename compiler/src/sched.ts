@@ -49,7 +49,7 @@ class Rng {
   }
 }
 
-const isTlb = (op: Op) => op.out === W.z || op.out === W.color || op.out === W.colorMs;
+const isTlb = (op: Op) => op.out === W.z || op.out === W.color || op.out === W.colorMs || op.sig === "loadc";
 const isTmuWrite = (out: number | undefined) => out !== undefined && out >= W.t0s;
 const isSfu = (out: number | undefined) => out !== undefined && out >= W.recip && out <= W.log;
 /** The TMU of a request or of a load. */
@@ -168,7 +168,7 @@ class Trial {
     }
     if (op.sf && this.flagsOwner !== undefined && this.flagsLeft > 0) return false;
     if (isTlb(op) && this.t < 2) return false;
-    if (op.out === W.z && this.left > this.info.tlbOps + 2) return false;
+    if (op.out === W.z && this.left > this.info.tail + 2) return false;
     return true;
   }
 
@@ -253,7 +253,11 @@ class Trial {
   place(slot: Slot, op: Op): Slot | undefined {
     if (op.sf && slot.ops.some((x) => x.sf || x.flags !== undefined)) { if (slot.ops.some((x) => x.sf)) return; }
     // Peripherals: one access per instruction.
-    if (isPeripheral(op) && slot.peripheral > 0) return;
+    if (isPeripheral(op) && slot.peripheral > 0) {
+      // A sample of the tile can be read while another one is written.
+      const other = slot.ops.find(isPeripheral)!;
+      if (slot.peripheral > 1 || !((op.sig === "loadc" && other.out === W.colorMs) || (op.out === W.colorMs && other.sig === "loadc"))) return;
+    }
     if (op.sf && this.flagsOwner !== undefined && this.flagsLeft > slot.ops.filter((x) => x.flags === this.flagsOwner).length) return;
     // The flags come from the ADD ALU when it works.
     if (op.r4) {
@@ -266,7 +270,7 @@ class Trial {
     }
     if (op.sig) {
       if (slot.inst.sig || slot.inst.imm !== undefined) return;
-      if (!this.o.threaded) {
+      if (!this.o.threaded && op.sig !== "loadc") {
         const asked = Math.max(...op.after.map((id) => this.issued[id]!));
         if (this.t < asked + 2) return;
       }
@@ -453,7 +457,7 @@ class Trial {
       this.done[op.id] = 1;
       this.issued[op.id] = t;
       this.left--;
-      if (op.src.some((s) => s.k === "vary")) this.r5Reader = op.id;
+      if (op.src.some((s) => s.k === "vary") && op.note !== "unread") this.r5Reader = op.id;
       if (op.sf) { this.flagsOwner = op.id; this.flagsLeft = this.info.flagUsers[op.id]!; }
       if (op.flags !== undefined) this.flagsLeft--;
       if (op.out === W.t0s || op.out === W.t1s) { this.requests[unit(op)]!.push(op.request!); this.openRequest = undefined; this.lastTexture[unit(op)]!.push(t); } else if (op.out === W.t0t || op.out === W.t1t) this.openRequest = op.request;
@@ -533,7 +537,9 @@ interface Info {
   /** Read unpacked by an operation that packs in the MUL ALU: both use the pack
    *  field for r4, so the value has to stay there. */
   r4only: boolean[];
-  unpacked: boolean[]; packedA: boolean[]; partners: number[][]; flagUsers: number[]; tlbOps: number;
+  unpacked: boolean[]; packedA: boolean[]; partners: number[][]; flagUsers: number[];
+  /** Operations from the depth test on. */
+  tail: number;
 }
 function analyze(p: Program, latency: number): Info {
   const uses = Array(p.regs).fill(0), defs = Array(p.regs).fill(0), lastPhase = Array(p.regs).fill(0);
@@ -554,6 +560,9 @@ function analyze(p: Program, latency: number): Info {
     if (op.flags !== undefined) { flagUsers[op.flags]++; followers[op.flags]!.push(op); }
     for (const id of op.after) followers[id]!.push(op);
   }
+  const late = new Set(p.ops.filter((op) => op.out === W.z));
+  for (const op of late) for (const next of [...followers[op.id]!, ...(op.dst !== undefined ? users[op.dst]! : [])]) late.add(next);
+  const tail = Math.max(late.size, p.ops.filter(isTlb).length);
   const height = Array(p.ops.length).fill(0);
   for (let n = p.ops.length - 1; n >= 0; n--) {
     const op = p.ops[n]!;
@@ -568,7 +577,7 @@ function analyze(p: Program, latency: number): Info {
     if (!def || !list.length) return 99;
     return Math.max(...list.map((u) => Math.abs(height[def.id]! - height[u.id]!))) + (list.length - 1);
   });
-  return { uses, defs, height, near, lastPhase, unpacked, r4only, packedA, partners, flagUsers, tlbOps: p.ops.filter(isTlb).length };
+  return { uses, defs, height, near, lastPhase, unpacked, r4only, packedA, partners, flagUsers, tail };
 }
 
 export function compile(p: Program, options: Options = {}): Compiled {

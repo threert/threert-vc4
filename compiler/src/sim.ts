@@ -17,13 +17,13 @@ export interface SimInput {
   x?: number[];
   y?: number[];
   texture?: Texture;
-  /** Colour in the tile buffer. */
-  tile?: number[];
+  /** Colour in the tile buffer, by sample. */
+  tile?: number[][];
   /** Vertex attribute rows, in the order they are read. */
   vpm?: number[][];
   threaded?: boolean;
 }
-export interface SimOutput { color?: Vec; colorMask: boolean[]; z?: Vec; vpm: Vec[]; cycles: number; uniformsRead: number }
+export interface SimOutput { color?: Vec; samples: Vec[]; colorMask: boolean[]; z?: Vec; vpm: Vec[]; cycles: number; uniformsRead: number }
 
 /** Half floats the way the unpack unit converts them. */
 export function half(h: number): number {
@@ -92,11 +92,11 @@ export function simulate(program: Inst[], input: SimInput): SimOutput {
   files[1]![15] = z;
   let vpmReadable = false, vpmWritable = false;
   let uniform = 0, vary = 0, vpmRead = 0, cycles = 0;
-  const out: SimOutput = { colorMask: Array(LANES).fill(false), vpm: [], cycles: 0, uniformsRead: 0 };
+  const out: SimOutput = { samples: [], colorMask: Array(LANES).fill(false), vpm: [], cycles: 0, uniformsRead: 0 };
   let last: { a: number; b: number; accs: number[] } = { a: -1, b: -1, accs: [] };
   let sfu: { ready: number; value: Vec } | undefined;
   const tmu = [0, 1].map(() => ({ config: [] as number[], pending: {} as Record<string, Vec>, fifo: [] as Vec[] }));
-  let ended = -1;
+  let ended = -1, tileRead = 0;
   let switchAt = -1;
   let lastSwitch = !input.threaded, swapFixed: number | undefined;
   let discarded: boolean[] = Array(LANES).fill(false);
@@ -208,7 +208,7 @@ export function simulate(program: Inst[], input: SimInput): SimOutput {
       if (input.threaded && switchAt < 0) fail("a threaded program loads a texel without a thread switch");
       loadR4(tmu[i.sig === "ldtmu0" ? 0 : 1]!.fifo.shift() ?? fail("no texel requested"));
     }
-    if (i.sig === "loadc") { if (pc < 2) fail("tile buffer access too early"); loadR4(vec((l) => input.tile?.[l] ?? 0)); }
+    if (i.sig === "loadc") { if (pc < 2) fail("tile buffer access too early"); if (!lastSwitch) fail("tile buffer access before the last thread switch"); const at = tileRead++; loadR4(vec((l) => input.tile?.[at]?.[l] ?? 0)); }
     // Writes.
     const next = { a: -1, b: -1, accs: [] as number[] };
     for (const r of results) {
@@ -274,6 +274,7 @@ export function simulate(program: Inst[], input: SimInput): SimOutput {
         units++;
         if (pc < 2) fail("tile buffer access too early");
         if (!lastSwitch) fail("tile buffer access before the last thread switch");
+        if (dst === W.colorMs) out.samples.push(value);
         out.color = value; out.colorMask = mask.map((m, l) => m && !discarded[l]);
         continue;
       }

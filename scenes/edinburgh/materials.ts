@@ -92,15 +92,15 @@ const masonry = (name: string): Material => {
   const lit = max(lamp.x.mul(t.x).add(lamp.y.mul(t.w)).add(lamp.z), 0);
   // The sky lights upward tilts more than downward ones.
   const open = t.w.mul(0.42).add(0.79);
-  return material({ name, layout: street, clipWords: 2, color: display(fog(albedo.mul(varying(daylight.mul(2), "daylight").mul(open).add(varying(lampTint.mul(2), "lampTint").mul(lit))))) });
+  return material({ name, layout: street, color: display(fog(albedo.mul(varying(daylight.mul(2), "daylight").mul(open).add(varying(lampTint.mul(2), "lampTint").mul(lit))))) });
 };
 
 /** Railings, doors, glass, lamps: one colour, no maps. */
-const plain = (name: string, finish: (c: N) => N) => material({ name, layout: street, clipWords: 2, color: finish(varying(flat.add(haze.mul(hazed)), "flat")) });
+const plain = (name: string, finish: (c: N) => N) => material({ name, layout: street, color: finish(varying(flat.add(haze.mul(hazed)), "flat")) });
 /** One map under vertex light: lit shop fronts and rooms, and everything in
  *  the mirror. */
 const simple = (name: string, picture: string, scale: number, finish: (c: N) => N, flat: N): Material =>
-  material({ name, layout: street, clipWords: 2, color: finish(fog(texture(map(picture), attr("uv")).rgb.mul(varying(flat.mul(scale), "light")))) });
+  material({ name, layout: street, color: finish(fog(texture(map(picture), attr("uv")).rgb.mul(varying(flat.mul(scale), "light")))) });
 
 /** How far a slope of the film moves the mirror image: `rippleX`, `rippleY`.
  *  The ground's texture frame is the world's. */
@@ -114,7 +114,7 @@ const dryGround = (name: string, albedo: N, grain: string, uv: N): Material => {
   const n = normals(grain, uv).xy;
   const lamp = lampPlane(1.1);
   const lit = max(lamp.x.mul(n.x).add(lamp.y.mul(n.y)).add(lamp.z), 0);
-  return material({ name, layout: street, clipWords: 2, color: display(fog(albedo.mul(varying(daylight.mul(2), "daylight").add(varying(lampTint.mul(2), "lampTint").mul(lit))))) });
+  return material({ name, layout: street, color: display(fog(albedo.mul(varying(daylight.mul(2), "daylight").add(varying(lampTint.mul(2), "lampTint").mul(lit))))) });
 };
 interface Paving { name: string; colour?: N; grain: string; uv: N; far?: boolean }
 /** Wet paving: the stone's own colour, darkened, under a film that mirrors the
@@ -141,7 +141,7 @@ const ground = ({ name, colour: albedo, grain: map1, uv, far }: Paving): Materia
   const fresnel = e2.mul(e2).mul(edge).mul(0.95).add(0.035);
   const dry = grain.z.mul(-0.55).add(0.55);
   const gloss = mix(dry, 1, flood).mul(varying(far ? standing.mul(dot(fromEye, fromEye).mul(0.004).sub(0.4).saturate()) : standing, "standing")).mul(wet);
-  return material({ name, layout: street, clipWords: 2, color: display(fog(body.add(radiance.mul(fresnel.mul(gloss))))) });
+  return material({ name, layout: street, color: display(fog(body.add(radiance.mul(fresnel.mul(gloss))))) });
 };
 const metres = varying(positionLocal.xy.mul(number("unit")), "metres");
 const paving = (name: string): Material => ground({ name, colour: texture(map(name), attr("uv")).rgb, grain: name, uv: attr("uv") });
@@ -158,7 +158,7 @@ const heavens = (name: string, finish: (c: N) => N): Material => {
   const horizon = varying(abs(positionLocal.z).mul(-6.6).exp(), "horizon");
   const gradient = mix(colour("zenith"), colour("horizonColour"), horizon).add(colour("forward").mul(pow(mu.max(0.001), 113)));
   const cloud = texture(map("clouds"), attribute("uv")).rgb.mul(4);
-  return material({ name, layout: dome, clipWords: 3, perspective: false, color: finish(cloud.mul(gradient)) });
+  return material({ name, layout: dome, perspective: false, color: finish(cloud.mul(gradient)) });
 };
 
 const stones = ["blocks", "roof", "rubble", "plaster", "stone", "kirk"];

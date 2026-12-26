@@ -10,7 +10,7 @@ const vertex: Material["vertex"] = (g) => {
   return { clip: [x, y, z, g.f(1)], varyings: { u, v, c: g.add(u, v), s: g.mul(u, g.uniform("texScale")), t: g.mul(v, g.uniform("texScale")) } };
 };
 const attributes = ["x", "y", "z", "u", "v"];
-const base = { attributes, clipWords: 3, vertex };
+const base = { attributes, vertex };
 const alu = (name: string, steps: number): Material => ({
   ...base, name,
   fragment: (g: Graph) => {

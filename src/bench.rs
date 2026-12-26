@@ -60,7 +60,7 @@ fn grid(heap: &mut Firmware, n: u32, m: u32) -> io::Result<Mesh> {
             }
         }
     }
-    Ok(Mesh { vertices: heap.upload(&vertices, 16)?.bus, indices: heap.upload(&indices, 16)?.bus, count: n * m * 6, last: (n + 1) * (m + 1) - 1 })
+    Ok(Mesh { vertices: heap.upload(&vertices, 16)?.bus, indices: heap.upload(&indices, 16)?.bus, stride: 20, count: n * m * 6, last: (n + 1) * (m + 1) - 1 })
 }
 
 pub fn write_ppm(path: &str, size: [u32; 2], pitch: u32, pixels: &[u8]) -> io::Result<()> {

@@ -7,5 +7,7 @@ VC4_BEFORE=${VC4_BEFORE:-true}
 SSH="-F ${VC4_SSH_CONFIG:-/tmp/zssh.conf}"
 cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.36 2>&1 | grep -E "^(warning: unused|error|  *-->|.*Finished)" || true
 ssh $SSH zero 'mkdir -p /opt/threert-vc4/out'
-scp -q $SSH target/aarch64-unknown-linux-gnu/release/vc4rt $VC4_FILES zero:/opt/threert-vc4/
-perl -e 'alarm shift; exec @ARGV' "${VC4_TIMEOUT:-90}" ssh $SSH zero "t() { echo \"[\$(cut -d' ' -f1 /proc/uptime) \$1]\"; }; t stop; systemctl stop pocket-shell-zero; cd /opt/threert-vc4; $VC4_BEFORE; t run; timeout ${VC4_RUN:-60} ./vc4rt $*; echo exit \$?; t start; [ -n '$VC4_KEEP' ] || systemctl start pocket-shell-zero; t done"
+# Beside the old one, which may be running.
+scp -q $SSH target/aarch64-unknown-linux-gnu/release/vc4rt zero:/opt/threert-vc4/vc4rt.new
+[ -z "$VC4_FILES" ] || scp -q $SSH $VC4_FILES zero:/opt/threert-vc4/
+perl -e 'alarm shift; exec @ARGV' "${VC4_TIMEOUT:-90}" ssh $SSH zero "t() { echo \"[\$(cut -d' ' -f1 /proc/uptime) \$1]\"; }; t stop; systemctl stop edinburgh three 2>/dev/null; systemctl stop pocket-shell-zero; cd /opt/threert-vc4; mv vc4rt.new vc4rt; $VC4_BEFORE; t run; timeout ${VC4_RUN:-60} ./vc4rt $*; echo exit \$?; t start; [ -n '$VC4_KEEP' ] || systemctl start pocket-shell-zero; t done"
