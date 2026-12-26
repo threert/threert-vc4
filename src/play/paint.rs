@@ -66,6 +66,8 @@ pub struct Paint {
 pub const QUADS: usize = 2048;
 
 impl Paint {
+    /// Pictures and numbers for `materials.qpu`. Texels come from the nearest level
+    /// alone: of two levels, a street's frame waits 5 ms longer for memory.
     pub fn load(dir: &str, heap: &mut Heap) -> io::Result<Self> {
         let bundle = Bundle::load(&std::fs::read(format!("{dir}/materials.qpu"))?, heap)?;
         let mut env = Env::new(&bundle);
@@ -75,11 +77,10 @@ impl Paint {
             let bus = heap.upload(&texture.data, 4096)?.bus;
             let wrap = match name.as_str() {
                 "clouds" => [0, 1],
-                "basin" | "bed" | "metal" | "glyphs" => [1, 1],
+                "basin" | "bed" | "dome" | "metal" | "glyphs" => [1, 1],
                 _ => [0, 0],
             };
-            // Controls are drawn texel for pixel.
-            env.texture(&bundle, &name, texture.config(bus, Sampler { wrap, bilinear: name == "glyphs", ..Default::default() }));
+            env.texture(&bundle, &name, texture.config(bus, Sampler { wrap, bilinear: true, ..Default::default() }));
         }
         let quads: Vec<u8> = (0..QUADS as u16).flat_map(|n| [0, 1, 2, 2, 1, 3].map(|k| n * 4 + k)).flat_map(u16::to_le_bytes).collect();
         let quads = heap.upload(&quads, 16)?.bus;
@@ -91,7 +92,7 @@ impl Paint {
         let bytes = std::fs::read(format!("{dir}/{name}.tex"))?;
         let texture = Texture::from_file(&bytes).ok_or_else(|| io::Error::other(format!("{name}.tex")))?;
         let bus = heap.upload(&texture.data, 4096)?.bus;
-        Ok(texture.config(bus, Sampler { wrap: [1, 1], ..Default::default() }))
+        Ok(texture.config(bus, Sampler { wrap: [1, 1], bilinear: true, ..Default::default() }))
     }
     pub fn set(&mut self, name: &str, value: f32) {
         self.env.set(&self.bundle, name, value);

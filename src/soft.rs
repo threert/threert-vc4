@@ -464,14 +464,15 @@ impl Picture {
                 let lod = if flat() { (self.levels.len() - 1) as f32 } else { lod };
                 let (s, t) = (f(s[l]), f(t[l]));
                 let c = match filter {
-                    1 | 2 => {
+                    // 3 blends the nearest texels of two levels: nothing here asks for it.
+                    1..=3 => {
                         let level = if filter == 1 { 0 } else { lod.round() as usize };
                         let size = self.levels[level].0;
                         let p = self.at(level, p1, (s * size[0] as f32).floor() as i32, (t * size[1] as f32).floor() as i32);
                         std::array::from_fn(|c| (p >> (c * 8) & 255) as f32)
                     }
                     0 => self.linear(0, p1, s, t),
-                    3 => self.linear(lod.round() as usize, p1, s, t),
+                    4 => self.linear(lod.round() as usize, p1, s, t),
                     _ => {
                         let (low, high) = (lod.floor() as usize, lod.ceil() as usize);
                         let a = self.linear(low, p1, s, t);

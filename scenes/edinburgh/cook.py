@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
-from scipy.ndimage import minimum_filter
+from scipy.ndimage import map_coordinates, minimum_filter
 from scipy.spatial import cKDTree
 
 import lods
@@ -684,7 +684,20 @@ def sky():
     print("clouds", clouds.min(), clouds.mean((0, 1)), clouds.max())
     # Above the horizon. Brightness beyond 4 belongs to the sun, which the sky
     # material draws.
-    levels("clouds", opaque(np.minimum(clouds[512:], 4) / 4), np.sqrt, 1)
+    dome = np.minimum(clouds[512:], 4) / 4
+    levels("clouds", opaque(dome), np.sqrt, 1)
+    # For the cars' coat: the same dome in a disc, the zenith in the middle and
+    # the horizon at the rim. Neighbours in a mirror read far apart, and small
+    # levels keep those reads in the cache.
+    size, fine = 256, 4
+    small = dome.reshape(128, 4, 512, 4, 3).mean((1, 3))
+    y, x = (np.mgrid[: size * fine, : size * fine] + 0.5) / (size * fine) * 2 - 1
+    square = x * x + y * y
+    height = np.maximum((1 - square) / (1 + square), 0)
+    row = np.arcsin(height) / (np.pi / 2) * 128 - 0.5
+    column = (0.5 - np.arctan2(y, x) / (2 * np.pi)) * 512 - 0.5
+    disc = np.stack([map_coordinates(np.pad(small[:, :, c], ((0, 0), (1, 1)), "wrap"), [row, column + 1], order=1, mode="nearest") for c in range(3)], 2)
+    levels("dome", opaque(disc.reshape(size, fine, size, fine, 3).mean((1, 3))), np.sqrt)
 
 
 if __name__ == "__main__":

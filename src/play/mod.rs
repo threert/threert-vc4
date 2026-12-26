@@ -88,13 +88,15 @@ struct Setup {
     pace: u32,
     frames: usize,
     controls: bool,
+    /// Prints what V3D counts while it draws each still's view.
+    counters: bool,
     /// From, to, and pictures a second of a film.
     film: Option<[f32; 3]>,
     out: String,
     o: Options,
 }
 fn setup(args: &[String]) -> io::Result<Setup> {
-    let mut s = Setup { script: Script::new(""), at: Vec::new(), soft: false, seconds: f32::INFINITY, pace: 2, frames: 2, controls: true, film: None, out: "out/walk".into(), o: Options::default() };
+    let mut s = Setup { script: Script::new(""), at: Vec::new(), soft: false, seconds: f32::INFINITY, pace: 2, frames: 2, controls: true, counters: false, film: None, out: "out/walk".into(), o: Options::default() };
     for arg in args {
         let (key, value) = arg.split_once('=').unwrap_or((arg, "1"));
         let all: Vec<f32> = value.split(',').filter_map(|v| v.parse().ok()).collect();
@@ -116,6 +118,7 @@ fn setup(args: &[String]) -> io::Result<Setup> {
             "pace" => s.pace = n as u32,
             "frames" => s.frames = n as usize,
             "controls" => s.controls = n > 0.0,
+            "counters" => s.counters = n > 0.0,
             name => s.o.set.push((name.to_string(), n)),
         }
     }
@@ -173,10 +176,17 @@ fn stills(dir: &str, s: &Setup) -> io::Result<()> {
             Machine::Block(v3d, panel) => {
                 let mut text = String::new();
                 for lists in &built.lists {
+                    if s.counters {
+                        v3d.start_counters();
+                    }
                     let [bin, all] = crate::bench::alone(v3d, *lists)?;
                     text += &format!(" {bin:.2} {all:.2};");
                 }
                 println!("{at:6.2} s: {} draws, {} triangles {:?}, {} mirrored; built in {:.1} ms; ms of binning and in all:{text}", built.draws, built.triangles, built.parts, built.mirrored, made.as_secs_f32() * 1e3);
+                if s.counters {
+                    let counts = crate::v3d::COUNTERS.iter().zip(v3d.counters()).map(|((_, name), n)| format!("{name} {:.2}", n as f32 / 1e6));
+                    println!("       millions: {}", counts.collect::<Vec<_>>().join(", "));
+                }
                 panel.flip(n % 2)?;
                 panel.wait()?;
                 let row = panel.pitch as usize / 4;

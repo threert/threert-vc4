@@ -212,8 +212,8 @@ pub fn config(format: Format, size: [u32; 2], levels: u32, level0: u32, s: Sampl
     let min = match (levels > 1, s.nearest, s.bilinear) {
         (false, nearest, _) => nearest as u32,
         (true, true, _) => 2,
-        // Bilinear of the nearest level (3), or of two (5).
-        (true, false, bilinear) => if bilinear { 3 } else { 5 },
+        // Bilinear of the nearest level (4), or of two (5).
+        (true, false, bilinear) => if bilinear { 4 } else { 5 },
     };
     let code = format.code();
     let flip = if format == Format::Etc1 { ETC_FLIP } else { 0 };

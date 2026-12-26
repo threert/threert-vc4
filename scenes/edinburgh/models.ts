@@ -121,9 +121,8 @@ function surroundings(r: N, sun: N): N {
   // Stone lines both sides of the street, which runs along x.
   const open = r.z.sub(abs(r.y).mul(0.56)).mul(2.1).add(0.2).saturate();
   const t = open.mul(open).mul(open.mul(-2).add(3));
-  // The clouds around the vertical axis: a diamond in place of the angle.
-  const x = r.x.mul(abs(r.x).add(abs(r.y)).add(1e-3).reciprocal()).mul(0.25);
-  const cloud = texture(map("clouds"), vec2(select(r.y.greaterThan(0), float(0.25).add(x), float(0.75).sub(x)), r.z.mul(0.68))).level(2).rgb;
+  // The dome lies in a disc: the zenith in the middle, the horizon at the rim.
+  const cloud = texture(map("dome"), r.xy.mul(r.z.saturate().add(1).reciprocal()).mul(0.5).add(0.5)).rgb;
   const heavens = cloud.mul(mix(colour("horizonGlow"), colour("zenithGlow"), r.z.saturate()));
   return mix(colour("stoneGlow").mul(r.z.mul(0.7).add(0.55).saturate()), heavens.add(sun), t);
 }
