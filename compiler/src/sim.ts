@@ -2,6 +2,7 @@
 // VideoCoreIV-AG100-R ("Summary of Instruction Restrictions") as errors, and
 // what fragment and vertex programs read and write around the core.
 import { bits, COND, FLOAT_OPS, float, immValue, MUX_A, MUX_B, R, show, W, type Inst } from "./isa.ts";
+import { FIFO } from "./lir.ts";
 
 const LANES = 16;
 type Vec = Uint32Array;
@@ -97,7 +98,7 @@ export function simulate(program: Inst[], input: SimInput): SimOutput {
   const out: SimOutput = { samples: [], colorMask: Array(LANES).fill(false), vpm: [], cycles: 0, uniformsRead: 0 };
   let last: { a: number; b: number; accs: number[] } = { a: -1, b: -1, accs: [] };
   let sfu: { ready: number; value: Vec } | undefined;
-  const tmu = [0, 1].map(() => ({ config: [] as number[], pending: {} as Record<string, Vec>, fifo: [] as Vec[] }));
+  const tmu = [0, 1].map(() => ({ config: [] as number[], pending: {} as Record<string, Vec>, fifo: [] as Vec[], slots: [] as number[] }));
   let ended = -1, tileRead = 0;
   let switchAt = -1;
   let lastSwitch = !input.threaded, swapFixed: number | undefined;
@@ -209,7 +210,9 @@ export function simulate(program: Inst[], input: SimInput): SimOutput {
     const loadR4 = (value: Vec) => { if (sfu) fail("r4 is due from the SFU"); units++; acc[4] = value; };
     if (i.sig === "ldtmu0" || i.sig === "ldtmu1") {
       if (input.threaded && switchAt < 0) fail("a threaded program loads a texel without a thread switch");
-      loadR4(tmu[i.sig === "ldtmu0" ? 0 : 1]!.fifo.shift() ?? fail("no texel requested"));
+      const unit = tmu[i.sig === "ldtmu0" ? 0 : 1]!;
+      unit.slots.shift();
+      loadR4(unit.fifo.shift() ?? fail("no texel requested"));
     }
     if (i.sig === "loadc") { if (pc < 2) fail("tile buffer access too early"); if (!lastSwitch) fail("tile buffer access before the last thread switch"); const at = tileRead++; loadR4(vec((l) => input.tile?.[at]?.[l] ?? 0)); }
     // Writes.
@@ -253,12 +256,15 @@ export function simulate(program: Inst[], input: SimInput): SimOutput {
         const unit = tmu[dst >= W.t1s ? 1 : 0]!, part = "strb"[(dst - W.t0s) & 3]!;
         if (part === "s" && Object.keys(unit.pending).length === 0) {
           unit.fifo.push(input.texture!(dst >= W.t1s ? 1 : 0, [], { s: value }));
+          unit.slots.push(1);
         } else {
           if (explicitUniform) fail("a texture write and a uniform read");
           unit.config.push(nextUniform());
           if (part === "s") {
             unit.fifo.push(input.texture!(dst >= W.t1s ? 1 : 0, unit.config, { s: value, ...unit.pending }));
-            if (unit.fifo.length > (input.threaded ? 2 : 4)) fail("the texture FIFO overflows");
+            unit.slots.push(1 + Object.keys(unit.pending).length);
+            const alone = input.threaded ? 1 : 2;
+            if (unit.fifo.length > FIFO.requests * alone || unit.slots.reduce((a, b) => a + b) > FIFO.slots * alone) fail("the texture FIFO overflows");
             unit.config = []; unit.pending = {};
           } else { if (unit.pending[part]) fail("a texture request over another one"); unit.pending[part] = value; }
         }

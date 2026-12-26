@@ -43,6 +43,8 @@ struct Inst {
 const THREAD_END: u32 = 3;
 const LOAD_COLOUR: u32 = 8;
 const LOAD_COLOUR_END: u32 = 9;
+const SWITCH: u32 = 2;
+const LAST_SWITCH: u32 = 6;
 const LOAD_TEXEL: u32 = 10;
 
 fn decode(low: u32, high: u32) -> Inst {
@@ -192,6 +194,27 @@ trait Around {
     /// One where the triangle shows its reverse side.
     fn reversed(&self) -> V {
         [0; LANES]
+    }
+}
+/// Texture requests wait in a FIFO of eight slots, one for each s, t and b, and
+/// their texels in one of four. Two threads share both. The V3D block stops for
+/// good when a program asks for more, and takes the firmware with it.
+fn fits(code: &[Inst]) {
+    let share = if code.iter().any(|i| matches!(i.sig, SWITCH | LAST_SWITCH)) { 2 } else { 1 };
+    let (mut waiting, mut open) = ([Vec::new(), Vec::new()], [0; 2]);
+    for i in code {
+        if let Some(unit @ (0 | 1)) = i.sig.checked_sub(LOAD_TEXEL) {
+            waiting[unit as usize].remove(0);
+        }
+        for at in i.dst.iter().filter(|&&n| n >= 56) {
+            let unit = (at - 56) >> 2;
+            open[unit] += 1;
+            if at & 3 == 0 {
+                waiting[unit].push(std::mem::take(&mut open[unit]));
+                let slots: usize = waiting[unit].iter().sum();
+                assert!(slots * share <= 8 && waiting[unit].len() * share <= 4, "{} texture requests with {slots} slots wait in one FIFO", waiting[unit].len());
+            }
+        }
     }
 }
 fn run(code: &[Inst], uniforms: &[u8], w: V, z: V, around: &mut impl Around) {
@@ -798,6 +821,7 @@ impl Soft {
     fn code(&self, memory: &[u8], bus: u32) -> Arc<(Vec<Inst>, bool)> {
         self.shaders.lock().unwrap().entry(bus).or_insert_with(|| {
             let code = program(&memory[(bus - self.base) as usize..]);
+            fits(&code);
             let blends = code.iter().any(|i| i.sig == LOAD_COLOUR || i.sig == LOAD_COLOUR_END);
             Arc::new((code, blends))
         }).clone()

@@ -4,7 +4,7 @@
 // order of the ready operations is their critical path plus noise; the shortest
 // of all trials is the program. Compilation is offline, so trials are cheap.
 import { type Inst, MUX_A, MUX_B, R, type Sig, SMALL_IMM, UNPACK, W } from "./isa.ts";
-import type { Op, Operand, Program } from "./lir.ts";
+import { FIFO, slotsOf, type Op, type Operand, type Program } from "./lir.ts";
 
 export interface Options {
   /** Two threads per QPU: 16 registers of each file, a switch per texture phase. */
@@ -286,8 +286,11 @@ class Trial {
       next.dsts.push([op.dst!, { file: "r4", n: 4, ready: this.t + 1 }]);
       return next;
     }
-    const limit = this.o.threaded ? 2 : 4;
-    if ((op.out === W.t0t || op.out === W.t1t) && this.requests[unit(op)]!.length >= limit) return;
+    if (op.out === W.t0t || op.out === W.t1t) {
+      const waiting = this.requests[unit(op)]!, alone = this.o.threaded ? 1 : 2;
+      const slots = [...waiting, op.request!].reduce((sum, r) => sum + this.info.slots.get(r)!, 0);
+      if (waiting.length >= FIFO.requests * alone || slots > FIFO.slots * alone) return;
+    }
     if (op.r4) {
       const next = this.encode(slot, op, undefined);
       if (next) next.dsts.push([op.dst!, { file: "r4", n: 4, ready: this.t + 3 }]);
@@ -551,6 +554,7 @@ interface Info {
   flagsAhead: number[][];
   /** Operations from the depth test on. */
   tail: number;
+  slots: Map<number, number>;
 }
 function analyze(p: Program, latency: number): Info {
   const uses = Array(p.regs).fill(0), defs = Array(p.regs).fill(0), lastPhase = Array(p.regs).fill(0);
@@ -588,7 +592,7 @@ function analyze(p: Program, latency: number): Info {
     if (!def || !list.length) return 99;
     return Math.max(...list.map((u) => Math.abs(height[def.id]! - height[u.id]!))) + (list.length - 1);
   });
-  return { uses, defs, height, near, lastPhase, unpacked, r4only, packedA, partners, flagUsers, tail, flagsAhead: ahead(p) };
+  return { uses, defs, height, near, lastPhase, unpacked, r4only, packedA, partners, flagUsers, tail, flagsAhead: ahead(p), slots: slotsOf(p.ops) };
 }
 function ahead(p: Program): number[][] {
   const setters = p.ops.filter((op) => op.sf).map((op) => op.id), size = (setters.length + 31) >> 5;
