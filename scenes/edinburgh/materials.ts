@@ -179,7 +179,7 @@ const paving = (name: string, shaded: boolean, day: boolean): Material =>
   ground({ name: shaded ? `${name}.near` : name, colour: texture(map(name), attr("uv")).rgb, grain: name, uv: attr("uv"), shaded, day });
 /** Under the setts, and in place of them from about 15 m on. */
 const bed = (day: boolean): Material => ground({ name: "bed", colour: texture(map("bed"), attr("uv")).rgb.mul(0.5), grain: "road", uv: metres.mul(0.696), far: true, day });
-const water = (day: boolean): Material => ground({ name: "water", grain: "road", uv: metres.mul(0.3), day });
+const water = (shaded: boolean, day: boolean): Material => ground({ name: shaded ? "water.near" : "water", grain: "road", uv: metres.mul(0.3), shaded, day });
 const picture = (name: string): N => texture(map(name), attr("uv")).rgb;
 const dry = (shaded: boolean, day: boolean): Material[] => {
   const name = (n: string) => `${n}.dry${shaded ? ".near" : ""}`;
@@ -200,7 +200,7 @@ const stones = ["blocks", "roof", "rubble", "plaster", "stone", "kirk"];
 const both = [false, true];
 const streets = (day: boolean): Material[] => [
   ...stones.map((name) => masonry(name, day)), ...both.flatMap((shaded) => pavings.map((name) => paving(name, shaded, day))),
-  bed(day), water(day), ...both.flatMap((shaded) => dry(shaded, day)),
+  bed(day), ...both.map((shaded) => water(shaded, day)), ...both.flatMap((shaded) => dry(shaded, day)),
 ];
 export const materials: Material[] = [
   plain("plain", display), ...streets(false), ...streets(true), simple("fronts", "fronts", 1, display, flat), simple("fabric", "fabric", 1, display, flat),
