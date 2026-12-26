@@ -6,6 +6,7 @@ use crate::{
     gpu::{self, Arena, Env, List, Mesh, Pass, Shape, Target, Tiles},
     mem::{Heap, Mapped},
     texture::{self, Format, Sampler, Texture},
+    ui::{Change, Overlay, SCREEN},
 };
 use std::{collections::HashMap, io};
 
@@ -105,6 +106,7 @@ pub struct Renderer {
     /// Edges of the triangles, for wireframes.
     wires: HashMap<usize, (u32, Vec<Mesh>)>,
     shadow: Option<u32>,
+    hud: Option<Overlay>,
     pub draws: usize,
     pub triangles: usize,
     pub missing: Vec<String>,
@@ -131,9 +133,20 @@ impl Renderer {
         let numbers = bundle.names.iter().filter_map(|n| n.strip_prefix("node.")?.parse::<usize>().ok()).max().map_or(0, |n| n + 1);
         let values = (0..numbers).map(|n| bundle.name(&format!("node.{n}"))).collect();
         let own = std::array::from_fn(|n| bundle.name(&format!("node.map{n}")));
-        let mut made = Self { values, own, wires: HashMap::new(), shadow: None, bundle, env, slots, dir: dir.into(), programs: HashMap::new(), meshes: HashMap::new(), moved: HashMap::new(), maps: HashMap::new(), sky: None, quad, mirror, glow, names, draws: 0, triangles: 0, missing: Vec::new() };
+        let mut made = Self { values, own, wires: HashMap::new(), shadow: None, hud: None, bundle, env, slots, dir: dir.into(), programs: HashMap::new(), meshes: HashMap::new(), moved: HashMap::new(), maps: HashMap::new(), sky: None, quad, mirror, glow, names, draws: 0, triangles: 0, missing: Vec::new() };
         made.sampler(5, texture::config(Format::Rgba8888, MIRROR, 1, mirror, Sampler { wrap: [1, 1], ..Default::default() }));
         Ok(made)
+    }
+    /// Takes over a HUD that looks different. Returns where its picture is.
+    pub fn hud(&mut self, heap: &mut Heap, change: Change, turn: f32) -> io::Result<u32> {
+        if self.hud.is_none() {
+            let hud = Overlay::new(heap, SCREEN, turn)?;
+            self.env.texture(&self.bundle, "hud", hud.texture());
+            self.hud = Some(hud);
+        }
+        let hud = self.hud.as_mut().unwrap();
+        hud.update(&heap.map, change);
+        Ok(hud.texture()[0])
     }
     fn sampler(&mut self, n: usize, config: [u32; 3]) {
         if let Some(slot) = self.names[n] {
@@ -340,6 +353,19 @@ impl Renderer {
         pass.config(gpu::FRONT | gpu::BACK | config);
         pass.draw(arena, &self.bundle.materials[material], &self.env, &self.quad)
     }
+    /// The HUD, over everything.
+    fn overlay(&mut self, arena: &mut Arena, pass: &mut Pass) -> io::Result<()> {
+        let Some(hud) = &self.hud else { return Ok(()) };
+        match self.bundle.materials.iter().find(|m| m.name == "hud") {
+            Some(material) => hud.draw(pass, arena, material, &self.env),
+            None => {
+                if !self.missing.iter().any(|m| m == "hud") {
+                    self.missing.push("hud".into());
+                }
+                Ok(())
+            }
+        }
+    }
     /// The lists of one frame, in the order they run. `turn` is 1 or -1 for a
     /// panel that lies on its side, 0 for one that stands.
     pub fn frame(&mut self, scene: &Scene, heap: &mut Heap, slot: &mut Slot, target: Target, turn: f32) -> io::Result<Vec<[List; 2]>> {
@@ -489,6 +515,7 @@ impl Renderer {
             self.put("threshold", &[threshold]);
             self.sampler(7, clamp(self.glow[0], GLOW));
             self.cover(arena, &mut pass, Program::GLOW, gpu::ALWAYS)?;
+            self.overlay(arena, &mut pass)?;
             (self.draws, self.triangles) = (pass.draws, pass.triangles);
             lists.push(pass.finish(map, arena, front, clear)?);
             // The view lies in rows; `target.row` is a power of two.
@@ -511,6 +538,7 @@ impl Renderer {
                 lists.push(pass.finish(map, arena, small, 0)?);
             }
         } else {
+            self.overlay(arena, &mut pass)?;
             (self.draws, self.triangles) = (pass.draws, pass.triangles);
             lists.push(pass.finish(map, arena, front, clear)?);
         }

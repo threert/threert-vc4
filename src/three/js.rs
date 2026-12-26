@@ -4,8 +4,11 @@ use super::{
     compute::{marching_cubes, Stars},
     scene::{hash, Draw, Geometry, Image, Nodes, Scene, Sky, Usage},
 };
-use crate::mem::Mapped;
-use rquickjs::{function::Opt, ArrayBuffer, ArrayBufferSource, CatchResultExt, Context, Ctx, Function, Object, Runtime, TypedArray, Value};
+use crate::{
+    mem::Mapped,
+    ui::{Change, Ui, SCREEN},
+};
+use rquickjs::{function::Opt, qjs, ArrayBuffer, ArrayBufferSource, CatchResultExt, Context, Ctx, Function, Object, Runtime, TypedArray, Value};
 use std::{cell::RefCell, io, rc::Rc, time::Instant};
 
 #[derive(Default)]
@@ -21,10 +24,23 @@ pub struct Shared {
     /// Where assets are mapped, and a hash of each one's name.
     assets: Vec<(std::ops::Range<usize>, u64)>,
 }
+/// What the app's script runs in.
+enum Realm {
+    Bare(Context),
+    /// PocketJS's, for an app with a HUD of components.
+    Hud(RefCell<Ui>),
+}
+impl Realm {
+    fn with<R>(&self, run: impl FnOnce(Ctx) -> R) -> R {
+        match self {
+            Self::Bare(context) => context.with(run),
+            Self::Hud(ui) => ui.borrow().guest().with(run),
+        }
+    }
+}
 pub struct Guest {
     pub shared: Rc<RefCell<Shared>>,
-    context: Context,
-    _runtime: Runtime,
+    realm: Realm,
 }
 fn fault(what: &str, error: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("{what}: {error}"))
@@ -40,33 +56,52 @@ pub fn floats<'a>(array: &'a TypedArray<'_, f32>) -> &'a [f32] {
 }
 
 impl Guest {
-    /// Runs `<dir>/main.js`; `asset(name)` reads `<dir>/assets/<name>`.
+    /// Runs `<dir>/main.js`, with a HUD if the build left the fonts and styles of
+    /// one in `<dir>/main.pak`; `asset(name)` reads `<dir>/assets/<name>`.
     /// With `keep`, `__keep(name, bytes)` writes one.
     pub fn new(dir: &str, keep: bool) -> io::Result<Self> {
-        let runtime = Runtime::new().map_err(|e| fault("QuickJS", e))?;
-        runtime.set_max_stack_size(2 << 20);
-        runtime.set_gc_threshold(24 << 20);
-        let context = Context::full(&runtime).map_err(|e| fault("QuickJS", e))?;
+        let source = std::fs::read_to_string(format!("{dir}/main.js"))?;
+        let pak = std::fs::read(format!("{dir}/main.pak")).ok();
+        let realm = match pak {
+            Some(_) => Realm::Hud(RefCell::new(Ui::new(SCREEN)?)),
+            None => {
+                let runtime = Runtime::new().map_err(|e| fault("QuickJS", e))?;
+                Realm::Bare(Context::full(&runtime).map_err(|e| fault("QuickJS", e))?)
+            }
+        };
         let shared = Rc::new(RefCell::new(Shared { scene: Scene::new(), ..Default::default() }));
-        let source = std::fs::read(format!("{dir}/main.js"))?;
-        context.with(|ctx| -> io::Result<()> {
-            globals(&ctx, dir, keep, &shared).catch(&ctx).map_err(|e| fault("the bridge", e))?;
-            ctx.eval::<Value, _>(source).catch(&ctx).map_err(|e| fault("main.js", e))?;
-            Ok(())
+        realm.with(|ctx| {
+            unsafe {
+                let runtime = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+                qjs::JS_SetMaxStackSize(runtime, 2 << 20);
+                qjs::JS_SetGCThreshold(runtime, 24 << 20);
+            }
+            globals(&ctx, dir, keep, pak.is_some(), &shared).catch(&ctx).map_err(|e| fault("the bridge", e))
         })?;
-        Ok(Self { shared, context, _runtime: runtime })
+        match (&realm, pak) {
+            (Realm::Hud(ui), Some(pak)) => ui.borrow_mut().boot("main", &source, &pak)?,
+            _ => realm.with(|ctx| ctx.eval::<Value, _>(source).catch(&ctx).map(|_| ()).map_err(|e| fault("main.js", e)))?,
+        }
+        Ok(Self { shared, realm })
     }
-    /// Calls the app's `frame(seconds, touches)`; touches are x, y in 0..1 of
-    /// the picture for each finger.
-    pub fn frame(&self, seconds: f32, touches: &[f32]) -> io::Result<()> {
-        self.context.with(|ctx| {
+    /// A frame of the HUD, then the app's `__v3d3d.frame(seconds, touches)`: x and y of
+    /// each finger that is down, in 0..1 of the picture. Returns the HUD if it
+    /// looks different.
+    pub fn frame(&self, seconds: f32, down: &[(u32, [f32; 2])]) -> io::Result<Option<Change>> {
+        let hud = match &self.realm {
+            Realm::Hud(ui) => ui.borrow_mut().frame(down)?,
+            Realm::Bare(..) => None,
+        };
+        let touches: Vec<f32> = down.iter().flat_map(|(_, at)| *at).collect();
+        self.realm.with(|ctx| {
             let run = || -> rquickjs::Result<()> {
-                let f: Function = ctx.globals().get("frame")?;
+                let bridge: Object = ctx.globals().get("__v3d3d")?;
+                let f: Function = bridge.get("frame")?;
                 f.call((seconds, TypedArray::<f32>::new(ctx.clone(), touches)?))
             };
             run().catch(&ctx).map_err(|e| fault("frame", e))?;
             while ctx.execute_pending_job() {}
-            Ok(())
+            Ok(hud)
         })
     }
 }
@@ -81,7 +116,7 @@ unsafe impl ArrayBufferSource for Asset {
     }
 }
 type Numbers<'js> = TypedArray<'js, f32>;
-fn globals<'js>(ctx: &Ctx<'js>, dir: &str, keep: bool, shared: &Rc<RefCell<Shared>>) -> rquickjs::Result<()> {
+fn globals<'js>(ctx: &Ctx<'js>, dir: &str, keep: bool, hud: bool, shared: &Rc<RefCell<Shared>>) -> rquickjs::Result<()> {
     let g = ctx.globals();
     let start = Instant::now();
     let print = |ctx: &Ctx<'js>| {
@@ -114,6 +149,8 @@ fn globals<'js>(ctx: &Ctx<'js>, dir: &str, keep: bool, shared: &Rc<RefCell<Share
     })?)?;
 
     let b = Object::new(ctx.clone())?;
+    // What this host has here and now, of ThreeRT's contracts/capabilities.ts.
+    b.set("capabilities", if hud { vec!["input.touch", "ui.components"] } else { vec!["input.touch"] })?;
     // Each function of the bridge borrows the shared state for its own run.
     macro_rules! set {
         ($name:literal, |$s:ident $(, $arg:ident : $ty:ty)*| $body:expr) => {{
@@ -273,4 +310,32 @@ fn globals<'js>(ctx: &Ctx<'js>, dir: &str, keep: bool, shared: &Rc<RefCell<Share
         Ok(o)
     })?)?;
     g.set("__v3d3d", b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Needs the showcase that ThreeRT's console/vc4/tools/build.ts makes.
+    #[test]
+    fn a_tap_on_a_button_shows_the_next_scene() {
+        let dir = std::env::var("THREERT_APP").unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/../ThreeRT/out/console-vc4").into());
+        if !std::fs::exists(format!("{dir}/main.pak")).unwrap_or(false) {
+            println!("no showcase with a HUD in {dir}: skipped");
+            return;
+        }
+        let guest = Guest::new(&dir, false).unwrap();
+        let run = |n: usize, down: &[(u32, [f32; 2])]| {
+            let changes = (0..n).filter(|_| guest.frame(1.0 / 30.0, down).unwrap().is_some()).count();
+            (changes, guest.shared.borrow().scene.draws(false).count())
+        };
+        let (_, first) = run(5, &[]);
+        assert_eq!(run(10, &[]).0, 0, "a HUD at rest is drawn again");
+        // The last of four buttons along the bottom edge.
+        run(2, &[(3, [0.7, 0.88])]);
+        let (changes, second) = run(5, &[]);
+        assert!(changes > 0 && second != first, "{changes} {first} {second}");
+        // Beside the buttons nothing happens.
+        run(2, &[(4, [0.9, 0.5])]);
+        assert_eq!(run(5, &[]).1, second);
+    }
 }

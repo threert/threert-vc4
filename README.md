@@ -17,7 +17,7 @@ Three.js on VideoCore IV without OpenGL ES. `compiler/` turns **TSL node graphs 
 
 ```bash
 sh tools/t.sh                                # compiler tests
-cargo test --release                         # runtime tests
+cargo test --release                         # runtime tests; THREERT_APP is a build of ThreeRT's console/vc4
 sh tools/edinburgh.sh ../EdinburghRT         # cooks the walk into out/edinburgh; THREERT is a checkout of ThreeRT
 FILES=1 sh tools/shots.sh at=2,30 do=tour@0  # copies it, stills from the device in out/sheet.png
 FILES=1 sh tools/three.sh demo=0 still=12    # stills of ThreeRT's showcase, out/three.png

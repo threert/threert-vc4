@@ -9,8 +9,8 @@
 // The host gives `host.elevation(x, y)`, `host.inside(x, y, r)` and
 // `host.emit(state, light)`; the module gives `tick(dt, buttons, lx, ly, rx, ry,
 // jump)`, whose arguments vita/aot/game.ts reads, the game itself and its controls.
-import { copyFileSync, cpSync, existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { compile } from "../../tools/app.ts";
 
 const root = resolve(process.argv[2]!), HERE = resolve(import.meta.dir, "../..");
 
@@ -127,19 +127,5 @@ export const walk: { tap(code: string): void; readonly touring: boolean; readonl
 export const touch: Pick<Hud, "left" | "right" | "bottom"> & Required<Pick<Hud, "top">>;
 `);
 
-// PocketJS's compiler bakes letters and styles of the modules that are not in
-// node_modules, and those find Solid and PocketJS in the directories above them.
-const threert = resolve(process.env.THREERT ?? join(HERE, "../ThreeRT")), hud = join(threert, "packages/hud"), copy = join(HERE, "out/hud"), link = join(HERE, "node_modules/@threert/hud");
-if (!existsSync(join(hud, "package.json"))) throw new Error(`${hud} is not there: THREERT names a checkout of ThreeRT with packages/hud`);
-rmSync(copy, { recursive: true, force: true });
-for (const part of ["package.json", "src"]) cpSync(join(hud, part), join(copy, part), { recursive: true });
-mkdirSync(dirname(link), { recursive: true });
-rmSync(link, { recursive: true, force: true });
-symlinkSync(copy, link, "dir");
-const compiled = Bun.spawnSync(
-  [process.execPath, "x", "pocket", "compile", "--config", join(import.meta.dir, "app/pocket.host.config.ts"), "--target", join(HERE, "pocket.host.json"), "--outdir", join(OUT, "app")],
-  { cwd: HERE, stdout: "inherit", stderr: "inherit" },
-);
-if (!compiled.success) throw new Error("the walk's app does not compile");
-for (const end of ["js", "pak"]) copyFileSync(join(OUT, `app/walk.${end}`), join(OUT, `walk.${end}`));
+await compile(join(import.meta.dir, "app/pocket.host.config.ts"), "walk", OUT);
 console.log(`out/edinburgh/walk.js: ${(Bun.file(join(OUT, "walk.js")).size / 1024).toFixed(0)} KB, of which the game ${(text.length / 1024).toFixed(0)} KB`);

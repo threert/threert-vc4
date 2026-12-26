@@ -70,10 +70,6 @@ impl Fingers {
         });
         Some(Self { file, slots: [Finger::default(); 10], slot: 0, most, turn, rest: None })
     }
-    pub fn read(&mut self) -> Vec<f32> {
-        self.update();
-        self.down().iter().flat_map(|(_, at)| *at).collect()
-    }
     /// The fingers that are down: the number each has until it lifts, and where.
     pub fn down(&self) -> Vec<(u32, [f32; 2])> {
         // The panel's right edge is the picture's top when `turn` is 1.

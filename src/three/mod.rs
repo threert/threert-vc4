@@ -30,15 +30,15 @@ pub fn record(args: &[String]) -> io::Result<()> {
     let number = |n: usize, other: usize| args.get(n).and_then(|a| a.parse().ok()).unwrap_or(other);
     let (demos, frames) = (number(1, 1), number(2, 8));
     let guest = Guest::new(dir, true)?;
-    let (mut programs, mut textures) = (BTreeSet::new(), BTreeSet::new());
+    let (mut programs, mut textures, mut hud) = (BTreeSet::new(), BTreeSet::new(), false);
     for demo in 0..demos {
         for frame in 0..frames {
             guest.shared.borrow_mut().control = Some(format!("{{\"demo\":{demo},\"simTime\":{}}}", frame as f32 * 1.7));
-            guest.frame(1.0 / 30.0, &[])?;
+            hud |= guest.frame(1.0 / 30.0, &[])?.is_some();
             guest.shared.borrow().scene.needs(&mut programs, &mut textures);
         }
     }
-    let names: Vec<String> = programs.iter().map(|p| p.name()).collect();
+    let names: Vec<String> = programs.iter().map(|p| p.name()).chain(hud.then(|| "hud".into())).collect();
     std::fs::write(format!("{dir}/programs.txt"), names.join("\n") + "\n")?;
     println!("{} programs, {} textures", names.len(), textures.len());
     let shared = guest.shared.borrow();
@@ -100,21 +100,25 @@ fn soft(dir: &str, args: &[String]) -> io::Result<()> {
     let guest = Guest::new(dir, false)?;
     let mut slot = Slot::new(&mut heap)?;
     let block = Soft::new(crate::mem::BUS_ALIAS);
-    let page = heap.alloc(720 * 1280 * 4, 4096)?;
+    // Rows a power of two apart, as on the panel: the glow reads them as a texture.
+    let page = heap.alloc(720 * 2048 * 4, 4096)?;
     for (n, group) in args.split(|a| a == "/").enumerate() {
         let o = options(group, &guest);
-        let size = if o.turn != 0.0 { [720, 1280] } else { [1280, 720] };
+        let size: [u32; 2] = if o.turn != 0.0 { [720, 1280] } else { [1280, 720] };
+        let row = size[0].next_power_of_two();
         let mut passes = Vec::new();
         for _ in 0..o.still {
-            guest.frame(1.0 / 30.0, &[])?;
-            let target = Target { multisample: o.multisample, ..Target::new(page.bus, size) };
+            if let Some(change) = guest.frame(1.0 / 30.0, &[])? {
+                block.forget(renderer.hud(&mut heap, change, o.turn)?);
+            }
+            let target = Target { multisample: o.multisample, row, ..Target::new(page.bus, size) };
             let lists = renderer.frame(&guest.shared.borrow().scene, &mut heap, &mut slot, target, o.turn)?;
             passes = lists.into_iter().map(|list| block.run(&heap.map, list)).collect::<Vec<Drawn>>();
         }
         // Twelve QPUs at 300 MHz.
         let ms: Vec<String> = passes.iter().map(|p| format!("{:.1}", (p.vertex_cycles + p.pixel_cycles) as f32 / 12.0 / 300e3)).collect();
         println!("{n}: {} draws, {} triangles; QPU {} ms", renderer.draws, renderer.triangles, ms.join(" + "));
-        let ([w, h], rgb) = upright(&heap.map.bytes()[page.offset..], size[0] as usize, size, o.turn);
+        let ([w, h], rgb) = upright(&heap.map.bytes()[page.offset..], row as usize, size, o.turn);
         std::fs::write(format!("out/three-{n}.ppm"), [format!("P6\n{w} {h}\n255\n").into_bytes(), rgb].concat())?;
     }
     renderer.missing.iter().for_each(|name| println!("no program \"{name}\""));
@@ -157,7 +161,9 @@ fn still(rig: &mut Rig, renderer: &mut Renderer, guest: &Guest, slot: &mut Slot,
     let mut line = String::new();
     for frame in 0..o.still {
         let start = Instant::now();
-        guest.frame(1.0 / 30.0, &[])?;
+        if let Some(change) = guest.frame(1.0 / 30.0, &[])? {
+            renderer.hud(&mut rig.heap, change, o.turn)?;
+        }
         let scripted = start.elapsed();
         let page = frame % 2;
         let t = target(rig, page, o);
@@ -247,11 +253,13 @@ fn play(rig: &mut Rig, renderer: &mut Renderer, guest: &Guest, slots: &mut [Slot
                 let passed = if pace > 0 && (now - last - step).abs() < 2.5 * step { step } else { now - last };
                 last += passed;
                 let begun = Instant::now();
-                let touches = fingers.as_mut().map(|f| f.read()).unwrap_or_default();
+                let down = fingers.as_mut().map(|f| { f.update(); f.down() }).unwrap_or_default();
                 if fingers.as_ref().is_some_and(|f| f.held()) {
                     break;
                 }
-                guest.frame(passed.clamp(1e-3, 0.1), &touches)?;
+                if let Some(change) = guest.frame(passed.clamp(1e-3, 0.1), &down)? {
+                    renderer.hud(heap, change, o.turn)?;
+                }
                 script += begun.elapsed().as_secs_f32() * 1e3;
                 let begun = Instant::now();
                 let page = count % targets.len();
