@@ -366,13 +366,13 @@ def pieces(job):
         fixed = (least_of < most_of).astype("u1")[weld]
     filled, depth, least, most = np.zeros((4, part.max() + 1))
     cut = {}
-    if 0 < material < 7 or material in (10, 11):
+    if 0 < material < 7 or material in (9, 10, 11):
         shape = stones(position, faces, part)
         depth, least, most = shape[5][:, 2], shape[5][:, :2].min(1), shape[5][:, :2].max(1)
         if material < 7:
             filled = shape[4]
         some = (most < 3) & (depth < 0.3) & (shape[4] > 0.6 if material < 7 else np.abs(shape[1][:, 2, 2]) > 0.7)
-        cut = {deep: shallow(rows, unit, faces, part, shape, some & (depth > deep), deep) for deep in (0.03, 0.02)}
+        cut = {deep: shallow(rows, unit, faces, part, shape, some & (depth > deep), deep) for deep in ((0.03, 0.02) if material < 7 else (0.04, 0.03, 0.02))}
     owner = np.zeros(part.max() + 1, "i8")
     owner[part] = group
     made = []
@@ -382,13 +382,13 @@ def pieces(job):
         its = part[group == g]
         levels = []
         for error in ERRORS:
-            whole = cut.get(0.02 if error > 0.05 else 0.03 if error > 0.01 else 0, rows)
+            whole = cut.get(0.02 if error > 0.05 else 0.03 if error > 0.01 else 0.04, rows)
             at = position if whole is rows else whole[:, :6].copy().view("<i2") * unit
             # A stone of a wall is a rectangle from where its depth does not show,
             # and before that keeps its corners.
             flat = (filled > 0.9) & (depth < 2.2 * error)
             stone = (filled > 0.6) & ~flat & (error < 0.1)
-            corners = rows[mine.reshape(-1)] if error == 0 else level(whole, at, uv, mine[plain & ~(sides & (error > 0.01)) & ~(flat | stone)[its]], error, material, fixed)
+            corners = whole[mine.reshape(-1)] if error == 0 else level(whole, at, uv, mine[plain & ~(sides & (error > 0.01)) & ~(flat | stone)[its]], error, material, fixed)
             if error > 0:
                 # Letters keep their shape, until they are too small to read and go.
                 corners = [corners, rows[mine[error < 0.45 * letters].reshape(-1)]]

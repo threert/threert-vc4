@@ -523,9 +523,24 @@ def soften(table, vertices, faces):
     codes = vertices[:, :6].copy().view("<u2").astype("i8")
     _, weld = np.unique(codes[:, 0] | codes[:, 1] << 16 | codes[:, 2] << 32, return_inverse=True)
     _, weld = np.unique(weld.ravel() * len(spans) + by_vertex, return_inverse=True)
-    out = np.stack([np.bincount(weld.ravel(), full[:, d])[weld.ravel()] for d in range(3)], 1)
+    weld = weld.ravel()
+    out = np.stack([np.bincount(weld, full[:, d])[weld] for d in range(3)], 1)
     out /= np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-20)
-    moved = vertices[:, :6].copy().view("<i2") + out * lift[by_vertex][:, None]
+    # What is no higher than the paving beside it stays behind the kerb.
+    walls = np.flatnonzero((lift > 0)[by_face])
+    part = np.zeros(weld.max() + 1, "i8")
+    part[weld[corner[walls]]] = lods.parts(weld[corner[walls]])[:, None] + 1
+    part = part[weld]
+    top = np.full(part.max() + 1, -np.inf)
+    np.maximum.at(top, part, place[:, 2])
+    paving = np.flatnonzero((np.isin(material, (9, 10, 11)) & (level == 0))[by_face] & (normal[:, 2] > 0.7))
+    distance, near = cKDTree(centre[paving, :2]).query(place[:, :2], 4, distance_upper_bound=1, workers=-1)
+    beside = np.where(np.isfinite(distance), np.append(centre[paving, 2], -np.inf)[near], -np.inf).max(1)
+    low = np.zeros(len(top), bool)
+    low[part[beside > top[part] - 0.1]] = True
+    low[0] = False
+    print(f"  {low.sum()} of {len(low) - 1} parts of walls lie under the paving")
+    moved = vertices[:, :6].copy().view("<i2") + out * np.where(low[part], 0, lift[by_vertex])[:, None]
     vertices[:, :6] = np.rint(moved).clip(-32767, 32767).astype("<i2").view("u1")
     light[:, 3] -= 128
     light *= np.abs(light)

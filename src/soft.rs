@@ -733,6 +733,19 @@ impl<'a> Strip<'a> {
                     continue;
                 }
                 seen = true;
+                // Early Z. The block's has less resolution than this one.
+                if t.draw.config & crate::gpu::EARLY_Z != 0
+                    && (0..4).all(|l| {
+                        let (px, py) = (x + (l as i32 & 1), y + (l as i32 >> 1));
+                        (0..self.samples).filter(|s| cover[l] >> s & 1 == 1).all(|s| {
+                            let [sx, sy] = if many { SAMPLES[s] } else { [8, 8] };
+                            let z = value(&t.z, px as f32 + sx as f32 / 16.0, py as f32 + sy as f32 / 16.0).clamp(0.0, 1.0);
+                            (z as f64 * 16777215.0) as u32 > self.depth[((py - self.rows[0]) * self.width + px) as usize * self.samples + s]
+                        })
+                    })
+                {
+                    continue;
+                }
                 for (l, cover) in cover.into_iter().enumerate() {
                     let n = self.lanes + l;
                     let (px, py) = (x + (l as i32 & 1), y + (l as i32 >> 1));

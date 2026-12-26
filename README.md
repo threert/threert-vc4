@@ -30,6 +30,8 @@ EDINBURGH=out/edinburgh target/release/vc4rt walk soft=1 out=out/walk at=2,30 do
 target/release/vc4rt three <ThreeRT>/out/console-vc4 soft=1 still=8
 ```
 
+The software block prints the QPU cycles of each pass as milliseconds of twelve QPUs at 300 MHz. It has an early Z test and no waits for SDRAM: ThreeRT's six scenes took **1.4 to 1.8 times as long on the device**.
+
 The scripts reach the device as `zero` through the ssh configuration in `VC4_SSH_CONFIG` (default `/tmp/zssh.conf`). They stop Pocket Shell while a program runs and start it again.
 
 What limits this chip: a pixel waits for SDRAM more often than for arithmetic, so textures are ETC1 or two bytes per texel, mipmapped, and read one phase after another. All lit materials run per pixel at 1280×720 with 4x multisampling. The tile buffer's 16x decimated store stops the block in multisample mode, whatever format it writes; the glow reads the finished picture instead, whose rows are a power of two apart (erratum HW-2898).
@@ -40,4 +42,4 @@ EdinburghRT's own `play.ts` runs in QuickJS: the traveller, the camera, pedestri
 
 The survey of the street has 4.3 million triangles, of which 2.5 million can be seen from where a camera can go. **What shows is decided on the build machine**: for every cell of 2 × 2 m, `sight` draws the street around 16 eyes on the host's GPU, picks a level of detail for each piece so that no picture shows more than 26,000 triangles of the street, and keeps the list of triangles that cover a pixel. The device reads the lists of the cells around the camera and draws them; it does no visibility tests of its own. Wet ground has a list of its own for the mirror image.
 
-Levels of detail follow what the thing is (`scenes/edinburgh/lods.py`): stones of a wall become the rectangle of their front and then join along their course, the sides of stones and setts end 2 or 3 cm behind the face, twigs become triangles that come to a point, letters keep their shape until they go, and everything else goes through meshoptimizer with the baked light as an attribute.
+Levels of detail follow what the thing is (`scenes/edinburgh/lods.py`): stones of a wall become the rectangle of their front and then join along their course, the sides of stones and setts end 2 to 4 cm behind the face, twigs become triangles that come to a point, letters keep their shape until they go, and everything else goes through meshoptimizer with the baked light as an attribute.
