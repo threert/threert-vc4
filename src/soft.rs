@@ -425,7 +425,7 @@ impl Picture {
                     at -= bytes;
                 }
                 let raw = texture::untile(format, size, &memory[at..at + bytes]);
-                (size.map(|n| n as i32), texels(format, size, &raw))
+                (size.map(|n| n as i32), texels(format, size, &raw, p1 & texture::ETC_FLIP != 0))
             })
             .collect();
         Self { levels }
@@ -485,7 +485,7 @@ impl Picture {
     }
 }
 /// Elements of a level, row by row, as rgba8888.
-fn texels(format: Format, [w, h]: [usize; 2], raw: &[u8]) -> Vec<u32> {
+fn texels(format: Format, [w, h]: [usize; 2], raw: &[u8], flip: bool) -> Vec<u32> {
     let pair = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]) as u32;
     match format {
         Format::Rgba8888 | Format::Raster8888 => raw.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect(),
@@ -497,7 +497,7 @@ fn texels(format: Format, [w, h]: [usize; 2], raw: &[u8]) -> Vec<u32> {
             let mut out = vec![0; w * h];
             for (n, block) in raw.chunks_exact(8).enumerate() {
                 for (k, p) in etc1::decode(block.try_into().unwrap()).iter().enumerate() {
-                    let (x, y) = (n % across * 4 + k % 4, n / across * 4 + k / 4);
+                    let (x, y) = (n % across * 4 + k % 4, n / across * 4 + if flip { k / 4 } else { 3 - k / 4 });
                     if x < w && y < h {
                         out[y * w + x] = p[0] as u32 | (p[1] as u32) << 8 | (p[2] as u32) << 16 | 0xff00_0000;
                     }

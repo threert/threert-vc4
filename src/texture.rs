@@ -204,6 +204,9 @@ impl Default for Sampler {
         Self { wrap: [0; 2], nearest: false, bilinear: false }
     }
 }
+/// Bit of a texture's second word: a block's four rows come top first. Without
+/// it V3D reads them from the bottom up, for pictures with that origin.
+pub const ETC_FLIP: u32 = 1 << 19;
 pub fn config(format: Format, size: [u32; 2], levels: u32, level0: u32, s: Sampler) -> [u32; 3] {
     assert_eq!(level0 % 4096, 0);
     let min = match (levels > 1, s.nearest, s.bilinear) {
@@ -213,9 +216,10 @@ pub fn config(format: Format, size: [u32; 2], levels: u32, level0: u32, s: Sampl
         (true, false, bilinear) => if bilinear { 3 } else { 5 },
     };
     let code = format.code();
+    let flip = if format == Format::Etc1 { ETC_FLIP } else { 0 };
     [
         level0 | (code & 15) << 4 | (levels - 1),
-        (code >> 4) << 31 | (size[1] & 2047) << 20 | (size[0] & 2047) << 8 | (s.nearest as u32) << 7 | min << 4 | s.wrap[1] << 2 | s.wrap[0],
+        (code >> 4) << 31 | (size[1] & 2047) << 20 | (size[0] & 2047) << 8 | flip | (s.nearest as u32) << 7 | min << 4 | s.wrap[1] << 2 | s.wrap[0],
         0,
     ]
 }
