@@ -9,16 +9,35 @@ Three.js on VideoCore IV without OpenGL ES. `compiler/` turns **TSL node graphs 
 | `compiler/src/lir.ts`, `sched.ts` | instructions; a randomised list scheduler with register allocation, dual issue, texture phases, two threads and the chip's errata |
 | `compiler/src/sim.ts` | a QPU simulator the tests run every program on |
 | `src/gpu.rs`, `cl.rs`, `v3d.rs` | binning and render lists, uniform streams, the block's registers |
-| `src/edinburgh.rs`, `scenes/edinburgh/` | the walk through Edinburgh, cooked from EdinburghRT |
-| `src/three/` | ordinary three.js scenes: ThreeRT's console bridge (`console/vc4` in ThreeRT) |
+| `src/soft.rs` | the V3D block in software: the same control lists and QPU programs on a computer without one |
+| `src/mem.rs` | the GPU's memory, from the firmware's heap or from Linux's CMA region |
+| `src/play/`, `scenes/edinburgh/`, `sight/` | EdinburghRT's walk "After the Rain" with its two cars |
+| `src/three/` | ordinary three.js scenes and an app's own node materials: ThreeRT's console bridge (`console/vc4` in ThreeRT) |
 
 ```bash
 sh tools/t.sh                                # compiler tests
-sh tools/shots.sh at=16,40                   # stills of the walk from the device, out/sheet.png
+cargo test --release                         # runtime tests
+sh tools/edinburgh.sh ../EdinburghRT         # cooks the walk into out/edinburgh
+FILES=1 sh tools/shots.sh at=2,30 do=tour@0  # copies it, stills from the device in out/sheet.png
 FILES=1 sh tools/three.sh demo=0 still=12    # stills of ThreeRT's showcase, out/three.png
-sh tools/play.sh edinburgh                   # or `three`: leaves it playing
+sh tools/play.sh walk                        # or `three`: leaves it playing
+```
+
+Every still can be drawn without the device:
+
+```bash
+EDINBURGH=out/edinburgh target/release/vc4rt walk soft=1 out=out/walk at=2,30 do=tour@0
+target/release/vc4rt three <ThreeRT>/out/console-vc4 soft=1 still=8
 ```
 
 The scripts reach the device as `zero` through the ssh configuration in `VC4_SSH_CONFIG` (default `/tmp/zssh.conf`). They stop Pocket Shell while a program runs and start it again.
 
 What limits this chip: a pixel waits for SDRAM more often than for arithmetic, so textures are ETC1 or two bytes per texel, mipmapped, and read one phase after another. All lit materials run per pixel at 1280×720 with 4x multisampling. The tile buffer's 16x decimated store stops the block in multisample mode, whatever format it writes; the glow reads the finished picture instead, whose rows are a power of two apart (erratum HW-2898).
+
+## The walk
+
+EdinburghRT's own `play.ts` runs in QuickJS: the traveller, the camera, pedestrians, both cars, the clock, the weather and the tour. The runtime draws what it says.
+
+The survey of the street has 4.3 million triangles, of which 2.5 million can be seen from where a camera can go. **What shows is decided on the build machine**: for every cell of 2 × 2 m, `sight` draws the street around 16 eyes on the host's GPU, picks a level of detail for each piece so that no picture shows more than 26,000 triangles of the street, and keeps the list of triangles that cover a pixel. The device reads the lists of the cells around the camera and draws them; it does no visibility tests of its own. Wet ground has a list of its own for the mirror image.
+
+Levels of detail follow what the thing is (`scenes/edinburgh/lods.py`): stones of a wall become the rectangle of their front and then join along their course, the sides of stones and setts end 2 or 3 cm behind the face, twigs become triangles that come to a point, letters keep their shape until they go, and everything else goes through meshoptimizer with the baked light as an attribute.
