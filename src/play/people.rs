@@ -7,6 +7,7 @@ use super::{
     game::{State, PEOPLE},
     light::{Air, Field, Lit},
     paint::Paint,
+    world::Options,
 };
 use crate::{
     gpu::{self, Arena, Mesh, Pass},
@@ -51,6 +52,9 @@ pub struct People {
     cast: [(usize, u32); PEOPLE],
     pub bodies: Vec<Body>,
     programs: Programs,
+    /// How much finer than the others the traveller stays: the coarse meshes of
+    /// the suit have lost the seams of its texture, and nobody is nearer.
+    keep: f32,
 }
 /// By the number of keys: four, then two.
 struct Programs {
@@ -81,10 +85,11 @@ impl People {
         }
         let by = |name: &str| ["4", "2"].map(|keys| paint.bundle.material(&format!("{name}.{keys}")));
         let programs = Programs { hero: paint.bundle.material("hero.4"), cloth: by("body"), painted: by("body.painted"), far: by("body.far"), cast: by("cast") };
-        Ok(Self { rigs, cast, bodies: Vec::with_capacity(PEOPLE + 1), programs })
+        Ok(Self { rigs, cast, bodies: Vec::with_capacity(PEOPLE + 1), programs, keep: 1.0 })
     }
     /// Poses everybody near the camera, as vita/src/actors.rs does.
-    pub fn prepare(&mut self, eye: Vec3, state: &State, field: &Field, air: &Air) {
+    pub fn prepare(&mut self, eye: Vec3, state: &State, field: &Field, air: &Air, o: &Options) {
+        self.keep = (0.5 / o.detail).max(1.0);
         self.bodies.clear();
         let hero = state.hero();
         // The pace decides between standing, walking and running.
@@ -98,7 +103,7 @@ impl People {
         for n in 0..PEOPLE {
             let w = state.walker(n);
             let d = sub(eye, w.at);
-            if w.at[2] < 70.0 || d[0] * d[0] + d[1] * d[1] > FAR {
+            if w.at[2] < 70.0 || d[0] * d[0] + d[1] * d[1] > FAR.min(o.crowd * o.crowd) {
                 continue;
             }
             let (model, tint) = self.cast[n];
@@ -152,6 +157,7 @@ impl People {
     }
     pub fn draw(&self, pass: &mut Pass, arena: &mut Arena, paint: &mut Paint, rigid: &Rigid, cam: &Camera, air: &Air, height: f32, mirror: bool) -> io::Result<()> {
         for b in &self.bodies {
+            let height = if b.model == 0 { height * self.keep } else { height };
             let Some(level) = Self::level(b, cam, height, mirror) else { continue };
             let rig = &self.rigs[b.model];
             let two = (b.keys == 2) as usize;

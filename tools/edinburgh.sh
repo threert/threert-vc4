@@ -14,8 +14,10 @@ cargo build --release
 mkdir -p $out
 for name in rig1 rig2 rig3 rig4 actors light district paths; do cp "$root/out/vita/edrt-$name.bin" $out/$name.bin; done
 
-# The game's script, where a camera can be, and the programs.
+# The game's script, what it can do with less of, where a camera can be, and the
+# programs.
 bun scenes/edinburgh/game.ts "$root"
+bun scenes/edinburgh/quality.ts "$root"
 bun scenes/edinburgh/area.ts "$root"
 # A longer search for a schedule saves 2 to 4 instructions of a hundred.
 TRIALS=3000 bun scenes/edinburgh/materials.ts

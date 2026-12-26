@@ -210,13 +210,18 @@ function effects(): Nodes[] {
     { name: "patch", layout: sprites, depth: false, samples: 1, blend: "alpha", clip: vec4(attribute("position").xy, 0.5, 1), color: vec4(tint.xyz, tint.w.mul(soft)) },
     // The HUD of src/ui, in clip space over everything.
     { name: "hud", layout: sprites, depth: false, blend: "alpha", clip: vec4(attribute("position").xy, 0, 1), color: tint.mul(texture(map("hud", "linear"), p)) },
+    // ThreeRT's statistics, a picture of its own.
+    { name: "panel", layout: sprites, depth: false, blend: "premultiplied", clip: vec4(attribute("position").xy, 0, 1), color: texture(map("panel", "linear"), p) },
     { name: "rain", layout: streaks, shape: "lines", blend: "add", color: vec4(colour("rainColour"), tint.w) },
   ];
 }
 
-export const models = (display: (c: N) => N, encode: (c: N) => N): Nodes[] => [
+const all = (display: (c: N) => N, encode: (c: N) => N): Nodes[] => [
   ...bodies(display, encode),
   car("car", false, display), car("glass", true, display), matt("car.far", encode),
   canopy("canopy", display), canopy("canopy.far", encode), ...effects(),
 ];
+/** What blends reads each sample of a pixel. The view has four or one. */
+export const models = (display: (c: N) => N, encode: (c: N) => N): Nodes[] =>
+  all(display, encode).flatMap((m) => (m.blend && !m.samples ? [m, { ...m, name: `${m.name}.one`, samples: 1 as const }] : [m]));
 void [min, max, cross];
