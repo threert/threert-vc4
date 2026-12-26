@@ -34,6 +34,7 @@ const WET: u32 = 9;
 const WATER: u32 = 12;
 const LAND: u32 = 13;
 const TOUR: usize = 144;
+const AROUND: usize = 16;
 const LIGHT: usize = 22;
 
 struct Level {
@@ -416,6 +417,23 @@ fn write(path: &str, scene: &Scene, rows: &[u8], shown: &[(Vec3, [Shown; 2])], o
             }
             [first, draws - first].iter().for_each(|v| cells.extend(v.to_le_bytes()));
         }
+        // The highest ground around, as a slope from the eye: the mirror image
+        // is needed up to there.
+        let mut rise = [-1.0f32; AROUND];
+        for (_, _, faces) in kinds[0].iter().filter(|(n, ..)| scene.pieces[*n].material >= WET) {
+            for &f in faces {
+                for k in 0..3 {
+                    let d = sub(scene.corner(f, k), *center);
+                    let flat = d[0].hypot(d[1]).max(0.5);
+                    let at = (d[1].atan2(d[0]) / std::f32::consts::TAU + 0.5) * AROUND as f32;
+                    for n in [at - 0.3, at + 0.3] {
+                        let r = &mut rise[n.rem_euclid(AROUND as f32) as usize % AROUND];
+                        *r = r.max((d[2] + 0.1) / flat);
+                    }
+                }
+            }
+        }
+        rise.iter().for_each(|v| cells.extend(v.to_le_bytes()));
     }
     let mut table = Vec::<u8>::new();
     for b in &blocks {

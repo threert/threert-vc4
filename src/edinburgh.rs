@@ -25,6 +25,7 @@ const LAND: usize = 13;
 const DRY: f32 = 0.02;
 const TOUR: usize = 144;
 const LIGHT: usize = 22;
+const AROUND: usize = 16;
 /// The surveyed paving, as `cook.py` has it.
 const BASIN: [f32; 2] = [-80.0, 278.0];
 
@@ -44,12 +45,14 @@ struct Camera {
     /// Right and up, divided by the tangents of the half angles, and forward.
     axes: [Vec3; 3],
     tan: [f32; 2],
+    /// Nothing above this matters: 1 is the top of the picture, -1 its bottom.
+    top: f32,
 }
 impl Camera {
     fn new(eye: Vec3, yaw: f32, pitch: f32, tan: [f32; 2]) -> Self {
         let ((sy, cy), (sp, cp)) = (yaw.sin_cos(), pitch.sin_cos());
         let axes = [scale([sy, -cy, 0.0], 1.0 / tan[0]), scale([-sp * cy, -sp * sy, cp], 1.0 / tan[1]), [cp * cy, cp * sy, sp]];
-        Self { eye, axes, tan }
+        Self { eye, axes, tan, top: 1.0 }
     }
     /// The same view reflected in the plane through height `z` below the eye
     /// with slopes `sx`, `sy`.
@@ -57,7 +60,7 @@ impl Camera {
         let n = [-sx, -sy, 1.0];
         let k = 2.0 / dot(n, n);
         let eye = sub(self.eye, scale(n, k * (self.eye[2] - z)));
-        Self { eye, axes: self.axes.map(|a| sub(a, scale(n, k * dot(a, n)))), tan: self.tan }
+        Self { eye, axes: self.axes.map(|a| sub(a, scale(n, k * dot(a, n)))), tan: self.tan, top: self.top }
     }
     /// z in clip space is the first times w plus the second. The street ends at
     /// 0.998 of the depth range; the dome is behind it.
@@ -78,10 +81,39 @@ impl Camera {
         let rows = [row(x, dot(x, offset)), row(y, dot(y, offset)), row(scale(f, a), depth * a + b), row(f, depth)];
         std::array::from_fn(|n| rows[n / 4][n % 4])
     }
+    /// The pixels of a target at or below `top`.
+    fn window(&self, size: [u32; 2], turn: f32) -> [[u32; 2]; 2] {
+        let mut window = size.map(|n| [0, n]);
+        let (axis, up) = if turn != 0.0 { (0, turn > 0.0) } else { (1, false) };
+        let n = size[axis] as f32;
+        let edge = (n * 0.5 * (1.0 + self.top)).ceil().clamp(1.0, n) as u32;
+        window[axis] = if up { [0, edge] } else { [size[axis] - edge, size[axis]] };
+        window
+    }
+    /// Lowers `top` to the highest ground: `rise` holds its slope from the eye
+    /// in directions all around.
+    fn below(mut self, yaw: f32, pitch: f32, rise: &[f32; AROUND]) -> Self {
+        let (sp, cp) = pitch.sin_cos();
+        let (wide, step) = (self.tan[0].atan(), std::f32::consts::TAU / AROUND as f32);
+        let mut top: f32 = -1.0;
+        for (n, &slope) in rise.iter().enumerate() {
+            let turn = std::f32::consts::PI;
+            let off = ((n as f32 + 0.5) * step - turn - yaw).rem_euclid(2.0 * turn);
+            let off = if off > turn { off - 2.0 * turn } else { off };
+            if off.abs() < wide + step {
+                for a in [off - step * 0.5, off, off + step * 0.5].map(|a| a.clamp(-wide, wide).cos()) {
+                    top = top.max((cp * slope - sp * a) / (cp * a + sp * slope).max(0.05) / self.tan[1]);
+                }
+            }
+        }
+        // Ripples reach a little beyond.
+        self.top = (top + 0.06).clamp(-0.98, 1.0);
+        self
+    }
     fn distance2(&self, center: Vec3, half: Vec3) -> Option<f32> {
         let d = sub(center, self.eye);
         let [x, y, f] = self.axes;
-        for n in [f, sub(f, x), sub(f, scale(x, -1.0)), sub(f, y), sub(f, scale(y, -1.0))] {
+        for n in [f, sub(f, x), sub(f, scale(x, -1.0)), sub(scale(f, self.top), y), sub(f, scale(y, -1.0))] {
             if dot(n, d) < -(n[0].abs() * half[0] + n[1].abs() * half[1] + n[2].abs() * half[2]) {
                 return None;
             }
@@ -110,6 +142,8 @@ struct Entry {
 /// mirror.
 struct Place {
     center: Vec3,
+    /// Slope from the eye to the highest ground, in directions from -pi on.
+    rise: [f32; AROUND],
     shown: [std::ops::Range<usize>; 2],
 }
 
@@ -176,10 +210,10 @@ impl Street {
             })
             .collect();
         let places = parts["cells"]
-            .chunks_exact(28)
+            .chunks_exact(28 + AROUND * 4)
             .map(|row| {
-                let (f, w) = (floats(&row[..12]), words(&row[12..]));
-                Place { center: [f[0], f[1], f[2]], shown: [0, 2].map(|k| w[k] as usize..(w[k] + w[k + 1]) as usize) }
+                let (f, w) = (floats(&row[..12]), words(&row[12..28]));
+                Place { center: [f[0], f[1], f[2]], rise: std::array::from_fn(|n| floats(&row[28..])[n]), shown: [0, 2].map(|k| w[k] as usize..(w[k] + w[k + 1]) as usize) }
             })
             .collect();
         Ok(Self { batches, entries, places })
@@ -488,7 +522,7 @@ fn build(map: &Mapping, world: &mut World, tour: &Tour, frame: &mut Frame, targe
     let cam = Camera::new([m.state[0], m.state[1], m.state[2]], m.state[3], m.state[4], tan);
     let place = world.street.place(cam.eye);
     let wet = m.state[18] >= 0.5;
-    let mirrored = cam.mirror([m.light[19], m.light[20], m.light[21]]);
+    let mirrored = cam.below(m.state[3], m.state[4], &world.street.places[place].rise).mirror([m.light[19], m.light[20], m.light[21]]);
     // Dry ground mirrors nothing.
     let mirror = o.mirror && m.state[18] > DRY;
     let mut draws = std::mem::take(&mut world.draws);
@@ -503,7 +537,7 @@ fn build(map: &Mapping, world: &mut World, tour: &Tour, frame: &mut Frame, targe
     let mut lists = Vec::new();
     let mut second = 0;
     if mirror {
-        let (made, _, triangles) = world.pass(map, frame, Target { bus: world.mirror, size: MIRROR, multisample: false, tiled: true }, &mirrored, 1, o)?;
+        let (made, _, triangles) = world.pass(map, frame, Target { tiled: true, window: mirrored.window(MIRROR, o.turn), ..Target::new(world.mirror, MIRROR) }, &mirrored, 1, o)?;
         lists.push(made);
         second = triangles;
     }
@@ -523,7 +557,7 @@ fn film(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], o: 
     }
     let Rig { v3d, heap, panel } = rig;
     let (v3d, map) = (&*v3d, &heap.map);
-    let targets: Vec<Target> = panel.pages.iter().map(|p| Target { bus: p.bus, size: panel.size, multisample: o.multisample, tiled: false }).collect();
+    let targets: Vec<Target> = panel.pages.iter().map(|p| Target { multisample: o.multisample, ..Target::new(p.bus, panel.size) }).collect();
     let limit = Duration::from_millis(1500);
     let start = Instant::now();
     let (mut count, mut cpu, mut triangles) = (0, [0f32; 2], 0);
@@ -659,7 +693,7 @@ fn play(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], arg
     let map = unsafe { &*map };
     for (n, &seconds) in o.at.iter().enumerate() {
         let page = n % 2;
-        let target = Target { bus: rig.panel.pages[page].bus, size: rig.panel.size, multisample: o.multisample, tiled: false };
+        let target = Target { multisample: o.multisample, ..Target::new(rig.panel.pages[page].bus, rig.panel.size) };
         let mut took = Vec::new();
         let mut built = None;
         for _ in 0..2 {

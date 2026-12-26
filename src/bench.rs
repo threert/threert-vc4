@@ -110,7 +110,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let fine = grid(&mut rig.heap, 180, 320)?;
     let mut page = 0;
     let mut one = |rig: &mut Rig, env: &mut Env, name: &str, mesh: &Mesh, layers: usize, config: u32, scale: f32, shot: bool| -> io::Result<f32> {
-        let target = Target { bus: rig.panel.pages[page].bus, size: rig.panel.size, multisample: false, tiled: false };
+        let target = Target::new(rig.panel.pages[page].bus, rig.panel.size);
         let mut best = [f32::MAX; 2];
         let mut counters = [0; 16];
         let mut triangles = 0;

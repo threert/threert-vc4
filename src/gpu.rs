@@ -114,8 +114,14 @@ pub struct Target {
     pub multisample: bool,
     /// The layout textures are read in; the width is a multiple of 32.
     pub tiled: bool,
+    /// First and last pixel to draw, across and down; tiles outside keep what
+    /// they have.
+    pub window: [[u32; 2]; 2],
 }
 impl Target {
+    pub fn new(bus: u32, size: [u32; 2]) -> Self {
+        Self { bus, size, multisample: false, tiled: false, window: size.map(|n| [0, n]) }
+    }
     fn tile(&self) -> u32 {
         if self.multisample { 32 } else { 64 }
     }
@@ -159,7 +165,8 @@ impl Pass {
         list.u8(cl::TILE_BINNING_MODE).u32(tiles.lists.bus).u32(tiles.lists.size as u32).u32(tiles.state.bus).u8(tx as u8).u8(ty as u8).u8(flags);
         list.u8(cl::START_TILE_BINNING);
         list.u8(cl::PRIMITIVE_LIST_FORMAT).u8(0x12);
-        list.u8(cl::CLIP_WINDOW).u16(0).u16(0).u16(w as u16).u16(h as u16);
+        let [[x0, x1], [y0, y1]] = target.window;
+        list.u8(cl::CLIP_WINDOW).u16(x0 as u16).u16(y0 as u16).u16((x1 - x0) as u16).u16((y1 - y0) as u16);
         list.u8(cl::VIEWPORT_OFFSET).u16((w * 8) as u16).u16((h * 8) as u16);
         list.u8(cl::CLIPPER_XY_SCALING).f32(w as f32 * 8.0).f32(-(h as f32) * 8.0);
         list.u8(cl::CLIPPER_Z_SCALING).f32(0.5).f32(0.5);
@@ -222,17 +229,18 @@ impl Pass {
     pub fn finish(mut self, map: &Mapping, arena: &mut Arena, tiles: &Tiles, clear: u32) -> io::Result<[List; 2]> {
         self.list.u8(cl::INCREMENT_SEMAPHORE).u8(cl::FLUSH);
         let t = self.target;
-        let [tx, ty] = t.tiles();
+        let tx = t.tiles()[0];
+        let [[x0, x1], [y0, y1]] = t.window.map(|[from, to]| [from / t.tile(), to.div_ceil(t.tile())]);
         let mut r = Cl::default();
         r.u8(cl::CLEAR_COLORS).u32(clear).u32(clear).u32(0x00ff_ffff).u8(0);
         r.u8(cl::TILE_RENDERING_MODE).u32(t.bus).u16(t.size[0] as u16).u16(t.size[1] as u16).u16(t.multisample as u16 | (1 << 2) | (t.tiled as u16) << 6);
         r.u8(cl::TILE_COORDINATES).u8(0).u8(0).u8(cl::STORE_TILE_BUFFER_GENERAL).u16(0).u32(0);
         r.u8(cl::WAIT_ON_SEMAPHORE);
-        for y in 0..ty {
-            for x in 0..tx {
+        for y in y0..y1 {
+            for x in x0..x1 {
                 r.u8(cl::TILE_COORDINATES).u8(x as u8).u8(y as u8);
                 r.u8(cl::BRANCH_TO_SUB_LIST).u32(tiles.lists.bus + (y * tx + x) * 32);
-                r.u8(if x + 1 == tx && y + 1 == ty { cl::STORE_MS_TILE_BUFFER_AND_EOF } else { cl::STORE_MS_TILE_BUFFER });
+                r.u8(if x + 1 == x1 && y + 1 == y1 { cl::STORE_MS_TILE_BUFFER_AND_EOF } else { cl::STORE_MS_TILE_BUFFER });
             }
         }
         let [bin, render] = [&self.list, &r].map(|list| arena.write(&list.0, 16).map(|start| List { start, end: start + list.len() as u32 }));

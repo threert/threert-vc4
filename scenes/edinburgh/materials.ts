@@ -75,8 +75,9 @@ const fog = (c: N): N => c.add(haze.mul(varying(hazed, "hazed")));
 /** A filmic curve and the display's square root, fitted together within 0.02:
  *  x / sqrt(x^2 + a x + b). `Options::exposure` in edinburgh.rs has its scale. */
 export const display = (c: N): N => c.mul(c.mul(c.add(0.3178)).add(0.0217).inverseSqrt());
-/** The mirror image's code: sqrt(x / (1 + x)). */
-const encode = (c: N): N => c.mul(c.mul(c.add(1)).add(1e-6).inverseSqrt());
+/** The mirror image's code: the root of light up to `BRIGHT`. */
+const BRIGHT = 5;
+const encode = (c: N): N => c.mul(c.mul(BRIGHT).add(1e-6).inverseSqrt());
 
 /** With t from 0 to 1 for a slope of -reach / 2 to reach / 2, light from the
  *  lamps is x tx + y ty + z. */
@@ -135,8 +136,7 @@ const ground = ({ name, colour: albedo, grain: map1, uv, far }: Paving): Materia
   // The mirror image, moved along the screen by the slope of the film.
   const edge = float(1).sub(toEye.z.add(dot(toEye.xy, tilt))).saturate();
   const image = texture(map("mirror", "linear"), screenUV.add(vec2(dot(ripples[0].xy, tilt), dot(ripples[1].xy, tilt)))).rgb;
-  const seen = image.mul(image);
-  const radiance = seen.div(vec3(1.004).sub(seen));
+  const radiance = image.mul(image).mul(BRIGHT);
   const e2 = edge.mul(edge);
   const fresnel = e2.mul(e2).mul(edge).mul(0.95).add(0.035);
   const dry = grain.z.mul(-0.55).add(0.55);
