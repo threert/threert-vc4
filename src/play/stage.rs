@@ -22,9 +22,10 @@ use std::{
 /// Seconds that one line of the report covers.
 const PART: f32 = 4.0;
 const LIMIT: Duration = Duration::from_millis(1500);
-/// Milliseconds of binning above which people and cars get coarser, and below
-/// which they get finer again.
-const BUSY: [f32; 2] = [24.0, 29.0];
+/// Milliseconds of binning and of rendering above which people and cars get
+/// coarser and rain thinner, and the share of them below which they get finer again.
+const BUSY: [f32; 2] = [29.0, 31.0];
+const CALM: f32 = 0.85;
 
 struct Work {
     slot: usize,
@@ -190,9 +191,13 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                     part.frames += 1;
                     part.room = if part.frames == 1 { took.room } else { part.room.min(took.room) };
                     part.add(took);
-                    if took.bin > BUSY[1] {
+                    let busy = [took.bin / BUSY[0], (took.aside + took.view) / BUSY[1]];
+                    if busy[0] > 1.0 {
                         o.detail = (o.detail * 0.94).max(0.4);
-                    } else if took.bin < BUSY[0] {
+                    } else if busy[1] > 1.0 {
+                        // Most of a picture's cost is not theirs.
+                        o.detail = (o.detail * 0.97).max(0.6_f32.min(o.detail));
+                    } else if busy[0].max(busy[1]) < CALM {
                         o.detail = (o.detail * 1.01).min(1.0);
                     }
                 }

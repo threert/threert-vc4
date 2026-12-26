@@ -30,7 +30,7 @@ EDINBURGH=out/edinburgh target/release/vc4rt walk soft=1 out=out/walk at=2,30 do
 target/release/vc4rt three <ThreeRT>/out/console-vc4 soft=1 still=8
 ```
 
-The software block prints the QPU cycles of each pass as milliseconds of twelve QPUs at 300 MHz. It has an early Z test and no waits for SDRAM: ThreeRT's six scenes took **1.4 to 1.8 times as long on the device**.
+The software block prints the QPU cycles of each pass as milliseconds of twelve QPUs at 300 MHz. It has an early Z test and no waits for SDRAM: ThreeRT's six scenes took **1.4 to 1.8 times as long on the device**, the walk's views 2 to 2.3 times: small triangles leave groups of pixels part empty, and binning runs beside the picture before.
 
 The scripts reach the device as `zero` through the ssh configuration in `VC4_SSH_CONFIG` (default `/tmp/zssh.conf`). They stop Pocket Shell while a program runs and start it again.
 
@@ -43,5 +43,11 @@ EdinburghRT's own `play.ts` runs in QuickJS: the traveller, the camera, pedestri
 The survey of the street has 4.3 million triangles, of which 2.5 million can be seen from where a camera can go. **What shows is decided on the build machine**: for every cell of 2 × 2 m, `sight` draws the street around 16 eyes on the host's GPU, picks a level of detail for each piece so that no picture shows more than 26,000 triangles of the street, and keeps the list of triangles that cover a pixel. The device reads the lists of the cells around the camera and draws them; it does no visibility tests of its own. Wet ground has a list of its own for the mirror image.
 
 Levels of detail follow what the thing is (`scenes/edinburgh/lods.py`): stones of a wall become the rectangle of their front and then join along their course, the sides of stones and setts end 2 to 4 cm behind the face, twigs become triangles that come to a point, letters keep their shape until they go, and everything else goes through meshoptimizer with the baked light as an attribute.
+
+**The walk holds 30 fps on the panel along its whole tour**, with 13 to 25 ms of rendering for the view on average over 4 s and 30 ms at most; with rain from its first second, 29.5 fps for four seconds beside the cathedral and 30 after that. What keeps it there:
+
+- The arithmetic of a pixel is the limit. Each street material has programs for what is there: lamps lit or none, wet ground or dry, shade of people and cars or none, beams of headlights or none. A wall by day takes 40 instructions of the 55 with lamps, wet paving 102 to 131.
+- The mortar between stones is one sheet that goes on below them. `sight` finds the triangles that have other paving over them, and they are drawn after everything else; before that, each pixel of the ground was shaded twice.
+- When a picture takes too long, people and cars get coarser and rain thinner (`src/play/stage.rs`). A frame that comes a refresh late is followed by one that comes earlier.
 
 The cars' coat mirrors the street at every pixel, so their normals matter more than their shape. `scenes/edinburgh/cars.py` fits the normals of 13,500 triangles to the original 829,000 by least squares, and of the two levels after it, which have the same coat and glass.
