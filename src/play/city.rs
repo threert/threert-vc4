@@ -105,6 +105,8 @@ pub struct Draw {
     pub origin: Vec3,
     pub unit: f32,
     pub material: usize,
+    /// Lies close under other paving.
+    pub under: bool,
     pub vertices: u32,
     pub last: u32,
     pub indices: u32,
@@ -120,7 +122,8 @@ pub struct Scene {
     _chunks: Vec<Arc<Chunk>>,
 }
 impl Scene {
-    /// What `cam` sees, near things first and the land under them last.
+    /// What `cam` sees, near things first. Paving under other paving follows, and
+    /// the land under all of it, so the depth test finds them hidden.
     pub fn choose(&self, cam: &Camera, mirror: bool, wet: bool, out: &mut Vec<(f32, usize)>) {
         out.clear();
         for (n, d) in self.draws[mirror as usize].iter().enumerate() {
@@ -128,7 +131,10 @@ impl Scene {
                 continue;
             }
             if let Some(d2) = cam.distance2(d.center, d.half) {
-                out.push((if d.material == LAND { d2 + 1e9 } else { d2 }, n));
+                let after = if d.material == LAND { 2e6 } else if d.under { 1e6 } else { 0.0 };
+                // A long thing that starts near is mostly behind a short one there.
+                let middle = sub(d.center, cam.eye);
+                out.push((d2.sqrt() + dot(middle, middle).sqrt() + after, n));
             }
         }
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -198,7 +204,7 @@ fn fault(text: &str) -> io::Error {
 impl Index {
     fn load(path: &str) -> io::Result<Self> {
         let file = Mapped::open(path)?;
-        let parts = parts(&file, b"EDZ3")?;
+        let parts = parts(&file, b"EDZ4")?;
         let get = |name: &str| parts.get(name).copied().ok_or_else(|| fault(&format!("{path} has no {name}")));
         let data = get("data")?.as_ptr() as u64 - file.as_ptr() as u64;
         let patches = get("blocks")?
@@ -297,7 +303,8 @@ impl Loader {
             for row in rows.chunks_exact(16) {
                 let row = halves(row);
                 let [low, high] = [0, 3].map(|k| -> Vec3 { std::array::from_fn(|i| spot.center[i] + row[k + i] as i16 as f32 * BOX) });
-                let patch = &index.patches[row[6] as usize];
+                let (number, under) = (row[6] & 0x7fff, row[6] >> 15 == 1);
+                let patch = &index.patches[number as usize];
                 let chunk = match held.get(&patch.chunk) {
                     Some(chunk) => chunk.clone(),
                     None => {
@@ -319,7 +326,7 @@ impl Loader {
                 let first = corners.len();
                 for &id in next.by_ref().take(row[7] as usize) {
                     let piece = &index.pieces[(id & 0x7fff_ffff) as usize];
-                    debug_assert_eq!(piece.patch, row[6]);
+                    debug_assert_eq!(piece.patch, number);
                     let all = &chunk.corners[piece.first as usize * 3..(piece.first as usize + piece.count as usize) * 3];
                     if id >> 31 == 1 {
                         corners.extend_from_slice(all);
@@ -335,6 +342,7 @@ impl Loader {
                     origin: patch.origin,
                     unit: patch.unit,
                     material: patch.material,
+                    under,
                     vertices: chunk.bus + patch.offset,
                     last: patch.vertices - 1,
                     indices: bus + first as u32 * 2,

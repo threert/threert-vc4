@@ -1,8 +1,11 @@
 //! The whole area a camera can walk in, cell by cell: `area.bin` of `area.ts`
 //! says where that is. A cell keeps one bit for each triangle of each piece it
 //! shows, so `cells.bin` is small, and `city.bin` holds the pieces once.
-use crate::{add, dot, gpu::Gpu, scale, sub, Blocks, Options, Scene, Shown, Stand, Vec3, AROUND, LAND, LEVELS, STRIDE, WATER, WET};
-use std::{collections::HashMap, fs};
+use crate::{add, cross, dot, gpu::Gpu, scale, sub, Blocks, Options, Scene, Shown, Stand, Vec3, AROUND, LAND, LEVELS, STRIDE, WATER, WET};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+};
 
 /// Heights of a camera above the ground. The common ones come first, where the
 /// middle and the corners of a cell are.
@@ -182,7 +185,7 @@ pub fn bake(dir: &str, scene: &Scene, gpu: &Gpu, size: f32, (near, every): (Opti
     let area = Area::load(&format!("{dir}/area.bin"));
     let cells = area.cells(size);
     let path = format!("{dir}/shown.bin");
-    let done: std::collections::HashSet<[usize; 2]> = kept::all(&path, scene).iter().map(|c| c.at).collect();
+    let done: HashSet<[usize; 2]> = kept::all(&path, scene).iter().map(|c| c.at).collect();
     let mut file = fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
     let focal = 360.0 / (LENS.0.to_radians() * 0.5).tan();
     let (mut sums, mut worst, mut holes) = ([0usize; KINDS * 2], [0usize; KINDS], [0f64; KINDS]);
@@ -239,6 +242,11 @@ pub fn pack(dir: &str, scene: &Scene, rows: &[u8], size: f32, o: &Options) {
     let cells = kept::all(&format!("{dir}/shown.bin"), scene);
     write(dir, scene, rows, &Area::load(&format!("{dir}/area.bin")), size, &cells, o);
 }
+
+/// (piece, level), faces, and whether they lie under other paving.
+type Part = (usize, usize, Vec<u32>, bool);
+/// Marks a draw of such faces, in its block's number.
+const UNDER: u16 = 1 << 15;
 
 /// The city as src/play/city.rs reads it. `city.bin`: blocks of vertices that
 /// share an origin, in chunks that are read together with their triangles; and
@@ -299,6 +307,8 @@ fn write(dir: &str, scene: &Scene, rows: &[u8], area: &Area, size: f32, cells: &
         data.resize(data.len().next_multiple_of(4096), 0);
         chunks.push([from, bytes, count]);
     }
+    let covered = scene.covered(range_of.iter().filter(|((n, _), _)| (WET..LAND).contains(&scene.pieces[*n].material)).flat_map(|(_, (_, faces))| faces.iter().copied()));
+    println!("{} triangles of paving lie close under other paving", covered.len());
     let (mut head, mut body) = (Vec::<u8>::new(), Vec::<u8>::new());
     let (mut draws, mut most) = (0, [0; KINDS]);
     for cell in cells {
@@ -306,7 +316,16 @@ fn write(dir: &str, scene: &Scene, rows: &[u8], area: &Area, size: f32, cells: &
         for (kind, shown) in cell.shown.iter().enumerate() {
             body.resize(body.len().next_multiple_of(4), 0);
             let from = body.len();
-            let groups = scene.groups(shown, cell.center, &block_of, o.draw);
+            // What lies under other paving goes in draws of its own.
+            let shown: Vec<Part> = shown
+                .iter()
+                .flat_map(|(n, l, faces)| {
+                    let (under, open): (Vec<u32>, Vec<u32>) = faces.iter().partition(|f| covered.contains(f));
+                    [(*n, *l, open, false), (*n, *l, under, true)]
+                })
+                .filter(|part| !part.2.is_empty())
+                .collect();
+            let groups = scene.groups(&shown, cell.center, &block_of, o.draw);
             let (mut parts, mut masks) = (Vec::<u8>::new(), Vec::<u8>::new());
             let mut faces = 0u32;
             for group in &groups {
@@ -317,10 +336,13 @@ fn write(dir: &str, scene: &Scene, rows: &[u8], area: &Area, size: f32, cells: &
                         body.extend(((if up { v.ceil() } else { v.floor() }).clamp(-32768.0, 32767.0) as i16).to_le_bytes());
                     }
                 }
-                body.extend((block_of[&(shown[group[0]].0, shown[group[0]].1)] as u16).to_le_bytes());
+                let (n, l, _, under) = &shown[group[0]];
+                let block = block_of[&(*n, *l)] as u16;
+                assert!(block < UNDER);
+                body.extend((block | if *under { UNDER } else { 0 }).to_le_bytes());
                 body.extend(u16::try_from(group.len()).unwrap().to_le_bytes());
                 for &s in group {
-                    let (n, l, list) = &shown[s];
+                    let (n, l, list, _) = &shown[s];
                     let (id, all) = &range_of[&(*n, *l)];
                     faces += list.len() as u32;
                     parts.extend((id | ((list.len() == all.len()) as u32) << 31).to_le_bytes());
@@ -357,7 +379,7 @@ fn write(dir: &str, scene: &Scene, rows: &[u8], area: &Area, size: f32, cells: &
 
     println!("{} blocks in {} chunks, {} ranges, {} draws in {} cells of at most {most:?} triangles", chunk_of.len(), chunks.len(), order.len(), draws, cells.len());
     // What a cell needs in memory, and the cells within some metres of it.
-    let sets: Vec<[std::collections::HashSet<usize>; 2]> = cells
+    let sets: Vec<[HashSet<usize>; 2]> = cells
         .iter()
         .map(|c| [&c.shown[..1], &c.shown[1..]].map(|kinds| kinds.iter().flatten().map(|(n, l, _)| chunk_of[block_of[&(*n, *l)]]).collect()))
         .collect();
@@ -366,7 +388,7 @@ fn write(dir: &str, scene: &Scene, rows: &[u8], area: &Area, size: f32, cells: &
             let sizes: Vec<usize> = cells
                 .iter()
                 .step_by(if reach > 0.0 { 7 } else { 1 })
-                .map(|c| cells.iter().zip(&sets).filter(|(o, _)| (o.center[0] - c.center[0]).hypot(o.center[1] - c.center[1]) <= reach).flat_map(|(_, s)| s[set].iter().copied()).collect::<std::collections::HashSet<usize>>().len())
+                .map(|c| cells.iter().zip(&sets).filter(|(o, _)| (o.center[0] - c.center[0]).hypot(o.center[1] - c.center[1]) <= reach).flat_map(|(_, s)| s[set].iter().copied()).collect::<HashSet<usize>>().len())
                 .collect();
             println!("  {name}, within {reach} m: {} chunks, at most {}", sizes.iter().sum::<usize>() / sizes.len(), sizes.iter().max().unwrap());
         }
@@ -374,7 +396,7 @@ fn write(dir: &str, scene: &Scene, rows: &[u8], area: &Area, size: f32, cells: &
     fs::write(format!("{dir}/cells.bin"), &body).unwrap();
     println!("  cells.bin {:7.2} MB", body.len() as f32 / 1e6);
     let chunks: Vec<u8> = chunks.iter().flatten().flat_map(|v| (*v as u32).to_le_bytes()).collect();
-    crate::container(&format!("{dir}/city.bin"), b"EDZ3", &[("blocks", &blocks), ("chunks", &chunks), ("ranges", &ranges), ("cells", &head), ("grid", &grid), ("data", &data)]);
+    crate::container(&format!("{dir}/city.bin"), b"EDZ4", &[("blocks", &blocks), ("chunks", &chunks), ("ranges", &ranges), ("cells", &head), ("grid", &grid), ("data", &data)]);
 }
 
 impl Scene {
@@ -406,15 +428,48 @@ impl Scene {
         }
         rise
     }
+    /// Those of `faces` that have other paving over most of them, less than 0.1 m
+    /// above: the mortar between stones is one sheet that goes on below them.
+    fn covered(&self, faces: impl Iterator<Item = usize>) -> HashSet<u32> {
+        const CELL: f32 = 0.5;
+        let cell = |v: f32| (v / CELL).floor() as i32;
+        let up = |f: u32| -> Option<([Vec3; 3], Vec3)> {
+            let t = [0, 1, 2].map(|k| self.corner(f, k));
+            let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+            (n[2].abs() > 0.5 * dot(n, n).sqrt()).then_some((t, n))
+        };
+        let mut over: HashMap<[i32; 2], Vec<u32>> = HashMap::new();
+        for f in self.pieces.iter().filter(|p| (WET..LAND).contains(&p.material)).flat_map(|p| p.levels[0].faces.clone()).filter(|&f| up(f as u32).is_some()) {
+            let (low, high) = self.bounds(std::iter::once(f as u32));
+            for x in cell(low[0])..=cell(high[0]) {
+                (cell(low[1])..=cell(high[1])).for_each(|y| over.entry([x, y]).or_default().push(f as u32));
+            }
+        }
+        let hidden = |p: Vec3| {
+            over.get(&[cell(p[0]), cell(p[1])]).into_iter().flatten().any(|&f| {
+                let ([a, b, c], n) = up(f).unwrap();
+                let inside = |a: Vec3, b: Vec3| ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])) * n[2].signum() >= 0.0;
+                let above = a[2] - (n[0] * (p[0] - a[0]) + n[1] * (p[1] - a[1])) / n[2] - p[2];
+                (0.004..0.1).contains(&above) && inside(a, b) && inside(b, c) && inside(c, a)
+            })
+        };
+        const AT: [[f32; 3]; 10] = [
+            [0.34, 0.33, 0.33], [0.66, 0.17, 0.17], [0.17, 0.66, 0.17], [0.17, 0.17, 0.66], [0.9, 0.05, 0.05], [0.05, 0.9, 0.05], [0.05, 0.05, 0.9], [0.46, 0.46, 0.08], [0.46, 0.08, 0.46], [0.08, 0.46, 0.46],
+        ];
+        faces
+            .map(|f| f as u32)
+            .filter(|&f| up(f).is_some_and(|(t, _)| AT.iter().filter(|w| hidden(std::array::from_fn(|k| (0..3).map(|n| w[n] * t[n][k]).sum()))).count() > AT.len() / 2))
+            .collect()
+    }
     /// Pieces of one block, going around the eye, in draws of a few hundred
     /// triangles. Each draw starts with what is near.
-    pub fn groups(&self, shown: &Shown, center: Vec3, block_of: &HashMap<(usize, usize), usize>, draw: usize) -> Vec<Vec<usize>> {
-        let mut order: Vec<(usize, f32, f32, usize)> = shown
+    fn groups(&self, shown: &[Part], center: Vec3, block_of: &HashMap<(usize, usize), usize>, draw: usize) -> Vec<Vec<usize>> {
+        let mut order: Vec<((bool, usize), f32, f32, usize)> = shown
             .iter()
             .enumerate()
-            .map(|(s, (n, l, _))| {
+            .map(|(s, (n, l, _, under))| {
                 let d = sub(scale(add(self.pieces[*n].low, self.pieces[*n].high), 0.5), center);
-                (block_of[&(*n, *l)], d[1].atan2(d[0]), dot(d, d), s)
+                ((*under, block_of[&(*n, *l)]), d[1].atan2(d[0]), dot(d, d), s)
             })
             .collect();
         order.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
