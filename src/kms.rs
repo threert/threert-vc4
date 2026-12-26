@@ -6,6 +6,7 @@ use drm::{
     Device,
 };
 use std::{
+    time::Duration,
     fs::{File, OpenOptions},
     io,
     os::fd::{AsFd, BorrowedFd},
@@ -61,6 +62,8 @@ pub struct Panel {
     pub pages: Vec<Page>,
     lit: bool,
     pending: bool,
+    /// When the last flip happened, on the monotonic clock.
+    shown: Duration,
 }
 
 /// The CMA region, from the kernel's log line at boot.
@@ -81,7 +84,7 @@ impl Panel {
         let crtc = encoder.crtc().or_else(|| resources.filter_crtcs(encoder.possible_crtcs()).first().copied()).ok_or_else(|| io::Error::other("no CRTC"))?;
         let old = card.get_crtc(crtc)?;
         let size = [mode.size().0 as u32, mode.size().1 as u32];
-        let mut panel = Self { card, crtc, connector: output.handle(), mode, old, size, pitch: 0, pages: Vec::new(), lit: false, pending: false };
+        let mut panel = Self { card, crtc, connector: output.handle(), mode, old, size, pitch: 0, pages: Vec::new(), lit: false, pending: false, shown: Duration::ZERO };
         let cma = mem.map(CMA.0, CMA.1)?;
         for n in 0..pages {
             let mut buffer = panel.card.create_dumb_buffer((size[0], size[1]), DrmFourcc::Xrgb8888, 32)?;
@@ -122,11 +125,30 @@ impl Panel {
     }
     pub fn wait(&mut self) -> io::Result<()> {
         while self.pending {
-            if self.card.receive_events()?.any(|event| matches!(event, Event::PageFlip(_))) {
-                self.pending = false;
+            for event in self.card.receive_events()? {
+                if let Event::PageFlip(flip) = event {
+                    self.pending = false;
+                    self.shown = flip.duration;
+                }
             }
         }
         Ok(())
+    }
+    /// As `flip`, `refreshes` or more after the flip before it.
+    pub fn flip_after(&mut self, page: usize, refreshes: u32) -> io::Result<()> {
+        self.wait()?;
+        if refreshes > 1 {
+            let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+            let now = Duration::new(now.tv_sec as u64, now.tv_nsec as u32);
+            // Into the refresh before the one to show at.
+            let at = self.shown + self.refresh().mul_f32(refreshes as f32 - 0.8);
+            std::thread::sleep(at.saturating_sub(now));
+        }
+        self.flip(page)
+    }
+    pub fn refresh(&self) -> Duration {
+        Duration::from_secs_f32(1.0 / self.mode.vrefresh().max(1) as f32)
     }
     pub fn pixels(&mut self, page: usize) -> io::Result<Vec<u8>> {
         let map = self.card.map_dumb_buffer(&mut self.pages[page].buffer)?;

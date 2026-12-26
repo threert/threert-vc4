@@ -8,6 +8,7 @@ mod gpu;
 mod kms;
 mod mem;
 mod texture;
+mod touch;
 mod v3d;
 
 use cl::Cl;

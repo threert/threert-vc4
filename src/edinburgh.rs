@@ -7,6 +7,7 @@ use crate::{
     gpu::{self, Arena, Env, List, Mesh, Pass, Target, Tiles},
     mem::{Firmware, Mapping},
     texture::{self, Format, Sampler, Texture},
+    touch,
 };
 use std::{
     fs::File,
@@ -266,6 +267,7 @@ impl Tour {
     }
 }
 
+#[derive(Clone)]
 struct Options {
     at: Vec<f32>,
     seconds: f32,
@@ -281,6 +283,8 @@ struct Options {
     flat: bool,
     from: f32,
     counters: bool,
+    /// Refreshes of the panel from one frame to the next.
+    pace: u32,
     set: Vec<(String, f32)>,
 }
 
@@ -553,6 +557,7 @@ const PART: f32 = 4.0;
 /// the frame before it and the renderer on the one before that.
 fn film(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], o: &Options) -> io::Result<()> {
     use std::sync::mpsc::channel;
+    let mut o = o.clone();
     struct Work {
         slot: usize,
         page: usize,
@@ -562,6 +567,9 @@ fn film(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], o: 
     let (v3d, map) = (&*v3d, &heap.map);
     let targets: Vec<Target> = panel.pages.iter().map(|p| Target { multisample: o.multisample, ..Target::new(p.bus, panel.size) }).collect();
     let limit = Duration::from_millis(1500);
+    let (pace, step) = (o.pace, panel.refresh().as_secs_f32() * o.pace as f32);
+    let mut panel_touch = touch::Panel::open();
+    let mut clock = 0.0f32;
     let start = Instant::now();
     let (mut count, mut cpu, mut triangles) = (0, [0f32; 2], 0);
     let mut stalls = [0f32; 2];
@@ -601,7 +609,7 @@ fn film(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], o: 
                     v3d.wait_frame(next, limit)?;
                     took[(n + 2 - views) & 1] = start.elapsed().as_secs_f32() * 1e3;
                 }
-                panel.flip(work.page)?;
+                panel.flip_after(work.page, pace)?;
                 if free.send((work.slot, took)).is_err() {
                     break;
                 }
@@ -609,7 +617,14 @@ fn film(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], o: 
             panel.wait()
         });
         let mut made = || -> io::Result<()> {
-            while start.elapsed() < Duration::from_secs_f32(o.seconds) {
+            while start.elapsed().as_secs_f32() < o.seconds && !touch::stopped() {
+                // A tap turns the picture over, for a panel mounted the other
+                // way up; a hold ends the walk.
+                match panel_touch.as_mut().and_then(|t| t.read()) {
+                    Some(touch::Touch::Tap) => o.turn = -o.turn,
+                    Some(touch::Touch::Hold) => break,
+                    None => {}
+                }
                 let Ok((slot, took)) = freed.recv() else { break };
                 for k in 0..2 {
                     stalls[k] += took[k];
@@ -618,9 +633,12 @@ fn film(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], o: 
                     let part = &mut spent[(shows[slot] / PART) as usize];
                     *part = [part[0] + 1.0, part[1] + took[0] + took[1], part[2].max(took[0] + took[1])];
                 }
-                shows[slot] = (o.from + start.elapsed().as_secs_f32()) % tour.seconds();
+                // Even steps of time for even steps on the panel.
+                let now = start.elapsed().as_secs_f32();
+                clock = if pace > 0 && (now - clock - step).abs() < 2.5 * step { clock + step } else { now };
+                shows[slot] = (o.from + clock) % tour.seconds();
                 let page = count % targets.len();
-                let built = build(map, world, tour, &mut frames[slot], targets[page], shows[slot], o)?;
+                let built = build(map, world, tour, &mut frames[slot], targets[page], shows[slot], &o)?;
                 for k in 0..2 {
                     cpu[k] += built.cpu[k];
                 }
@@ -658,6 +676,7 @@ fn film(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], o: 
 /// `name=value` settings; a `/` between them starts another run that keeps
 /// what the first one set.
 pub fn run(args: &[String]) -> io::Result<()> {
+    touch::catch_signals();
     let mut rig = Rig::new(210 << 20)?;
     let mut world = World::load("edinburgh", &mut rig.heap)?;
     let tour = Tour { state: read("edinburgh/tour.bin")?, light: read("edinburgh/light.bin")? };
@@ -677,7 +696,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
 }
 
 fn play(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], args: &[String], shots: &mut usize) -> io::Result<()> {
-    let mut o = Options { at: Vec::new(), seconds: 0.0, mirror: true, multisample: true, turn: 1.0, exposure: 1.0, ripple: 0.3, gain: 1.0, cull: true, tall: 1.6, shot: true, flat: false, from: 0.0, counters: false, set: Vec::new() };
+    let mut o = Options { at: Vec::new(), seconds: 0.0, mirror: true, multisample: true, turn: 1.0, exposure: 1.0, ripple: 0.3, gain: 1.0, cull: true, tall: 1.6, shot: true, flat: false, from: 0.0, counters: false, pace: 0, set: Vec::new() };
     for arg in args {
         let (key, value) = arg.split_once('=').unwrap_or((arg, "1"));
         let n: f32 = value.split(',').next().unwrap().parse().unwrap_or(0.0);
@@ -696,6 +715,7 @@ fn play(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], arg
             "flat" => o.flat = n > 0.0,
             "shot" => o.shot = n > 0.0,
             "from" => o.from = n,
+            "pace" => o.pace = n as u32,
             "counters" => o.counters = n > 0.0,
             "debug" => world.debug = n > 0.0,
             name => o.set.push((name.to_string(), n)),
