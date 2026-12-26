@@ -182,6 +182,13 @@ impl Game {
         ui.boot("walk", &source, &pak)?;
         Ok(Self { ui, state, leave })
     }
+    /// Sets a picture up: `photo` of `scenes/edinburgh/game.ts` reads the text.
+    pub fn photo(&self, text: &str) -> io::Result<()> {
+        self.ui.guest().with(|ctx| {
+            let run = || -> rquickjs::Result<()> { ctx.globals().get::<_, Function>("photo")?.call((text,)) };
+            run().catch(&ctx).map_err(|e| fault("the photo", e))
+        })
+    }
     pub fn tick(&mut self, dt: f32, input: Input, down: &Down) -> io::Result<Step> {
         // The thumbs first. The walk has no use for the fingers beside the HUD.
         let (hud, _) = self.ui.frame(down)?;

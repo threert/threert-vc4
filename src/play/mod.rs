@@ -99,10 +99,12 @@ struct Setup {
     /// From, to, and pictures a second of a film.
     film: Option<[f32; 3]>,
     out: String,
+    /// A file that says how a still is set up.
+    photo: Option<String>,
     o: Options,
 }
 fn setup(args: &[String]) -> io::Result<Setup> {
-    let mut s = Setup { script: Script::new(""), at: Vec::new(), soft: false, seconds: f32::INFINITY, pace: 2, frames: 2, controls: true, counters: false, film: None, out: "out/walk".into(), o: Options::default() };
+    let mut s = Setup { script: Script::new(""), at: Vec::new(), soft: false, seconds: f32::INFINITY, pace: 2, frames: 2, controls: true, counters: false, film: None, out: "out/walk".into(), photo: None, o: Options::default() };
     for arg in args {
         let (key, value) = arg.split_once('=').unwrap_or((arg, "1"));
         let all: Vec<f32> = value.split(',').filter_map(|v| v.parse().ok()).collect();
@@ -112,6 +114,7 @@ fn setup(args: &[String]) -> io::Result<Setup> {
             "at" => s.at = all,
             "film" => s.film = Some([n, all.get(1).copied().unwrap_or(n + 1.0), all.get(2).copied().unwrap_or(30.0)]),
             "out" => s.out = value.to_string(),
+            "photo" => s.photo = Some(value.to_string()),
             "mirror" => s.o.mirror = n > 0.0,
             "msaa" => s.o.multisample = n > 0.0,
             "turn" => s.o.turn = n,
@@ -147,6 +150,9 @@ fn stills(dir: &str, s: &Setup) -> io::Result<()> {
     };
     let ground = Arc::new(Ground::load(dir)?);
     let mut game = Game::new(dir, ground.clone(), s.controls)?;
+    if let Some(path) = &s.photo {
+        game.photo(&std::fs::read_to_string(path)?)?;
+    }
     let mut world = World::load(dir, &mut heap, ground, STREET, s.o.turn)?;
     let mut frame = Frame::new(&mut heap)?;
     let size = if s.o.turn != 0.0 { [720, 1280] } else { [1280, 720] };
