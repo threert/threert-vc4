@@ -85,21 +85,32 @@ const encode = (c: N): N => c.mul(c.mul(BRIGHT).add(1e-6).inverseSqrt());
 const near = varying(fromEye.xy.mul(number("mapScale")).add(uniform(new THREE.Vector2()).setName("mapCentre")), "near");
 const moving = (): N => texture(map("moving", "linear"), near);
 const beams = colour("beamLight");
+const passing = (light: N, share: number, day: boolean): N => {
+  const fx = moving(), left = light.mul(float(1).sub(fx.x));
+  return day ? left : left.add(beams.mul(fx.y.mul(share)));
+};
 
 /** With t from 0 to 1 for a slope of -reach / 2 to reach / 2, light from the
  *  lamps is x tx + y ty + z. */
 const lampPlane = (reach: number): N => varying(vec3(slant.mul(reach), rise.sub(slant.x.add(slant.y).mul(reach / 2))).mul(lampLight), "lamp");
 
-const masonry = (name: string): Material => {
+/** What the lamps add to `light`. Materials named `.day` are for the hours when
+ *  no lamp is lit, and leave that out, and the beams of the cars. */
+const lampLit = (light: N, day: boolean, lit: () => N): N => (day ? light : light.add(lit()));
+const hours = (name: string, day: boolean) => (day ? `${name}.day` : name);
+
+const masonry = (name: string, day = false): Material => {
   const uv = attr("uv");
   const albedo = texture(map(name), uv).rgb;
   const t = normals(name, uv);
-  // The normal is (1.2 t - 0.6, near 1).
-  const lamp = lampPlane(1.2);
-  const lit = max(lamp.x.mul(t.x).add(lamp.y.mul(t.w)).add(lamp.z), 0);
   // The sky lights upward tilts more than downward ones.
   const open = t.w.mul(0.42).add(0.79);
-  return material({ name, layout: street, color: display(fog(albedo.mul(varying(daylight.mul(2), "daylight").mul(open).add(varying(lampTint.mul(2), "lampTint").mul(lit))))) });
+  const light = lampLit(varying(daylight.mul(2), "daylight").mul(open), day, () => {
+    // The normal is (1.2 t - 0.6, near 1).
+    const lamp = lampPlane(1.2);
+    return varying(lampTint.mul(2), "lampTint").mul(max(lamp.x.mul(t.x).add(lamp.y.mul(t.w)).add(lamp.z), 0));
+  });
+  return material({ name: hours(name, day), layout: street, color: display(fog(albedo.mul(light))) });
 };
 
 /** Railings, doors, glass, lamps: one colour, no maps. */
@@ -116,23 +127,26 @@ const ripples = [colour("rippleX"), colour("rippleY")];
  *  its reflection lower in the image: this is by how much of it, for `lowered`. */
 const raised = varying(max(dot(fromEye, colour("planeNormal")).add(number("planeHeight")), 0).div(dot(fromEye, colour("ahead"))), "raised");
 const lowered = uniform(new THREE.Vector2()).setName("lowered");
-const toEye = varying(normalize(fromEye.negate()), "toEye");
+/** Along the ground's frame to the eye, and one less the share across it. */
+const back = normalize(fromEye.negate());
+const toEye = varying(vec3(back.xy, float(1).sub(back.z)), "toEye");
 /** How much of the mirror image arrives: none from the sides of the slabs, and
  *  none on the bed below near slabs, which stand in its light. */
-const standing = attr("extra").mul(clear).mul(number("mirrorGain"));
+const standing = attr("extra").mul(clear).mul(number("mirrorGain")).mul(number("wet")).mul(0.95 * BRIGHT);
 /** The same stone without any water: what `ground` is while `wet` is zero. */
-const dryGround = (name: string, albedo: N, grain: string, uv: N, shaded = false): Material => {
-  const n = normals(grain, uv).xy;
-  const lamp = lampPlane(1.1);
-  const lit = max(lamp.x.mul(n.x).add(lamp.y.mul(n.y)).add(lamp.z), 0);
-  let light = varying(daylight.mul(2), "daylight").add(varying(lampTint.mul(2), "lampTint").mul(lit));
-  if (shaded) { const fx = moving(); light = light.mul(float(1).sub(fx.x)).add(beams.mul(fx.y)); }
-  return material({ name, layout: street, color: display(fog(albedo.mul(light))) });
+const dryGround = (name: string, albedo: N, grain: string, uv: N, shaded: boolean, day: boolean): Material => {
+  let light = lampLit(varying(daylight.mul(2), "daylight"), day, () => {
+    const n = normals(grain, uv).xy;
+    const lamp = lampPlane(1.1);
+    return varying(lampTint.mul(2), "lampTint").mul(max(lamp.x.mul(n.x).add(lamp.y.mul(n.y)).add(lamp.z), 0));
+  });
+  if (shaded) light = passing(light, 1, day);
+  return material({ name: hours(name, day), layout: street, color: display(fog(albedo.mul(light))) });
 };
-interface Paving { name: string; colour?: N; grain: string; uv: N; far?: boolean; shaded?: boolean }
+interface Paving { name: string; colour?: N; grain: string; uv: N; far?: boolean; shaded?: boolean; day?: boolean }
 /** Wet paving: the stone's own colour, darkened, under a film that mirrors the
  *  street. `mirror` holds the scene seen from below the pavement. */
-const ground = ({ name, colour: albedo, grain: map1, uv, far, shaded }: Paving): Material => {
+const ground = ({ name, colour: albedo, grain: map1, uv, far, shaded = false, day = false }: Paving): Material => {
   const grain = normals(map1, uv);
   const n = grain.xy.mul(2).sub(1);
   const place = varying(positionLocal.xy.mul(number("unit")).add(uniform(new THREE.Vector2()).setName("basinOrigin")).mul(vec2(1 / 160, 1 / 104)), "place");
@@ -143,30 +157,34 @@ const ground = ({ name, colour: albedo, grain: map1, uv, far, shaded }: Paving):
   const wet = number("wet");
   const flood = albedo ? deep.mul(deep).mul(float(3).sub(deep.mul(2))).mul(wet) : float(1);
   const tilt = n.mul(flood.mul(-0.44).add(0.55));
-  const v = varying(vec3(slant, rise).mul(lampLight), "lampVector");
-  let light = varying(daylight, "daylight").add(varying(lampTint, "lampTint").mul(max(dot(v.xy, tilt).add(v.z), 0)));
-  if (shaded) { const fx = moving(); light = light.mul(float(1).sub(fx.x)).add(beams.mul(fx.y.mul(0.5))); }
+  let light = lampLit(varying(daylight, "daylight"), day, () => {
+    const v = varying(vec3(slant, rise).mul(lampLight), "lampVector");
+    return varying(lampTint, "lampTint").mul(max(dot(v.xy, tilt).add(v.z), 0));
+  });
+  if (shaded) light = passing(light, 0.5, day);
   const body = albedo ? albedo.mul(light).mul(flood.mul(-0.86).add(2)) : light.mul(0.5);
   // The mirror image, moved along the screen by the slope of the film.
-  const edge = float(1).sub(toEye.z.add(dot(toEye.xy, tilt))).saturate();
+  const edge = min(toEye.z.sub(dot(toEye.xy, tilt)), 1);
   const image = texture(map("mirror", "linear"), screenUV.add(vec2(dot(ripples[0].xy, tilt), dot(ripples[1].xy, tilt))).add(lowered.mul(raised))).rgb;
-  const radiance = image.mul(image).mul(BRIGHT);
   const e2 = edge.mul(edge);
-  const fresnel = e2.mul(e2).mul(edge).mul(0.95).add(0.035);
+  // Schlick's curve over 0.95, which `standing` has.
+  const fresnel = e2.mul(e2).mul(edge).add(0.035 / 0.95);
   const dry = grain.z.mul(-0.55).add(0.55);
-  const gloss = mix(dry, 1, flood).mul(varying(far ? standing.mul(dot(fromEye, fromEye).mul(0.004).sub(0.4).saturate()) : standing, "standing")).mul(wet);
-  return material({ name, layout: street, color: display(fog(body.add(radiance.mul(fresnel.mul(gloss))))) });
+  const gloss = mix(dry, 1, flood).mul(varying(far ? standing.mul(dot(fromEye, fromEye).mul(0.004).sub(0.4).saturate()) : standing, "standing"));
+  return material({ name: hours(name, day), layout: street, color: display(fog(body.add(image.mul(image).mul(fresnel.mul(gloss))))) });
 };
+const pavings = ["road", "flags", "paving"];
 const metres = varying(positionLocal.xy.mul(number("unit")), "metres");
-const paving = (name: string, shaded = false): Material => ground({ name: shaded ? `${name}.near` : name, colour: texture(map(name), attr("uv")).rgb, grain: name, uv: attr("uv"), shaded });
+const paving = (name: string, shaded: boolean, day: boolean): Material =>
+  ground({ name: shaded ? `${name}.near` : name, colour: texture(map(name), attr("uv")).rgb, grain: name, uv: attr("uv"), shaded, day });
 /** Under the setts, and in place of them from about 15 m on. */
-const bed = ground({ name: "bed", colour: texture(map("bed"), attr("uv")).rgb.mul(0.5), grain: "road", uv: metres.mul(0.696), far: true });
+const bed = (day: boolean): Material => ground({ name: "bed", colour: texture(map("bed"), attr("uv")).rgb.mul(0.5), grain: "road", uv: metres.mul(0.696), far: true, day });
+const water = (day: boolean): Material => ground({ name: "water", grain: "road", uv: metres.mul(0.3), day });
 const picture = (name: string): N => texture(map(name), attr("uv")).rgb;
-const dry = [false, true].flatMap((shaded) => {
+const dry = (shaded: boolean, day: boolean): Material[] => {
   const name = (n: string) => `${n}.dry${shaded ? ".near" : ""}`;
-  return [...["road", "flags", "paving"].map((n) => dryGround(name(n), picture(n), n, attr("uv"), shaded)), dryGround(name("bed"), picture("bed").mul(0.5), "road", metres.mul(0.696), shaded)];
-});
-const water = ground({ name: "water", grain: "road", uv: metres.mul(0.3) });
+  return [...pavings.map((n) => dryGround(name(n), picture(n), n, attr("uv"), shaded, day)), dryGround(name("bed"), picture("bed").mul(0.5), "road", metres.mul(0.696), shaded, day)];
+};
 
 /** The dome. walk/daylight.ts: clouds times a gradient, and the sun's glare. */
 const dome: Layout = { words: 5, attributes: { position: { word: 0, format: "f32", size: 3 }, uv: { word: 3, format: "f32", size: 2 } } };
@@ -179,9 +197,14 @@ const heavens = (name: string, finish: (c: N) => N): Material => {
 };
 
 const stones = ["blocks", "roof", "rubble", "plaster", "stone", "kirk"];
+const both = [false, true];
+const streets = (day: boolean): Material[] => [
+  ...stones.map((name) => masonry(name, day)), ...both.flatMap((shaded) => pavings.map((name) => paving(name, shaded, day))),
+  bed(day), water(day), ...both.flatMap((shaded) => dry(shaded, day)),
+];
 export const materials: Material[] = [
-  plain("plain", display), ...stones.map(masonry), simple("fronts", "fronts", 1, display, flat), simple("fabric", "fabric", 1, display, flat),
-  paving("road"), paving("flags"), paving("paving"), paving("road", true), paving("flags", true), paving("paving", true), bed, water, ...dry, heavens("sky", display),
+  plain("plain", display), ...streets(false), ...streets(true), simple("fronts", "fronts", 1, display, flat), simple("fabric", "fabric", 1, display, flat),
+  heavens("sky", display),
   plain("plain.far", encode), ...stones.map((name) => simple(`${name}.far`, name, 2, encode, flatStone)),
   simple("fronts.far", "fronts", 1, encode, flat), simple("fabric.far", "fabric", 1, encode, flat), heavens("sky.far", encode),
   ...models(display, encode).map(material),

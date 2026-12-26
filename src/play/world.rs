@@ -129,12 +129,10 @@ pub struct World {
     mirror: u32,
     clearance: Clearance,
     before: Option<Vec3>,
-    /// Bundle indices of each street material: on wet ground, on dry ground, the
-    /// two with the light map, and in the mirror.
-    wet: [usize; 14],
-    dry: [usize; 14],
-    wet_near: [usize; 14],
-    dry_near: [usize; 14],
+    /// Bundle indices of each street material: with lights or with none, on
+    /// wet ground or on dry, without the light map or with it.
+    street: [[[[usize; 14]; 2]; 2]; 2],
+    /// In the mirror.
     far: [usize; 14],
     sky: [usize; 2],
 }
@@ -175,15 +173,22 @@ impl World {
         let mirror = heap.alloc((MIRROR[0] * MIRROR[1] * 4) as usize, 4096)?.bus;
         paint.env.texture(&paint.bundle, "mirror", texture::config(Format::Rgba8888, MIRROR, 1, mirror, Sampler { wrap: [1, 1], ..Default::default() }));
         let find = |name: String| paint.bundle.materials.iter().position(|m| m.name == name);
-        let named = |ends: [&str; 2]| NAMES.map(|n| ends.iter().find_map(|end| find(format!("{n}{end}"))).unwrap_or_else(|| find(n.to_string()).unwrap()));
-        let (wet, dry, wet_near) = (named(["", ""]), named([".dry", ""]), named([".near", ""]));
-        let (dry_near, far) = (named([".dry.near", ""]), named([".far", ""]));
+        // A material without a program of its own for a case has a more general one.
+        let named = |ends: &[&str]| NAMES.map(|n| ends.iter().find_map(|end| find(format!("{n}{end}"))).unwrap_or_else(|| find(n.to_string()).unwrap()));
+        let street = [
+            [[named(&[]), named(&[".near"])], [named(&[".dry"]), named(&[".dry.near"])]],
+            [
+                [named(&[".day"]), named(&[".near.day", ".near", ".day"])],
+                [named(&[".dry.day", ".dry", ".day"]), named(&[".dry.near.day", ".dry.near", ".day"])],
+            ],
+        ];
+        let far = named(&[".far"]);
         let sky = ["sky", "sky.far"].map(|n| paint.bundle.material(n));
         let dome = dome(heap)?;
         let field = Field::load(dir)?;
         let city = City::load(dir, heap, memory)?;
         println!("{:.1} MB of GPU memory, {:.1} s to load", heap.used() as f32 / 1e6, start.elapsed().as_secs_f32());
-        Ok(Self { paint, city, field, people, rigid, weather, ground, dome, mirror, clearance: Clearance::default(), before: None, wet, dry, wet_near, dry_near, far, sky })
+        Ok(Self { paint, city, field, people, rigid, weather, ground, dome, mirror, clearance: Clearance::default(), before: None, street, far, sky })
     }
     fn light(&mut self, state: &State, air: &Air, cam: &Camera, o: &Options) {
         let p = &mut self.paint;
@@ -217,16 +222,18 @@ impl World {
             p.set(name, *value);
         }
     }
-    fn street(&mut self, pass: &mut Pass, arena: &mut Arena, scene: &Scene, cam: &Camera, mirror: bool, wet: bool, puddles: bool, near: bool) -> io::Result<()> {
-        let tables = if mirror { [self.far; 2] } else if wet { [self.wet, self.wet_near] } else { [self.dry, self.dry_near] };
+    fn street(&mut self, pass: &mut Pass, arena: &mut Arena, scene: &Scene, cam: &Camera, mirror: bool, wet: bool, puddles: bool, near: bool, lamps: bool) -> io::Result<()> {
+        // With nothing of the light map on them, with shade, and with beams.
+        let [open, shade] = self.street[!lamps as usize][!wet as usize];
+        let tables = if mirror { [self.far; 3] } else { [open, shade, self.street[0][!wet as usize][1]] };
         // One stream of fragment uniforms for each material.
-        let mut streams = [[0u32; 14]; 2];
+        let mut streams = [[0u32; 14]; 3];
         let mut chosen = Vec::new();
         scene.choose(cam, mirror, puddles, &mut chosen);
         pass.config(gpu::OPAQUE | gpu::FRONT | gpu::BACK);
         for &(_, n) in &chosen {
             let d = scene.draw(mirror, n);
-            let close = (near && !mirror && d.material >= WET && tables[0][d.material] != tables[1][d.material] && self.weather.touches(d.center, d.half)) as usize;
+            let close = if near && !mirror && d.material >= WET && open[d.material] != shade[d.material] { self.weather.touches(d.center, d.half) } else { 0 };
             let material = &self.paint.bundle.materials[tables[close][d.material]];
             let stream = &mut streams[close][d.material];
             if *stream == 0 {
@@ -306,7 +313,7 @@ impl World {
             let height = if o.turn != 0.0 { MIRROR[0] } else { MIRROR[1] } as f32 * o.detail;
             self.people.draw(&mut pass, &mut frame.arena, &mut self.paint, &self.rigid, &cam, &air, height, true)?;
             self.rigid.draw(&mut pass, &mut frame.arena, &mut self.paint, &cam, &air, height, true, false, beams)?;
-            self.street(&mut pass, &mut frame.arena, &scene, &cam, true, true, false, false)?;
+            self.street(&mut pass, &mut frame.arena, &scene, &cam, true, true, false, false, false)?;
             self.heavens(&mut pass, &mut frame.arena, &cam, true)?;
             mirrored = pass.triangles;
             lists.push(pass.finish(map, &mut frame.arena, &frame.tiles[1], 0xff00_0000)?);
@@ -319,11 +326,11 @@ impl World {
         let mut parts = [pass.triangles; 3];
         self.rigid.draw(&mut pass, arena, &mut self.paint, &cam, &air, height, false, false, beams)?;
         parts[1] = pass.triangles - parts[0];
-        self.street(&mut pass, arena, &scene, &cam, false, wet, state.wet() >= 0.5, near)?;
+        self.street(&mut pass, arena, &scene, &cam, false, wet, state.wet() >= 0.5, near, air.lamps != [0.0; 2])?;
         parts[2] = pass.triangles - parts[1] - parts[0];
         self.heavens(&mut pass, arena, &cam, false)?;
         self.rigid.draw(&mut pass, arena, &mut self.paint, &cam, &air, height, false, true, beams)?;
-        self.weather.sky(&mut pass, arena, &mut self.paint, &cam, &self.field, &air, &self.rigid, state.rain(), state.seconds(), beams)?;
+        self.weather.sky(&mut pass, arena, &mut self.paint, &cam, &self.field, &air, &self.rigid, state.rain(), state.seconds(), beams, o.detail)?;
         if let Some(pad) = pad {
             pad.draw(&mut pass, arena, &mut self.paint, state, o.turn, dt)?;
         }

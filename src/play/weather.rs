@@ -27,7 +27,7 @@ pub struct Weather {
     pub map: u32,
     center: [f32; 2],
     /// Circles in which the light map has something.
-    marks: Vec<([f32; 2], f32)>,
+    marks: Vec<([f32; 2], f32, bool)>,
     patches: Vec<Corner>,
     drops: Vec<[f32; 4]>,
     patch: usize,
@@ -61,7 +61,7 @@ impl Weather {
         let k = K * long;
         let across = K * wide;
         Corner::quad(&mut self.patches, [x, y, 0.0], [k * c, -k * s, 0.0], [across * s, across * c, 0.0], [byte(shade), byte(light), 0, byte(cover)]);
-        self.marks.push(([at[0], at[1]], long.max(wide)));
+        self.marks.push(([at[0], at[1]], long.max(wide), light > 0.0));
     }
     /// Prepares the light map for this camera; false when nothing is on it.
     pub fn prepare(&mut self, cam: &Camera, people: &People, cars: &Rigid, beams: bool, paint: &mut Paint) -> bool {
@@ -87,7 +87,7 @@ impl Weather {
                 self.mark(b.at, b.yaw, [0.6 + 0.46 * k, 0.6 + 0.48 * k], [185.0, 0.0, 46.0 * fade * k]);
             }
             // The silhouette is longer than the body is wide.
-            self.marks.push(([b.at[0], b.at[1]], 4.0));
+            self.marks.push(([b.at[0], b.at[1]], 4.0, false));
         }
         for (at, yaw) in cars.places() {
             let [x, y] = self.spot(at);
@@ -108,7 +108,7 @@ impl Weather {
             }
         }
         let half = SIDE * 0.5;
-        self.marks.retain(|([x, y], r)| (x - self.center[0]).abs() < half + r && (y - self.center[1]).abs() < half + r);
+        self.marks.retain(|([x, y], r, _)| (x - self.center[0]).abs() < half + r && (y - self.center[1]).abs() < half + r);
         !self.marks.is_empty()
     }
     /// Marks weaken towards the edge of the map.
@@ -116,9 +116,10 @@ impl Weather {
         let [x, y] = self.spot(at);
         1.0 - ramp(x.abs().max(y.abs()), 0.74, 1.06)
     }
-    /// Whether something of the light map falls into a box.
-    pub fn touches(&self, center: Vec3, half: Vec3) -> bool {
-        self.marks.iter().any(|([x, y], r)| (x - center[0]).abs() < half[0] + r && (y - center[1]).abs() < half[1] + r)
+    /// What of the light map falls into a box: 0 nothing, 1 shade, 2 beams too.
+    pub fn touches(&self, center: Vec3, half: Vec3) -> usize {
+        let inside = self.marks.iter().filter(|([x, y], r, _)| (x - center[0]).abs() < half[0] + r && (y - center[1]).abs() < half[1] + r);
+        inside.map(|(_, _, lit)| 1 + *lit as usize).max().unwrap_or(0)
     }
     pub fn ground(&self, pass: &mut Pass, arena: &mut Arena, paint: &mut Paint, people: &People) -> io::Result<()> {
         pass.config(gpu::ALWAYS | gpu::FRONT | gpu::BACK);
@@ -132,11 +133,11 @@ impl Weather {
     }
     /// Rain and glows, over everything else. `seconds` moves the drops.
     #[allow(clippy::too_many_arguments)]
-    pub fn sky(&self, pass: &mut Pass, arena: &mut Arena, paint: &mut Paint, cam: &Camera, field: &Field, air: &Air, cars: &Rigid, rain: f32, seconds: f32, beams: bool) -> io::Result<()> {
+    pub fn sky(&self, pass: &mut Pass, arena: &mut Arena, paint: &mut Paint, cam: &Camera, field: &Field, air: &Air, cars: &Rigid, rain: f32, seconds: f32, beams: bool, detail: f32) -> io::Result<()> {
         paint.slots.clip.put(&mut paint.env, cam.place([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]));
         pass.config(gpu::LESS_EQUAL | gpu::EARLY_Z | gpu::FRONT | gpu::BACK);
         if rain > 0.002 {
-            self.drops(pass, arena, paint, cam, field, air, rain, seconds)?;
+            self.drops(pass, arena, paint, cam, field, air, rain * detail, seconds)?;
         }
         let mut glows = Vec::new();
         let [x, y, forward] = cam.axes;
