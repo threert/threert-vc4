@@ -12,7 +12,7 @@ Three.js on VideoCore IV without OpenGL ES. `compiler/` turns **TSL node graphs 
 | `src/soft.rs` | the V3D block in software: the same control lists and QPU programs on a computer without one |
 | `src/mem.rs` | the GPU's memory, from the firmware's heap or from Linux's CMA region |
 | `src/play/`, `scenes/edinburgh/`, `sight/` | EdinburghRT's walk "After the Rain" with its two cars |
-| `src/ui/`, `pocket.host.json` | a HUD of components over a scene, laid out by PocketJS: `ui.components` of ThreeRT's host contract |
+| `src/ui/`, `pocket.host.json` | an app's own HUD of components over its scene, laid out by PocketJS: `ui.components` of ThreeRT's host contract |
 | `src/three/` | ordinary three.js scenes and an app's own node materials: ThreeRT's console bridge (`console/vc4` in ThreeRT) |
 
 ```bash
@@ -41,7 +41,7 @@ What limits this chip: a pixel waits for SDRAM more often than for arithmetic, s
 
 EdinburghRT's own `play.ts` runs in QuickJS: the traveller, the camera, pedestrians, both cars, the clock, the weather and the tour. The runtime draws what it says.
 
-**The HUD is a tree of components in the same script** (`scenes/edinburgh/app/main.tsx`). The game says which controls it has; ThreeRT's `packages/hud` has their places and what a finger does on them, and draws the same data as HTML elsewhere. PocketJS lays the tree out at 640×360 with two pixels to a logical one; `src/ui` makes triangles of its draw list over one atlas of 1024×512 texels, sends the 4 KB tiles of it that changed, and draws them last in the view's pass. A tick with the HUD takes 0.8 ms longer than one without (6.1 and 5.3 ms, medians).
+**The HUD is EdinburghRT's too** (`walk/hud.tsx`): sticks, buttons and the name of the stop, as components of PocketJS. `scenes/edinburgh/game.ts` compiles it with ThreeRT's `cli/src/hud.ts` into `hud.js`, a script in the realm of `walk.js` that shares the game's modules with it. PocketJS lays the tree out at 640×360 with two pixels to a logical one; `src/ui` makes triangles of its draw list over one atlas of 1024×512 texels, sends the 4 KB tiles of it that changed, and draws them last in the view's pass. **What the HUD painted takes a finger until it lifts**, and the scene gets the others: PocketJS's `hitTest` says which. This program knows no stick and no button.
 
 The survey of the street has 4.3 million triangles, of which 2.5 million can be seen from where a camera can go. **What shows is decided on the build machine**: for every cell of 2 × 2 m, `sight` draws the street around 16 eyes on the host's GPU, picks a level of detail for each piece so that no picture shows more than 26,000 triangles of the street, and keeps the list of triangles that cover a pixel. The device reads the lists of the cells around the camera and draws them; it does no visibility tests of its own. Paving nearer than 7 m has one level in every cell, and two more up to 16 m: a camera that turns around a person crosses 12 to 20 cells, and each stone that changes its level at a crossing jumps. Slabs begin at their finest level, because the next one closes the joints between them; setts begin at their third, which is still one piece for each stone. The first levels take their light from the top of the same stone in the full survey. Wet ground has a list of its own for the mirror image.
 

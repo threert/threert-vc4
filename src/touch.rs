@@ -45,6 +45,11 @@ struct Finger {
     id: Option<u32>,
     /// In 0..1 of the panel.
     at: [f32; 2],
+    /// It came down since the last frame, there. It is there for one frame, however
+    /// far it has moved on: that decides what it came down on.
+    began: Option<[f32; 2]>,
+    /// The kernel has not said yet where.
+    new: bool,
     /// It has lifted, but nobody has seen it yet: a tap shorter than a frame.
     lifted: bool,
 }
@@ -75,12 +80,13 @@ impl Fingers {
         // The panel's right edge is the picture's top when `turn` is 1.
         let turn = self.turn;
         let place = |[x, y]: [f32; 2]| if turn > 0.0 { [y, 1.0 - x] } else if turn < 0.0 { [1.0 - y, x] } else { [x, y] };
-        self.slots.iter().filter_map(|s| Some((s.id?, place(s.at)))).collect()
+        self.slots.iter().filter_map(|s| Some((s.id?, place(s.began.unwrap_or(s.at))))).collect()
     }
     /// Takes in what the kernel has reported since the last call.
     pub fn update(&mut self) {
         let before = self.slots.map(|s| s.id);
         for slot in &mut self.slots {
+            slot.began = None;
             if std::mem::take(&mut slot.lifted) {
                 slot.id = None;
             }
@@ -90,12 +96,20 @@ impl Fingers {
             let [kind, code] = [16, 18].map(|n| u16::from_le_bytes([event[n], event[n + 1]]));
             let value = i32::from_le_bytes(event[20..].try_into().unwrap());
             if kind != 3 {
+                // The end of a report: all that it says about a finger is there.
+                if (kind, code) == (0, 0) {
+                    for slot in &mut self.slots {
+                        if std::mem::take(&mut slot.new) {
+                            slot.began = Some(slot.at);
+                        }
+                    }
+                }
                 continue;
             }
             let (seen, slot) = (before[self.slot.min(9)], &mut self.slots[self.slot.min(9)]);
             match code as u32 {
                 0x2f => self.slot = value.max(0) as usize,
-                0x39 if value >= 0 => (slot.id, slot.lifted) = (Some(value as u32), false),
+                0x39 if value >= 0 => (slot.id, slot.lifted, slot.new) = (Some(value as u32), false, true),
                 0x39 if slot.id == seen => slot.id = None,
                 0x39 => slot.lifted = true,
                 ABS_MT_POSITION_X => slot.at[0] = value as f32 / self.most[0],

@@ -27,7 +27,8 @@ pub struct Shared {
 /// What the app's script runs in.
 enum Realm {
     Bare(Context),
-    /// PocketJS's, for an app with a HUD of components.
+    /// PocketJS's, for an app with a HUD of components. The HUD shares its modules
+    /// with the app's, so both run in one realm.
     Hud(RefCell<Ui>),
 }
 impl Realm {
@@ -56,13 +57,13 @@ pub fn floats<'a>(array: &'a TypedArray<'_, f32>) -> &'a [f32] {
 }
 
 impl Guest {
-    /// Runs `<dir>/main.js`, with a HUD if the build left the fonts and styles of
-    /// one in `<dir>/main.pak`; `asset(name)` reads `<dir>/assets/<name>`.
+    /// Runs `<dir>/main.js`, and the HUD of the app if the build left one in
+    /// `<dir>/hud.js` and `hud.pak`; `asset(name)` reads `<dir>/assets/<name>`.
     /// With `keep`, `__keep(name, bytes)` writes one.
     pub fn new(dir: &str, keep: bool) -> io::Result<Self> {
-        let source = std::fs::read_to_string(format!("{dir}/main.js"))?;
-        let pak = std::fs::read(format!("{dir}/main.pak")).ok();
-        let realm = match pak {
+        let mut source = std::fs::read_to_string(format!("{dir}/main.js"))?;
+        let hud = std::fs::read_to_string(format!("{dir}/hud.js")).and_then(|script| Ok((script, std::fs::read(format!("{dir}/hud.pak"))?))).ok();
+        let realm = match hud {
             Some(_) => Realm::Hud(RefCell::new(Ui::new(SCREEN)?)),
             None => {
                 let runtime = Runtime::new().map_err(|e| fault("QuickJS", e))?;
@@ -76,23 +77,28 @@ impl Guest {
                 qjs::JS_SetMaxStackSize(runtime, 2 << 20);
                 qjs::JS_SetGCThreshold(runtime, 24 << 20);
             }
-            globals(&ctx, dir, keep, pak.is_some(), &shared).catch(&ctx).map_err(|e| fault("the bridge", e))
+            globals(&ctx, dir, keep, hud.is_some(), &shared).catch(&ctx).map_err(|e| fault("the bridge", e))
         })?;
-        match (&realm, pak) {
-            (Realm::Hud(ui), Some(pak)) => ui.borrow_mut().boot("main", &source, &pak)?,
+        match (&realm, hud) {
+            (Realm::Hud(ui), Some((script, pak))) => {
+                // The app first: its HUD shows what is there.
+                source.push('\n');
+                source.push_str(&script);
+                ui.borrow_mut().boot("main", &source, &pak)?;
+            }
             _ => realm.with(|ctx| ctx.eval::<Value, _>(source).catch(&ctx).map(|_| ()).map_err(|e| fault("main.js", e)))?,
         }
         Ok(Self { shared, realm })
     }
     /// A frame of the HUD, then the app's `__v3d3d.frame(seconds, touches)`: x and y of
-    /// each finger that is down, in 0..1 of the picture. Returns the HUD if it
-    /// looks different.
+    /// each finger that the HUD left, in 0..1 of the picture. Returns the HUD if
+    /// it looks different.
     pub fn frame(&self, seconds: f32, down: &[(u32, [f32; 2])]) -> io::Result<Option<Change>> {
-        let hud = match &self.realm {
+        let (hud, rest) = match &self.realm {
             Realm::Hud(ui) => ui.borrow_mut().frame(down)?,
-            Realm::Bare(..) => None,
+            Realm::Bare(..) => (None, down.to_vec()),
         };
-        let touches: Vec<f32> = down.iter().flat_map(|(_, at)| *at).collect();
+        let touches: Vec<f32> = rest.iter().flat_map(|(_, at)| *at).collect();
         self.realm.with(|ctx| {
             let run = || -> rquickjs::Result<()> {
                 let bridge: Object = ctx.globals().get("__v3d3d")?;
@@ -319,7 +325,7 @@ mod tests {
     #[test]
     fn a_tap_on_a_button_shows_the_next_scene() {
         let dir = std::env::var("THREERT_APP").unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/../ThreeRT/out/console-vc4").into());
-        if !std::fs::exists(format!("{dir}/main.pak")).unwrap_or(false) {
+        if !std::fs::exists(format!("{dir}/hud.pak")).unwrap_or(false) {
             println!("no showcase with a HUD in {dir}: skipped");
             return;
         }
@@ -337,5 +343,21 @@ mod tests {
         // Beside the buttons nothing happens.
         run(2, &[(4, [0.9, 0.5])]);
         assert_eq!(run(5, &[]).1, second);
+        // The second button stops the turning, so that only a finger moves the camera.
+        run(2, &[(5, [0.43, 0.88])]);
+        run(2, &[]);
+        let camera = || guest.shared.borrow().scene.frame.camera.clone();
+        let still = camera();
+        run(3, &[]);
+        assert_eq!(camera(), still);
+        // A finger that came down on a button is the HUD's wherever it goes, and the
+        // scene has one that came down beside them, also over a button.
+        for (id, places, turns) in [(6, [[0.43, 0.88], [0.5, 0.5], [0.8, 0.4]], false), (7, [[0.8, 0.5], [0.6, 0.6], [0.43, 0.88]], true)] {
+            for at in places {
+                run(1, &[(id, at)]);
+            }
+            run(2, &[]);
+            assert_eq!(camera() != still, turns, "{id}");
+        }
     }
 }

@@ -1,7 +1,8 @@
 //! A HUD of components over a scene: `ui.components` of ThreeRT. A script makes
-//! the tree with PocketJS, which lays it out, gives it the fingers on the panel
-//! and leaves a draw list; `sheet` makes triangles of that list, and `Overlay`
-//! draws them last in the scene's own frame.
+//! the tree with PocketJS, which lays it out and leaves a draw list; `sheet` makes
+//! triangles of that list, and `Overlay` draws them last in the scene's own frame.
+//! The fingers are divided: **what the HUD painted takes a finger, for as long as
+//! it is down, and the scene gets all the others.**
 mod sheet;
 
 use crate::{
@@ -13,6 +14,7 @@ use crate::{
 use pocket_drivers::{Contact, DeviceTarget, DisplayDescriptor, DisplayError, DisplayOutput, DisplayRole, InputFrameBuilder, PixelFormat, Rect, Target, TargetOwnership, VsyncSource};
 use pocket_mod::Guest;
 use pocket_ui_surface::{embedded_profile, ProgramConfig, UiProgram};
+use rquickjs::{CatchResultExt, Function, Object};
 pub use sheet::Change;
 use sheet::{Corner, Shared, Sheet, SIZE};
 use std::{cell::RefCell, io, rc::Rc, sync::Once};
@@ -78,12 +80,18 @@ impl DisplayOutput for Frame {
     }
 }
 
+/// Fingers that are down: the number each has until it lifts, and where, in 0..1
+/// of the picture.
+pub type Down = Vec<(u32, [f32; 2])>;
+
 /// A script with a HUD, on the thread that made it.
 pub struct Ui {
     program: UiProgram,
     guest: Rc<Guest>,
     sheet: Rc<RefCell<Sheet>>,
     screen: Screen,
+    /// The fingers that were down in the last frame, and whether they are the HUD's.
+    fingers: Vec<(u32, bool)>,
 }
 impl Ui {
     pub fn new(screen: Screen) -> io::Result<Self> {
@@ -94,7 +102,7 @@ impl Ui {
             let sheet = Rc::new(RefCell::new(Sheet::new()));
             let renderer = program.add_renderer(Shared(sheet.clone()))?;
             program.add_display(Frame(screen.logical.map(|n| n * screen.density)), renderer)?;
-            Ok(Self { program, guest: Rc::new(Guest::new()?), sheet, screen })
+            Ok(Self { program, guest: Rc::new(Guest::new()?), sheet, screen, fingers: Vec::new() })
         };
         make().map_err(|e| fault("PocketJS", e))
     }
@@ -106,15 +114,35 @@ impl Ui {
     pub fn boot(&mut self, name: &str, source: &str, pak: &[u8]) -> io::Result<()> {
         self.program.boot(self.guest.clone(), name, source, pak).map_err(|e| fault(name, e))
     }
-    /// One frame of the script with the fingers that are down, in 0..1 of the
-    /// picture. Returns the HUD if it is another one than before.
-    pub fn frame(&mut self, fingers: &[(u32, [f32; 2])]) -> io::Result<Option<Change>> {
-        let mut input = InputFrameBuilder::new();
+    /// Whether the HUD has painted something at this place.
+    fn paints(&self, [x, y]: [f32; 2]) -> io::Result<bool> {
+        self.guest.with(|ctx| {
+            let run = || -> rquickjs::Result<i32> { ctx.globals().get::<_, Object>("ui")?.get::<_, Function>("hitTest")?.call((x, y)) };
+            run().catch(&ctx).map(|node| node != 0).map_err(|e| fault("ui.hitTest", e))
+        })
+    }
+    /// One frame of the HUD. Returns its picture if that is another one than
+    /// before, and the fingers that are not the HUD's.
+    pub fn frame(&mut self, down: &[(u32, [f32; 2])]) -> io::Result<(Option<Change>, Down)> {
         let [w, h] = self.screen.logical.map(|n| n as f32);
-        input.contacts = fingers.iter().map(|&(id, [x, y])| Contact { surface: 0, id, x: x * w, y: y * h, cancelled: false }).collect();
+        let (mut input, mut rest, mut fingers) = (InputFrameBuilder::new(), Down::new(), Vec::new());
+        for &(id, [x, y]) in down {
+            let at = [x * w, y * h];
+            let ours = match self.fingers.iter().find(|f| f.0 == id) {
+                Some(&(_, ours)) => ours,
+                None => self.paints(at)?,
+            };
+            fingers.push((id, ours));
+            if ours {
+                input.contacts.push(Contact { surface: 0, id, x: at[0], y: at[1], cancelled: false });
+            } else {
+                rest.push((id, [x, y]));
+            }
+        }
+        self.fingers = fingers;
         self.program.set_input(input);
-        self.program.advance().and_then(|()| self.program.present()).map_err(|e| fault("a frame of the script", e))?;
-        Ok(self.sheet.borrow_mut().change())
+        self.program.advance().and_then(|()| self.program.present()).map_err(|e| fault("a frame of the HUD", e))?;
+        Ok((self.sheet.borrow_mut().change(), rest))
     }
 }
 

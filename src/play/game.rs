@@ -1,10 +1,10 @@
-//! EdinburghRT's own game under its HUD, `out/edinburgh/walk.js`, in QuickJS on
-//! a thread of its own: the traveller, the cars, the crowd, the camera and the
-//! weather, and the controls (`scenes/edinburgh/app/main.tsx`).
+//! EdinburghRT's own game, `out/edinburgh/walk.js`, and its HUD, `hud.js`, in
+//! QuickJS on a thread of their own: the traveller, the cars, the crowd, the
+//! camera and the weather, and the controls (`walk/hud.tsx` of EdinburghRT).
 use super::ground::Ground;
 use crate::{
     three::js::floats,
-    ui::{Change, Ui, SCREEN},
+    ui::{Change, Down, Ui, SCREEN},
 };
 use rquickjs::{CatchResultExt, Function, Object, TypedArray};
 use std::{
@@ -132,8 +132,6 @@ pub struct Input {
     /// Starts over at this stop, counted from 1.
     pub jump: u32,
 }
-/// The fingers that are down, in 0..1 of the picture.
-pub type Down = Vec<(u32, [f32; 2])>;
 
 /// What a tick leaves.
 pub struct Step {
@@ -146,8 +144,6 @@ pub struct Step {
 pub struct Game {
     ui: Ui,
     state: Rc<RefCell<State>>,
-    /// What `host.input` returns, as app/main.tsx takes it apart.
-    input: Rc<Cell<[f32; 7]>>,
     leave: Rc<Cell<bool>>,
 }
 fn fault(what: &str, error: impl std::fmt::Display) -> io::Error {
@@ -156,9 +152,12 @@ fn fault(what: &str, error: impl std::fmt::Display) -> io::Error {
 impl Game {
     /// Without `controls` nothing lies over the picture.
     pub fn new(dir: &str, ground: Arc<Ground>, controls: bool) -> io::Result<Self> {
-        let (source, pak) = (std::fs::read_to_string(format!("{dir}/walk.js"))?, std::fs::read(format!("{dir}/walk.pak"))?);
+        let [walk, hud] = ["walk.js", "hud.js"].map(|name| std::fs::read_to_string(format!("{dir}/{name}")));
+        // Without the HUD's script nothing else would be there to call each frame.
+        let source = walk? + "\n" + &if controls { hud? } else { "globalThis.frame = () => {};".into() };
+        let pak = std::fs::read(format!("{dir}/hud.pak"))?;
         let mut ui = Ui::new(SCREEN)?;
-        let (state, input, leave) = (Rc::new(RefCell::new(State::default())), Rc::new(Cell::new([0.0; 7])), Rc::new(Cell::new(false)));
+        let (state, leave) = (Rc::new(RefCell::new(State::default())), Rc::new(Cell::new(false)));
         ui.guest().with(|ctx| {
             let run = || -> rquickjs::Result<()> {
                 let host = Object::new(ctx.clone())?;
@@ -174,22 +173,23 @@ impl Game {
                         to.light.copy_from_slice(floats(&light));
                     })?,
                 )?;
-                let from = input.clone();
-                host.set("input", Function::new(ctx.clone(), move || from.get().to_vec())?)?;
                 let to = leave.clone();
                 host.set("leave", Function::new(ctx.clone(), move || to.set(true))?)?;
-                host.set("controls", controls)?;
                 ctx.globals().set("host", host)
             };
             run().catch(&ctx).map_err(|e| fault("the walk's host", e))
         })?;
         ui.boot("walk", &source, &pak)?;
-        Ok(Self { ui, state, input, leave })
+        Ok(Self { ui, state, leave })
     }
     pub fn tick(&mut self, dt: f32, input: Input, down: &Down) -> io::Result<Step> {
+        // The thumbs first. The walk has no use for the fingers beside the HUD.
+        let (hud, _) = self.ui.frame(down)?;
         let [lx, ly, rx, ry] = input.sticks;
-        self.input.set([dt, input.buttons as f32, lx, ly, rx, ry, input.jump as f32]);
-        let hud = self.ui.frame(down)?;
+        self.ui.guest().with(|ctx| {
+            let run = || -> rquickjs::Result<()> { ctx.globals().get::<_, Function>("tick")?.call((dt, input.buttons, lx, ly, rx, ry, input.jump)) };
+            run().catch(&ctx).map_err(|e| fault("the walk", e))
+        })?;
         Ok(Step { state: self.state.borrow().clone(), hud, leave: self.leave.get() })
     }
 }
@@ -316,7 +316,7 @@ mod tests {
             last.unwrap()
         };
         let still = frames(20, &[]).state;
-        // The middles of the sticks: ThreeRT's packages/hud/src/layout.ts.
+        // The middles of the sticks: walk/hud.tsx.
         let (left, right) = ([75.0 / 640.0, 270.0 / 360.0], [1.0 - 75.0 / 640.0, 270.0 / 360.0]);
         let up = [left[0], left[1] - 0.1];
         let walked = frames(30, &[(7, up)]).state;

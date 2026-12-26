@@ -18,7 +18,8 @@ use crate::{
     mem::Heap,
     soft::{Soft, Work},
 };
-use game::{button, Down, Game, Input, State};
+use crate::ui::Down;
+use game::{button, Game, Input, State};
 use ground::Ground;
 use std::{io, sync::Arc, time::Instant};
 use world::{Frame, Options, World};

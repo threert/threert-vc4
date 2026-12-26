@@ -1,18 +1,21 @@
-// EdinburghRT's own game code as one module, out/edinburgh/game.js: walk/play.ts
-// and the modules behind it, through the entry its Vita build uses, the light of
-// walk/daylight.ts and the controls of walk/controls.ts. Then app/main.tsx, which
-// is that game and its HUD, as walk.js and walk.pak for vc4rt.
+// EdinburghRT's own game for vc4rt, as two scripts of one realm in out/edinburgh:
+//   walk.js   walk/play.ts and the modules behind it, through the entry its Vita
+//             build uses, and the light of walk/daylight.ts
+//   hud.js    walk/hud.tsx, its HUD, with the letters and styles in hud.pak
 //   bun scenes/edinburgh/game.ts <EdinburghRT checkout>
-// THREERT is a checkout of ThreeRT, beside this repository by default: the HUD is
-// its packages/hud.
+// THREERT is a checkout of ThreeRT with its packages installed, beside this
+// repository by default: its cli/src/hud.ts compiles a HUD, here as for every host.
 //
-// The host gives `host.elevation(x, y)`, `host.inside(x, y, r)` and
-// `host.emit(state, light)`; the module gives `tick(dt, buttons, lx, ly, rx, ry,
-// jump)`, whose arguments vita/aot/game.ts reads, the game itself and its controls.
+// The host gives `host.elevation(x, y)`, `host.inside(x, y, r)`, `host.leave()` and
+// `host.emit(state, light)`, and calls `tick(dt, buttons, lx, ly, rx, ry, jump)`,
+// whose arguments vita/aot/game.ts reads. A stick that is 0 is the thumb's.
+import { copyFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { compile } from "../../tools/app.ts";
 
-const root = resolve(process.argv[2]!), HERE = resolve(import.meta.dir, "../..");
+const root = resolve(process.argv[2]!), HERE = resolve(import.meta.dir, "../.."), OUT = join(HERE, "out/edinburgh");
+const THREERT = resolve(process.env.THREERT ?? join(HERE, "../ThreeRT"));
+if (!existsSync(join(THREERT, "cli/src/hud.ts"))) throw new Error(`${THREERT} has no cli/src/hud.ts: THREERT names a checkout of ThreeRT`);
+const { compileHud, shareSource } = await import(join(THREERT, "cli/src/hud.ts"));
 
 // The sky over a white floor: the cloud picture over the upper half, times a
 // gradient that is linear in its two colours. So two colours hold the integral.
@@ -37,10 +40,10 @@ const entry = `
 import * as T from "three/webgpu";
 import { seasons, site } from ${JSON.stringify(`${root}/walk/daylight.ts`)};
 import { game as walk } from ${JSON.stringify(`${root}/vita/aot/game.ts`)};
-import { walkControls } from ${JSON.stringify(`${root}/walk/controls.ts`)};
+import { session } from ${JSON.stringify(`${root}/walk/session.ts`)};
 import { host, game } from "edinburgh:host";
-export { walk };
-export const { touch } = walkControls(walk);
+session.walk = walk;
+session.leave = host.leave;
 const OVERHEAD = ${JSON.stringify(overhead)}, AROUND = ${JSON.stringify(around)};
 const scene = { userData: {} }, sun = { color: new T.Color(), position: new T.Vector3(), intensity: 0, userData: { angularDiameter: 0.53 } };
 const atmosphere = seasons(site.latitude, site.declination, site.heading)(scene, sun);
@@ -62,8 +65,9 @@ function sky(s) {
   light[15] = scene.fog.density;
   for (let n = 0; n < 3; n++) light[16 + n] = light[n] * OVERHEAD[n] + light[3 + n] * AROUND[n];
 }
-export const tick = (...input) => {
-  game.tick(...input);
+globalThis.tick = (dt, buttons, lx, ly, rx, ry, jump) => {
+  const { move, look } = session;
+  game.tick(dt, buttons, lx || move.x, ly || move.y, rx || look.x, ry || look.y, jump);
   sky(game.state);
   host.emit(game.state, light);
 };
@@ -95,22 +99,26 @@ async function shown(path: string, before: string, more: string): Promise<string
   if (!text.includes(before)) throw new Error(`${path} is not what it was`);
   return text.replace(before, more + before);
 }
+// A file, so that the HUD's compiler sees what the game is made of.
+const file = join(OUT, "entry.js");
+await Bun.write(file, entry);
+const hud = await compileHud({ game: file, hud: join(root, "walk/hud.tsx"), host: join(HERE, "pocket.host.json"), packages: THREERT, work: join(THREERT, "out/hud/edinburgh-vc4") });
 const made = await Bun.build({
-  entrypoints: ["edinburgh:entry"],
-  format: "esm",
+  entrypoints: [file],
+  format: "iife",
   target: "browser",
   minify: { syntax: true, whitespace: true, identifiers: false },
   plugins: [{
     name: "edinburgh",
     setup(build) {
       const modules: Record<string, string> = {
-        "edinburgh:entry": entry, "three/webgpu": three, "three/tsl": tsl,
+        "three/webgpu": three, "three/tsl": tsl,
         "edinburgh:host": "export const host = globalThis.host; export const game = { tick: null, state: null }; export const vita = { elevation: host.elevation, inside: host.inside, register(f) { game.tick = f; }, emit(s) { game.state = s; } };",
       };
       build.onResolve({ filter: /^(edinburgh:|three\/(webgpu|tsl)$)/ }, ({ path }) => ({ path, namespace: "made" }));
       build.onResolve({ filter: /\/wasi\.ts$/ }, () => ({ path: "edinburgh:host", namespace: "made" }));
       build.onLoad({ filter: /.*/, namespace: "made" }, ({ path }) => ({ loader: "js", contents: modules[path]!, resolveDir: root }));
-      build.onLoad({ filter: /\/walk\/play\.ts$/ }, async ({ path }) => ({ loader: "ts", contents: await shown(path, "get touring()", "get stage() { return stage },\n    ") }));
+      build.onLoad({ filter: /\/edinburgh\/entry\.js$/ }, () => ({ loader: "js", contents: shareSource(hud.shared) + entry }));
       build.onLoad({ filter: /\/vita\/aot\/game\.ts$/ }, async ({ path }) => ({ loader: "ts", contents: await shown(path, "vita.register(tick)", "export { game }\n") }));
       build.onLoad({ filter: /\/walk\/scene\.ts$/ }, async ({ path }) => ({ loader: "ts", contents: await part(path, /^export const origin = \[.*?\]/m) }));
       // The driving model needs each car's dimensions, not its mesh.
@@ -119,13 +127,8 @@ const made = await Bun.build({
   }],
 });
 if (!made.success) throw new AggregateError(made.logs, "the game does not build");
-const OUT = join(HERE, "out/edinburgh"), text = await made.outputs[0]!.text();
-await Bun.write(join(OUT, "game.js"), text);
-await Bun.write(join(OUT, "game.d.ts"), `import type { Hud } from "@threert/hud";
-export function tick(dt: number, buttons: number, lx: number, ly: number, rx: number, ry: number, jump: number): void;
-export const walk: { tap(code: string): void; readonly touring: boolean; readonly stage: number; sky: { state: { headlights: boolean } } };
-export const touch: Pick<Hud, "left" | "right" | "bottom"> & Required<Pick<Hud, "top">>;
-`);
-
-await compile(join(import.meta.dir, "app/pocket.host.config.ts"), "walk", OUT);
-console.log(`out/edinburgh/walk.js: ${(Bun.file(join(OUT, "walk.js")).size / 1024).toFixed(0)} KB, of which the game ${(text.length / 1024).toFixed(0)} KB`);
+const text = await made.outputs[0]!.text();
+await Bun.write(join(OUT, "walk.js"), text);
+copyFileSync(hud.script, join(OUT, "hud.js"));
+copyFileSync(hud.pak, join(OUT, "hud.pak"));
+console.log(`out/edinburgh: walk.js ${(text.length / 1024).toFixed(0)} KB, hud.js ${(Bun.file(join(OUT, "hud.js")).size / 1024).toFixed(0)} KB`);

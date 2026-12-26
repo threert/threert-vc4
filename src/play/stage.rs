@@ -3,7 +3,7 @@
 //! renderer on the one before that.
 use super::{
     city::Scene,
-    game::{Ahead, Down},
+    game::Ahead,
     ground::Ground,
     world::{Frame, Options, World},
     Script, MEMORY, STREET,
@@ -12,6 +12,7 @@ use crate::{
     bench::Rig,
     gpu::{List, Target},
     touch,
+    ui::Down,
 };
 use std::{
     io,
