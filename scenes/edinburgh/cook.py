@@ -570,6 +570,40 @@ def soften(table, vertices, faces):
     vertices[:, :6] = np.rint(moved).clip(-32767, 32767).astype("<i2").view("u1")
     light[:, 3] -= 128
     light *= np.abs(light)
+
+    def write(some, colour, dim=None):
+        """The corners `some` get `colour`, or `dim` of it if they were darker."""
+        root = np.sign(colour) * np.sqrt(np.abs(colour))
+        if dim:
+            old = vertices[some, 12:18].astype("f4") - [0, 0, 0, 128, 0, 0]
+            root = np.where(np.abs(old) < np.abs(root) * dim, root * dim, old)
+        root[:, 3] += 128
+        vertices[some, 12:18] = np.rint(root).clip(0, 255)
+
+    # The first levels of paving are stone by stone, but their corners are where
+    # the stones' bevels ended, with the light of a slope. The top of the same
+    # stone has it a little farther in. Below is the mortar: height counts more.
+    CLOSE = np.array([0.05, 0.05, 0.01], "f4")
+    ground = np.isin(material, (9, 10, 11))
+    source = np.flatnonzero((ground & (level == 0))[by_face] & (normal[:, 2] > 0.9))
+    of, at = spread(np.sqrt(area[source]) / CLOSE[0])
+    of = source[of]
+    tree = cKDTree((place[corner[of]] * at[:, :, None]).sum(1) / CLOSE, balanced_tree=False)
+    for l in range(2, 5):
+        mine = np.flatnonzero((ground & (level == l))[by_face])
+        part = lods.parts(weld[corner[mine]])
+        some, first = np.unique(corner[mine], return_index=True)
+        part = np.repeat(part, 3)[first]
+        middle = np.stack([np.bincount(part, place[some, k]) for k in range(3)], 1) / np.bincount(part)[:, None]
+        top = full[some, 2] > 0.7
+        some, part = some[top], part[top]
+        distance, near = tree.query((place[some] * 0.75 + middle[part] * 0.25) / CLOSE, 6, workers=-1)
+        weight = np.exp(-distance * distance)[:, :, None] + 1e-20
+        found = (light[corner[of[near]]] * at[near][:, :, :, None]).sum(2)
+        # A stone that is not on top of the full mesh keeps what it has.
+        have = distance[:, 0] < 2.5
+        write(some[have], ((found * weight).sum(1) / weight.sum(1))[have])
+        print(f"  level {l} of the paving: {have.sum()} of {len(have)} corners on top")
     # A quarter turn is as far as twice the radius.
     TURN = 1.4
     for group in ((1, 2, 3, 4, 5, 6), (9, 10, 11)):
@@ -592,12 +626,7 @@ def soften(table, vertices, faces):
                 distance, near = tree.query(np.hstack([place[some] / radius, full[some] * TURN]), 48, workers=-1)
                 weight = size[near] * np.exp(-distance * distance) + 1e-20
                 mean = (colour[near] * weight[:, :, None]).sum(1) / weight.sum(1)[:, None]
-                root = np.sign(mean) * np.sqrt(np.abs(mean))
-                if l == 0:
-                    old = vertices[some, 12:18].astype("f4") - [0, 0, 0, 128, 0, 0]
-                    root = np.where(np.abs(old) < np.abs(root) * JOINT, root * JOINT, old)
-                root[:, 3] += 128
-                vertices[some, 12:18] = np.rint(root).clip(0, 255)
+                write(some, mean, JOINT if l == 0 else None)
             print(f"  level {l} of {group}: {len(target)} corners", flush=True)
 
 
