@@ -149,6 +149,7 @@ export class Tracer {
     const again = this.shared?.get(node);
     if (again && !this.moving) return again;
     const { value, pure } = this.lower(node);
+    if (this.g.native && value.length > 1) this.g.vectors.push(value);
     if (pure) this.memo.set(node, value);
     if (this.moving && this.shared && builtin(node) === undefined) this.shared.set(node, value);
     return value;
@@ -266,6 +267,7 @@ export class Tracer {
       if (a.scale) value = g.mul(value, g.uniform(`${a.scale}.${c}`));
       return a.offset ? g.add(value, g.uniform(`${a.offset}.${c}`)) : value;
     };
+    if (g.native) return Array.from({ length: a.size }, (_, i) => placed(g.attribute(`${key}.${i}`), i));
     return Array.from({ length: a.size }, (_, i) => placed(((): Node => {
       const at = (a.part ?? 0) + i;
       const word = (per: number) => g.attribute(`w${a.word + Math.floor(at / per)}`);
@@ -330,7 +332,7 @@ export class Tracer {
     if (name === "screenUV" || name === "screenCoordinate") {
       if (this.stage === "vertex") throw new Error("TSL: screen coordinates in the vertex stage");
       // The pixel's integer position plus its centre.
-      const pixel = [g.leaf("x"), g.leaf("y")].map((n) => g.add(g.itof(n), g.f(0.5)));
+      const pixel = [g.leaf("x"), g.leaf("y")].map((n) => (g.native ? n : g.add(g.itof(n), g.f(0.5))));
       if (!app) return name === "screenUV" ? pixel.map((p, i) => g.mul(p, g.uniform(`screen.inv${"XY"[i]}`))) : pixel;
       // The picture may lie on its side in the target.
       const at = ["u", "v"].map((c) => g.add(g.add(g.mul(pixel[0]!, g.uniform(`screen.${c}x`)), g.mul(pixel[1]!, g.uniform(`screen.${c}y`))), g.uniform(`screen.${c}`)));
