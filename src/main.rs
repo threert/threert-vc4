@@ -2,6 +2,7 @@
 mod bench;
 mod bundle;
 mod cl;
+mod etc1;
 mod gpu;
 mod kms;
 mod mem;
@@ -76,11 +77,33 @@ fn probe() -> io::Result<()> {
     Ok(())
 }
 
+/// `tex <format> <file.raw>...`: writes `<file.tex>` beside each raw file.
+fn pack(args: &[String]) -> io::Result<()> {
+    use texture::Format::*;
+    let (format, files) = args.split_first().ok_or_else(|| io::Error::other("no format"))?;
+    let format = match format.as_str() {
+        "rgba8" => Rgba8888,
+        "rgb565" => Rgb565,
+        "l8" => Luminance,
+        "la8" => LuminanceAlpha,
+        "etc1" => Etc1,
+        other => return Err(io::Error::other(format!("no format {other}"))),
+    };
+    for path in files {
+        let made = texture::Texture::from_raw(format, &std::fs::read(path)?);
+        let path = path.replace(".raw", ".tex");
+        std::fs::write(&path, made.to_file())?;
+        println!("{path}: {:?} {:?} {} levels, {:.2} MB", made.format, made.size, made.levels, made.data.len() as f32 / 1e6);
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         None | Some("probe") => probe(),
         Some("bench") => bench::run(&args[1..]),
+        Some("tex") => pack(&args[1..]),
         Some(other) => Err(io::Error::other(format!("no command {other}"))),
     };
     if let Err(error) = result {

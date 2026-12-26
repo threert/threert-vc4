@@ -9,6 +9,8 @@ pub enum Format {
     Rgb565,
     /// One byte per texel; reads as (l, l, l, 1).
     Luminance,
+    /// Two bytes per texel; reads as (l, l, l, a).
+    LuminanceAlpha,
     /// 64-bit blocks of 4x4 texels.
     Etc1,
 }
@@ -18,14 +20,18 @@ impl Format {
             Format::Rgba8888 => 0,
             Format::Rgb565 => 4,
             Format::Luminance => 5,
+            Format::LuminanceAlpha => 7,
             Format::Etc1 => 8,
         }
+    }
+    pub fn from_code(code: u32) -> Option<Self> {
+        [Format::Rgba8888, Format::Rgb565, Format::Luminance, Format::LuminanceAlpha, Format::Etc1].into_iter().find(|f| f.code() == code)
     }
     /// Bytes of one element (a texel, or an ETC1 block) and the elements of a micro-tile.
     fn element(self) -> (usize, [usize; 2]) {
         match self {
             Format::Rgba8888 => (4, [4, 4]),
-            Format::Rgb565 => (2, [8, 4]),
+            Format::Rgb565 | Format::LuminanceAlpha => (2, [8, 4]),
             Format::Luminance => (1, [8, 8]),
             Format::Etc1 => (8, [2, 4]),
         }
@@ -100,6 +106,56 @@ impl Texture {
         config(self.format, self.size, self.levels, bus + self.base as u32, sampler)
     }
 }
+/// A `.tex` file: magic, format, width, height, levels, offset of level 0, then
+/// the bytes as the hardware reads them.
+const MAGIC: u32 = 0x4234_5854;
+impl Texture {
+    pub fn to_file(&self) -> Vec<u8> {
+        let head = [MAGIC, self.format.code(), self.size[0], self.size[1], self.levels, self.base as u32];
+        head.iter().flat_map(|w| w.to_le_bytes()).chain(self.data.iter().copied()).collect()
+    }
+    pub fn from_file(bytes: &[u8]) -> Option<Self> {
+        let (head, data) = bytes.split_at_checked(24)?;
+        let head: [u32; 6] = std::array::from_fn(|n| u32::from_le_bytes(head[n * 4..n * 4 + 4].try_into().unwrap()));
+        (head[0] == MAGIC).then_some(())?;
+        Some(Self { format: Format::from_code(head[1])?, size: [head[2], head[3]], levels: head[4], base: head[5] as usize, data: data.to_vec() })
+    }
+    /// From the raw levels `cook.py` writes: width, height, count, rgba8888.
+    pub fn from_raw(format: Format, raw: &[u8]) -> Self {
+        let word = |n: usize| u32::from_le_bytes(raw[n * 4..n * 4 + 4].try_into().unwrap());
+        let (size, count) = ([word(0), word(1)], word(2) as usize);
+        let mut at = 12;
+        let levels: Vec<Vec<u8>> = (0..count)
+            .map(|n| {
+                let [w, h] = size.map(|s| s as usize >> n);
+                let rgba = &raw[at..at + w * h * 4];
+                at += w * h * 4;
+                encode(format, [w, h], rgba)
+            })
+            .collect();
+        Self::new(format, size, &levels)
+    }
+}
+/// One level of rgba8888 in `format`'s elements.
+pub fn encode(format: Format, size: [usize; 2], rgba: &[u8]) -> Vec<u8> {
+    let texels = || rgba.chunks_exact(4).enumerate();
+    match format {
+        Format::Rgba8888 => rgba.to_vec(),
+        Format::Luminance => texels().map(|(_, p)| p[0]).collect(),
+        Format::LuminanceAlpha => texels().flat_map(|(_, p)| [p[0], p[1]]).collect(),
+        Format::Rgb565 => texels()
+            .flat_map(|(n, p)| {
+                // Ordered dither, so slopes do not step.
+                const BAYER: [f32; 16] = [0., 8., 2., 10., 12., 4., 14., 6., 3., 11., 1., 9., 15., 7., 13., 5.];
+                let d = (BAYER[n / size[0] % 4 * 4 + n % size[0] % 4] + 0.5) / 16.0;
+                let q = |v: u8, max: f32| (v as f32 / 255.0 * max + d).floor().min(max) as u16;
+                (q(p[0], 31.0) << 11 | q(p[1], 63.0) << 5 | q(p[2], 31.0)).to_le_bytes()
+            })
+            .collect(),
+        Format::Etc1 => crate::etc1::level(size, rgba),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Sampler {
     /// 0 repeat, 1 clamp, 2 mirror.

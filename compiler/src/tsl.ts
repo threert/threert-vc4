@@ -359,7 +359,7 @@ export class Tracer {
       case "fract": return each((x) => g.fract(x));
       case "sign": return each((x) => g.select(x, "ns", g.f(-1), g.select(x, "zs", g.f(0), g.f(1))));
       case "sqrt": return each((x) => this.sqrt(x));
-      case "inverseSqrt": return sfu("recipsqrt");
+      case "inverseSqrt": case "inversesqrt": return sfu("recipsqrt");
       case "reciprocal": return sfu("recip");
       case "exp2": return sfu("exp");
       case "log2": return sfu("log");
