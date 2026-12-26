@@ -135,7 +135,7 @@ impl Scene {
                     let cost = |l: usize| {
                         let e = self.error(p, l, distance[n], focal);
                         let faces = if l < LEVELS { p.levels[l].faces.len() as f32 } else { 0.0 };
-                        if e > 3.5 && l > first { f32::INFINITY } else { area.max(0.5) * e * e + price * share.max(0.02) * faces }
+                        if e > [3.5, 6.0][kind] && l > first { f32::INFINITY } else { area.max(0.5) * e * e + price * share.max(0.02) * faces }
                     };
                     (first..=LEVELS).min_by(|&a, &b| cost(a).total_cmp(&cost(b))).unwrap()
                 })
@@ -261,7 +261,7 @@ impl Stand {
 fn main() {
     let mut args = std::env::args().skip(1);
     let dir = args.next().expect("sight <directory> [name=value ...]");
-    let mut o = Options { step: 1.0, price: [15.0, 60.0], seen: 3, eyes: 8, budget: [42_000, 24_000], mirror: 9_000, draw: 300 };
+    let mut o = Options { step: 1.0, price: [15.0, 60.0], seen: 3, eyes: 8, budget: [40_000, 20_500], mirror: 7_500, draw: 300 };
     let mut only = usize::MAX;
     for arg in args {
         let (name, value) = arg.split_once('=').expect("name=value");
@@ -328,9 +328,27 @@ fn main() {
         }
         let all = [0, 1].map(|k| made[k].iter().map(|s| s.2.len()).sum::<usize>());
         println!("{n:3} at {:5.1} s: {} pieces, {} triangles around, {} in a frame; mirror {}, {}", place.start as f32 / 30.0, made[0].len(), all[0], most[0], all[1], most[1]);
+        if only != usize::MAX {
+            for kind in 0..2 {
+                let mut table: std::collections::BTreeMap<(u32, usize), usize> = Default::default();
+                let s = frames[0];
+                let (eye, sign) = if kind == 0 { (s.eye, 1.0) } else { (s.mirrored(s.eye), -1.0) };
+                for (n, l, faces) in &made[kind] {
+                    let inside = faces.iter().filter(|&&f| s.shows(eye, sign, scale((0..3).map(|k| scene.corner(f, k)).fold([0.0; 3], add), 1.0 / 3.0))).count();
+                    *table.entry((scene.pieces[*n].material, *l)).or_default() += inside;
+                }
+                for m in 0..=LAND {
+                    let levels: Vec<usize> = (0..LEVELS).map(|l| *table.get(&(m, l)).unwrap_or(&0)).collect();
+                    println!("  {} material {m:2}: {:6} {levels:?}", ["view", "mirror"][kind], levels.iter().sum::<usize>());
+                }
+            }
+        }
         shown.push((center, made));
     }
     println!("at most {} triangles in a view and {} in the mirror; {:.1} s", worst[0], worst[1], start.elapsed().as_secs_f32());
+    if only != usize::MAX {
+        return;
+    }
     write(&format!("{dir}/scene.bin"), &scene, &bytes[rows], &shown, &o);
     println!("{:.1} s", start.elapsed().as_secs_f32());
 }

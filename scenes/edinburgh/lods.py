@@ -17,7 +17,7 @@ from scipy.sparse.csgraph import connected_components
 ERRORS = [0.0, 0.005, 0.012, 0.03, 0.075, 0.19, 0.45]
 ABSOLUTE, PRUNE = 1 << 2, 1 << 3
 # A change of baked light that may go together with the error of a level.
-TOLERANCE = np.array([0.1, 0.1, 0.1, 0.1, 0.2, 0.2], "f4")
+TOLERANCE = np.array([0.04, 0.04, 0.04, 0.05, 0.1, 0.1], "f4")
 
 
 def cross(a, b):
