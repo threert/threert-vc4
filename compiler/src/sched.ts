@@ -322,10 +322,14 @@ class Trial {
       if (side === "add" && i.sf && !op.sf) continue; // The ADD ALU would take over the flags.
       const muxes: number[] = [];
       let ok = true;
-      for (const s of op.src) {
-        const mux = this.operand(next, s);
-        if (mux === undefined) { ok = false; break; }
-        muxes.push(mux);
+      // Registers have one port each. Constants take the one that is left.
+      for (const constant of [false, true]) {
+        for (const [n, s] of op.src.entries()) {
+          if ((s.k === "c") !== constant || !ok) continue;
+          const mux = this.operand(next, s);
+          if (mux === undefined) ok = false;
+          else muxes[n] = mux;
+        }
       }
       if (!ok) continue;
       // Destination.

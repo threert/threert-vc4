@@ -427,6 +427,9 @@ export interface Nodes {
   position?: Any;
   /** Clip coordinates, instead of the camera's transform of the position. */
   clip?: Any;
+  /** The camera has perspective: the depth comes from w, which is more exact.
+   *  Uniforms `depthA`, `depthB`: z/w scaled to 0..1 is depthA + depthB / w. */
+  perspective?: boolean;
   /** The colour written to the frame buffer: vec3, or vec4 with coverage. */
   color: Any;
   depth?: boolean;
@@ -452,7 +455,7 @@ export function material(m: Nodes): Material & { link: Link } {
       const clip = (m.clip ? t.trace(m.clip) : t.clip(t.position())) as [Node, Node, Node, Node];
       const varyings: Record<string, Node> = {};
       for (const v of link.varyings.values()) v.compute(t).forEach((n, i) => { varyings[`${v.key}.${i}`] = n; });
-      return { clip, varyings };
+      return { clip, varyings, perspective: m.perspective && !m.clip };
     },
   };
 }

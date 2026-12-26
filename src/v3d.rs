@@ -118,6 +118,21 @@ impl V3d {
     pub fn flushes(&self) -> u8 {
         self.regs.read(BFC) as u8
     }
+    /// Bytes left of the binner's current block.
+    pub fn pool_left(&self) -> u32 {
+        self.regs.read(BPCS)
+    }
+    /// Waits until the flush counter reaches `flushes`: the end of a tile list.
+    pub fn wait_flush(&self, flushes: u8, timeout: Duration) -> io::Result<()> {
+        let start = Instant::now();
+        while self.flushes() != flushes {
+            if start.elapsed() > timeout {
+                return Err(io::Error::other(format!("no end of binning\n{}", self.state())));
+            }
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        Ok(())
+    }
     /// Waits until the frame counter reaches `frames`; the state of the block on
     /// a timeout. A frame is milliseconds, so the wait sleeps.
     pub fn wait_frame(&self, frames: u8, timeout: Duration) -> io::Result<()> {

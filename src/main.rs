@@ -2,6 +2,7 @@
 mod bench;
 mod bundle;
 mod cl;
+mod edinburgh;
 mod etc1;
 mod gpu;
 mod kms;
@@ -103,6 +104,7 @@ fn main() {
     let result = match args.first().map(String::as_str) {
         None | Some("probe") => probe(),
         Some("bench") => bench::run(&args[1..]),
+        Some("edinburgh") => edinburgh::run(&args[1..]),
         Some("tex") => pack(&args[1..]),
         Some(other) => Err(io::Error::other(format!("no command {other}"))),
     };

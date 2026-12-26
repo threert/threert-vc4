@@ -61,6 +61,9 @@ export interface FragmentOutputs {
 }
 export interface VertexOutputs { rows: Node[]; attributes: string[] }
 
+/** `x op x = x`. A part of a register reads as a float only in a float operation. */
+const copy = (src: Operand): { add: AddOp; mul?: MulOp } => (src.k === "v" && src.un ? { add: "fmax" } : { add: "or", mul: "v8min" });
+
 class Builder {
   ops: Op[] = [];
   regs = 0;
@@ -113,7 +116,7 @@ class Builder {
     return made;
   }
   mov(src: Operand, dst: number, rest: Partial<Op> = {}): Op {
-    return this.op({ add: "or", mul: "v8min", src: [src, src], dst, ...rest });
+    return this.op({ ...copy(src), src: [src, src], dst, ...rest });
   }
   /** A value the ALUs can read. */
   read(n: Node): Operand {
@@ -130,7 +133,7 @@ class Builder {
       return this.op({ ...(isAdd(n.op) ? { add: n.op as AddOp } : { mul: n.op as MulOp }), src, out, ...rest });
     }
     const src = this.read(n);
-    return this.op({ add: "or", mul: "v8min", src: [src, src], out, ...rest });
+    return this.op({ ...copy(src), src: [src, src], out, ...rest });
   }
   private lower(n: Node): Operand {
     switch (n.op) {
@@ -253,7 +256,7 @@ class Builder {
       return this.op({ add: test.op as AddOp, src, out: W.nop, sf: true }).id;
     }
     const src = this.read(test);
-    return this.op({ add: "or", mul: "v8min", src: [src, src], out: W.nop, sf: true }).id;
+    return this.op({ ...copy(src), src: [src, src], out: W.nop, sf: true }).id;
   }
 }
 

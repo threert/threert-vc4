@@ -4,11 +4,12 @@ import * as THREE from "three/webgpu";
 import * as TSL from "three/tsl";
 import { bundle, compileMaterial, type CompiledMaterial, type Material } from "../../compiler/src/material.ts";
 import { show } from "../../compiler/src/isa.ts";
-import { type Layout, material } from "../../compiler/src/tsl.ts";
+import { type Layout, material as compiled, type Nodes } from "../../compiler/src/tsl.ts";
 
 // biome-ignore lint: TSL's own types reject swizzles of untyped attributes.
 const { attribute, uniform, texture, varying, vec2, vec3, vec4, float, mix, dot, cross, normalize, select, abs, max, min, screenUV, screenCoordinate, smoothstep, pow, length, positionLocal } = TSL as any;
 type N = any;
+const material = (m: Nodes) => compiled({ perspective: true, ...m });
 
 /** `convert` in cook.py. */
 export const street: Layout = {
@@ -79,8 +80,8 @@ const lampLight = signed.mul(signed).mul(LAMP).mul(circuit);
 const flux = attr("flux").mul(attr("flux"));
 const sunLight = dot(flux, uniform(new THREE.Vector2()).setName("sunMix"));
 const tint = attr("tint").mul(attr("tint"));
-const distance = length(fromEye);
-const clear = distance.mul(number("fog").negate()).exp2();
+/** three's FogExp2: exp(-(density d)^2); \`fog\` is density^2 log2(e). */
+const clear = dot(fromEye, fromEye).mul(number("fog").negate()).exp2();
 
 const smooth = varying(tint.mul(sky.add(sun.mul(sunLight))), "smooth");
 // Divided by its own cosine, so a flat normal gives the baked value back.
@@ -97,6 +98,8 @@ export function display(c: N): N {
   const d = x.mul(x.mul(2.35).add(0.92)).add(0.17);
   return n.mul(n.mul(d).add(1e-6).inverseSqrt());
 }
+/** The mirror image's code: sqrt(x / (1 + x)), without exposure. */
+const encode = (c: N): N => c.mul(c.mul(c.add(1)).add(1e-6).inverseSqrt());
 const fog = (c: N): N => c.mul(fogged.w).add(fogged.xyz);
 /** x and y of a normal map; z stays near one for these gentle maps. */
 const bump = (name: string, uv: N, strength: number): N => texture(map(name, "linear"), uv).xw.mul(2).sub(1).mul(strength);
@@ -121,60 +124,71 @@ const lit = (name: string): Material => {
 
 /** Wet paving: the stone's own colour, darkened, under a film that mirrors
  *  the street. `mirror` holds the scene seen from below the pavement. */
+/** World directions across and up the picture, times how far a slope of the
+ *  film moves the mirror image: \`rippleX\`, \`rippleY\`. */
+const ripples = varying(vec4(...["rippleX", "rippleY"].flatMap((name) => { const v = colour(name); return [dot(v, T), dot(v, up)]; })), "ripples");
 const eyeInFrame = varying(inFrame(fromEye.negate()), "eyeInFrame");
-const ground = (name: string): Material => {
-  const uv = attr("uv");
-  const albedo = texture(map(name), uv).rgb;
-  const grain = texture(map(`${name}-n`, "linear"), uv);
+interface Paving { name: string; colour?: N; grain: string; uv: N; far?: boolean }
+const ground = ({ name, colour, grain: map1, uv, far }: Paving): Material => {
+  const grain = texture(map(`${map1}-n`, "linear"), uv);
   const n = grain.xy.mul(2).sub(1);
   const rough = grain.z;
   const wet = number("wet");
-  const place = varying(positionLocal.xy.mul(number("unit")).add(uniform(new THREE.Vector2()).setName("basinOrigin")).mul(number("basinScale")), "place");
-  const basin = texture(map("basin", "linear"), place).x;
+  const place = varying(positionLocal.xy.mul(number("unit")).add(uniform(new THREE.Vector2()).setName("basinOrigin")).mul(vec2(1 / 160, 1 / 104)), "place");
   // As walk/pavement.ts: standing water where the paving is low.
-  const level = basin.add(n.x.mul(0.35)).saturate();
-  const flood = smoothstep(0.185, 1.23, wet.mul(0.79).add(level.mul(0.67))).mul(wet);
+  const level = texture(map("basin", "linear"), place).x.add(n.x.mul(0.35)).saturate();
+  const flood = colour ? smoothstep(0.185, 1.23, wet.mul(0.79).add(level.mul(0.67))).mul(wet) : float(1);
   const calm = float(1).sub(flood.mul(0.8));
   const tilt = n.mul(calm).mul(0.55);
   const lampShare = max(dot(lampVector.xy, tilt).add(lampVector.z), 0);
-  const body = albedo.mul(2).mul(float(1).sub(flood.mul(0.43))).mul(smooth.add(lampTint.mul(lampShare)));
-  // Mirror image, moved along the screen by the slope of the film.
+  const light = smooth.add(lampTint.mul(lampShare));
+  const body = colour ? colour.mul(float(1).sub(flood.mul(0.43))).mul(light) : light.mul(0.5);
+  // The mirror image, moved along the screen by the slope of the film.
   const inverse = eyeInFrame.dot(eyeInFrame).inverseSqrt();
   const cosine = eyeInFrame.z.add(dot(eyeInFrame.xy, tilt)).mul(inverse).saturate();
-  const shift = tilt.mul(vec2(0.022, 0.085)).mul(calm);
+  const shift = vec2(dot(ripples.xy, tilt), dot(ripples.zw, tilt));
   const image = texture(map("mirror", "linear"), screenUV.add(shift)).rgb;
   const seen = image.mul(image);
-  const radiance = seen.div(vec3(1.02).sub(seen));
+  const radiance = seen.div(vec3(1.004).sub(seen));
   const edge = float(1).sub(cosine);
   const e2 = edge.mul(edge);
   const fresnel = e2.mul(e2).mul(edge).mul(0.95).add(0.035);
-  const gloss = mix(float(1).sub(rough).mul(0.55), 1, flood).mul(wet);
+  const film = mix(float(1).sub(rough).mul(0.55), 1, flood).mul(wet);
+  // Seen through the joints of near slabs, the bed is in their shadow.
+  const gloss = far ? film.mul(inverse.mul(-14).add(1.6).saturate()) : film;
   return material({ name, layout: street, clipWords: 2, color: display(fog(body.add(radiance.mul(fresnel.mul(gloss)).mul(number("mirrorGain"))))) });
 };
+const metres = varying(positionLocal.xy.mul(number("unit")), "metres");
+const paving = (name: string): Material => ground({ name, colour: texture(map(name), attr("uv")).rgb.mul(2), grain: name, uv: attr("uv") });
+/** Under the setts, and in place of them from about 15 m on. */
+const bed = ground({ name: "bed", colour: texture(map("bed"), attr("uv")).rgb, grain: "road", uv: metres.mul(0.696), far: true });
+const water = ground({ name: "water", grain: "road", uv: metres.mul(0.3) });
 
 /** In the mirror image: vertex light only. */
 const far = (name: string): Material => material({
   name: `${name}.far`, layout: street, clipWords: 2,
-  color: display(fog(texture(map(name), attr("uv")).rgb.mul(2).mul(smooth.add(lampTint.mul(lampVector.z.max(0)))))),
+  color: encode(fog(texture(map(name), attr("uv")).rgb.mul(2).mul(smooth.add(lampTint.mul(lampVector.z.max(0)))))),
 });
-const farPlain = material({ name: "plain.far", layout: street, clipWords: 2, color: display(fog(smooth.add(lampTint.mul(lampVector.z.max(0))).add(glow))) });
+const farPlain = material({ name: "plain.far", layout: street, clipWords: 2, color: encode(fog(smooth.add(lampTint.mul(lampVector.z.max(0))).add(glow))) });
+const farLit = (name: string): Material => material({
+  name: `${name}.far`, layout: street, clipWords: 2,
+  color: encode(fog(texture(map(name), attr("uv")).rgb.mul(smooth.add(lampTint.mul(lampVector.z.max(0))).add(glow)))),
+});
 
 /** The dome. walk/daylight.ts: clouds times a gradient, and the sun's glare. */
 const dome: Layout = { words: 5, attributes: { position: { word: 0, format: "f32", size: 3 }, uv: { word: 3, format: "f32", size: 2 } } };
-const heavens = (() => {
-  const direction = varying(positionLocal, "direction");
+const heavens = (name: string, finish: (c: N) => N): Material => {
   const mu = varying(dot(positionLocal, colour("sunDirection")), "mu");
   const horizon = varying(abs(positionLocal.z).mul(-6.6).exp(), "horizon");
   const gradient = mix(colour("zenith"), colour("horizonColour"), horizon).add(colour("forward").mul(pow(mu.max(0.001), 113)));
-  void direction;
   const cloud = texture(map("clouds"), attribute("uv")).rgb.mul(4);
-  return material({ name: "sky", layout: dome, clipWords: 3, depth: true, color: display(cloud.mul(gradient)) });
-})();
+  return material({ name, layout: dome, clipWords: 3, perspective: false, color: finish(cloud.mul(gradient)) });
+};
 
 export const materials: Material[] = [
   plain, masonry("blocks", 0.6), masonry("roof", 0.6), masonry("rubble", 0.6), masonry("plaster", 0.6), masonry("stone", 0.6), masonry("kirk", 0.6),
-  lit("fronts"), lit("fabric"), ground("road"), ground("flags"), ground("paving"),
-  ...["blocks", "roof", "rubble", "plaster", "stone", "kirk"].map(far), farPlain, heavens,
+  lit("fronts"), lit("fabric"), paving("road"), paving("flags"), paving("paving"), bed, water,
+  ...["blocks", "roof", "rubble", "plaster", "stone", "kirk"].map(far), ...["fronts", "fabric"].map(farLit), farPlain, heavens("sky", display), heavens("sky.far", encode),
 ];
 
 if (import.meta.main) {

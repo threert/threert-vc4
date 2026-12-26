@@ -89,3 +89,14 @@ test("a vertex stage computes what the fragment reads", () => {
     });
   }
 });
+
+test("parts of a word pass through a vertex stage as floats", () => {
+  const halves: Layout = { words: 3, attributes: { position: { word: 0, format: "i16", size: 3 }, tint: { word: 1, part: 2, format: "u8n", size: 2 }, uv: { word: 2, format: "f16", size: 2 } } };
+  const m = material({ name: "halves", layout: halves, clipWords: 2, color: vec4(uv(), attribute("tint")) });
+  const { vs } = compileMaterial(m, { trials: 60 });
+  // 1.5 and -0.375 as half floats; 51 and 204 of 255.
+  const words = [0, 0 | (51 << 16) | ((204 << 24) >>> 0), 0x3e00 | (0xb600 << 16)].map((w) => w >>> 0);
+  const { vpm } = simulate(vs.code, { uniforms: vs.uniforms.map((key) => bits(key.startsWith("const:") ? float(Number(key.slice(6))) : key === "clip.33" ? 1 : 0)), vpm: words.map((w) => lanes.map(() => w)) } as any);
+  const found = vpm!.map((row: ArrayLike<number>) => float(row[3]!));
+  for (const want of [1.5, -0.375, 0.2, 0.8]) expect(found.some((x: number) => Math.abs(x - want) < 1e-3)).toBe(true);
+});

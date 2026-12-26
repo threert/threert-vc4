@@ -41,6 +41,11 @@ pub struct Mapping {
     len: usize,
 }
 
+// Accesses are single volatile loads and stores; who writes where is up to the
+// frame's hand-over between threads.
+unsafe impl Send for Mapping {}
+unsafe impl Sync for Mapping {}
+
 impl Mapping {
     pub fn read(&self, offset: usize) -> u32 {
         assert!(offset % 4 == 0 && offset + 4 <= self.len);

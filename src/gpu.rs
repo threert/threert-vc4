@@ -43,53 +43,63 @@ impl Env {
     }
 }
 
-/// Memory carved front to back once per frame.
+/// Memory carved front to back once per frame. The CPU writes a cached copy;
+/// `flush` sends what is new to the GPU's memory in one run.
 pub struct Arena {
     block: Block,
+    copy: Vec<u8>,
     used: usize,
+    sent: usize,
 }
 impl Arena {
     pub fn new(heap: &mut Firmware, size: usize) -> io::Result<Self> {
-        Ok(Self { block: heap.alloc(size, 4096)?, used: 0 })
+        Ok(Self { block: heap.alloc(size, 4096)?, copy: vec![0; size], used: 0, sent: 0 })
     }
     pub fn reset(&mut self) {
         self.used = 0;
+        self.sent = 0;
+    }
+    pub fn flush(&mut self, map: &Mapping) {
+        self.used = self.used.next_multiple_of(16);
+        map.copy(self.block.offset + self.sent, &self.copy[self.sent..self.used]);
+        self.sent = self.used;
     }
     pub fn used(&self) -> usize {
         self.used
     }
-    pub fn take(&mut self, size: usize, align: usize) -> io::Result<Block> {
-        let offset = self.used.next_multiple_of(align);
-        if offset + size > self.block.size {
-            return Err(io::Error::other(format!("frame arena: {size} bytes do not fit in {}", self.block.size)));
+    /// A place in the copy, and the GPU's address of it.
+    fn take(&mut self, size: usize, align: usize) -> io::Result<(usize, u32)> {
+        let at = self.used.next_multiple_of(align);
+        if at + size > self.copy.len() {
+            return Err(io::Error::other(format!("frame arena: {size} bytes do not fit in {}", self.copy.len())));
         }
-        self.used = offset + size;
-        Ok(Block { offset: self.block.offset + offset, bus: self.block.bus + offset as u32, size })
+        self.used = at + size;
+        Ok((at, self.block.bus + at as u32))
     }
-    pub fn upload(&mut self, map: &Mapping, bytes: &[u8]) -> io::Result<Block> {
-        let block = self.take(bytes.len().next_multiple_of(16), 16)?;
-        map.copy(block.offset, bytes);
-        Ok(block)
+    pub fn write(&mut self, bytes: &[u8], align: usize) -> io::Result<u32> {
+        let (at, bus) = self.take(bytes.len(), align)?;
+        self.copy[at..at + bytes.len()].copy_from_slice(bytes);
+        Ok(bus)
     }
     /// Writes a program's uniform stream and returns its address.
-    fn stream(&mut self, map: &Mapping, program: &Program, env: &Env) -> io::Result<u32> {
-        let block = self.take(program.uniforms.len() * 4, 4)?;
-        for (n, &(kind, value)) in program.uniforms.iter().enumerate() {
+    pub fn stream(&mut self, program: &Program, env: &Env) -> io::Result<u32> {
+        let (at, bus) = self.take(program.uniforms.len() * 4, 4)?;
+        for (to, &(kind, value)) in self.copy[at..].chunks_exact_mut(4).zip(&program.uniforms) {
             let word = match kind {
                 CONST => value,
                 VALUE => env.values[value as usize],
                 texture => env.textures[value as usize][texture as usize - 2],
             };
-            map.write(block.offset + n * 4, word);
+            to.copy_from_slice(&word.to_le_bytes());
         }
-        Ok(block.bus)
+        Ok(bus)
     }
 }
 
 /// The binner's memory: a tile state array and room for the tile lists.
 pub struct Tiles {
     state: Block,
-    lists: Block,
+    pub lists: Block,
 }
 impl Tiles {
     pub fn new(heap: &mut Firmware, size: usize) -> io::Result<Self> {
@@ -102,6 +112,8 @@ pub struct Target {
     pub bus: u32,
     pub size: [u32; 2],
     pub multisample: bool,
+    /// The layout textures are read in; the width is a multiple of 32.
+    pub tiled: bool,
 }
 impl Target {
     fn tile(&self) -> u32 {
@@ -169,27 +181,35 @@ impl Pass {
             self.list.u8(cl::CONFIGURATION_BITS).u8(config as u8).u8((config >> 8) as u8).u8((config >> 16) as u8);
         }
     }
-    pub fn draw(&mut self, map: &Mapping, arena: &mut Arena, material: &Material, env: &Env, mesh: &Mesh) -> io::Result<()> {
-        let streams = [&material.fs, &material.vs, &material.cs].map(|p| arena.stream(map, p, env));
-        let [fs, vs, cs] = streams;
-        self.bind(map, arena, material, [fs?, vs?, cs?], mesh.vertices)?;
-        self.triangles(mesh);
-        Ok(())
+    pub fn draw(&mut self, arena: &mut Arena, material: &Material, env: &Env, mesh: &Mesh) -> io::Result<()> {
+        let fs = arena.stream(&material.fs, env)?;
+        self.draw_with(arena, material, fs, env, mesh)
     }
-    fn bind(&mut self, map: &Mapping, arena: &mut Arena, m: &Material, [fs, vs, cs]: [u32; 3], vertices: u32) -> io::Result<()> {
+    /// Draws with a fragment stream written before: draws of one material share it.
+    pub fn draw_with(&mut self, arena: &mut Arena, m: &Material, fs: u32, env: &Env, mesh: &Mesh) -> io::Result<()> {
+        let (vs, cs) = (arena.stream(&m.vs, env)?, arena.stream(&m.cs, env)?);
         let (all, clip) = (m.words * 4, m.clip_words * 4);
         let arrays = if all > clip { 2 } else { 1 };
-        let mut record = Cl::default();
+        let mut record = [0u8; 36 + 8 * 2];
         // Clipping on; bit 0 marks a program that runs alone on its QPU.
-        record.u16((1 << 2) | !m.fs.threaded as u16).u8(0).u8(m.fs.varyings).u32(m.fs.code).u32(fs);
-        record.u16(0).u8((1 << arrays) - 1).u8(all as u8).u32(m.vs.code).u32(vs);
-        record.u16(0).u8(1).u8(clip as u8).u32(m.cs.code).u32(cs);
-        record.u32(vertices).u8(clip as u8 - 1).u8(all as u8).u8(0).u8(0);
-        if arrays == 2 {
-            record.u32(vertices + clip).u8((all - clip) as u8 - 1).u8(all as u8).u8(clip as u8).u8(0);
-        }
-        let record = arena.upload(map, &record.0)?;
-        self.list.u8(cl::GL_SHADER_STATE).u32(record.bus | arrays);
+        record[0] = (1 << 2) | !m.fs.threaded as u8;
+        record[3] = m.fs.varyings;
+        let mut word = |at: usize, value: u32| record[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        word(4, m.fs.code);
+        word(8, fs);
+        word(12, ((1 << arrays) - 1) << 16 | all << 24);
+        word(16, m.vs.code);
+        word(20, vs);
+        word(24, 1 << 16 | clip << 24);
+        word(28, m.cs.code);
+        word(32, cs);
+        word(36, mesh.vertices);
+        word(40, (clip - 1) | all << 8);
+        word(44, mesh.vertices + clip);
+        word(48, (all - clip).wrapping_sub(1) & 255 | all << 8 | clip << 16);
+        let record = arena.write(&record[..36 + 8 * arrays as usize], 16)?;
+        self.list.u8(cl::GL_SHADER_STATE).u32(record | arrays);
+        self.triangles(mesh);
         Ok(())
     }
     pub fn triangles(&mut self, mesh: &Mesh) {
@@ -205,7 +225,7 @@ impl Pass {
         let [tx, ty] = t.tiles();
         let mut r = Cl::default();
         r.u8(cl::CLEAR_COLORS).u32(clear).u32(clear).u32(0x00ff_ffff).u8(0);
-        r.u8(cl::TILE_RENDERING_MODE).u32(t.bus).u16(t.size[0] as u16).u16(t.size[1] as u16).u16(t.multisample as u16 | (1 << 2));
+        r.u8(cl::TILE_RENDERING_MODE).u32(t.bus).u16(t.size[0] as u16).u16(t.size[1] as u16).u16(t.multisample as u16 | (1 << 2) | (t.tiled as u16) << 6);
         r.u8(cl::TILE_COORDINATES).u8(0).u8(0).u8(cl::STORE_TILE_BUFFER_GENERAL).u16(0).u32(0);
         r.u8(cl::WAIT_ON_SEMAPHORE);
         for y in 0..ty {
@@ -215,8 +235,8 @@ impl Pass {
                 r.u8(if x + 1 == tx && y + 1 == ty { cl::STORE_MS_TILE_BUFFER_AND_EOF } else { cl::STORE_MS_TILE_BUFFER });
             }
         }
-        let lists = [&self.list, &r].map(|list| arena.upload(map, &list.0).map(|b| List { start: b.bus, end: b.bus + list.len() as u32 }));
-        let [bin, render] = lists;
+        let [bin, render] = [&self.list, &r].map(|list| arena.write(&list.0, 16).map(|start| List { start, end: start + list.len() as u32 }));
+        arena.flush(map);
         Ok([bin?, render?])
     }
 }

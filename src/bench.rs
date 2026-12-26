@@ -22,7 +22,7 @@ impl Rig {
         let mem = DevMem::open()?;
         let v3d = V3d::open(&mem)?;
         let heap = Firmware::new(&mem, size)?;
-        let panel = Panel::open(&mem, 2)?;
+        let panel = Panel::open(&mem, 3)?;
         Ok(Self { v3d, heap, panel })
     }
     /// Runs both lists to the end of the frame: milliseconds to the end of
@@ -110,7 +110,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let fine = grid(&mut rig.heap, 180, 320)?;
     let mut page = 0;
     let mut one = |rig: &mut Rig, env: &mut Env, name: &str, mesh: &Mesh, layers: usize, config: u32, scale: f32, shot: bool| -> io::Result<f32> {
-        let target = Target { bus: rig.panel.pages[page].bus, size: rig.panel.size, multisample: false };
+        let target = Target { bus: rig.panel.pages[page].bus, size: rig.panel.size, multisample: false, tiled: false };
         let mut best = [f32::MAX; 2];
         let mut counters = [0; 16];
         let mut triangles = 0;
@@ -121,7 +121,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
             env.set(&bundle, "texScale", scale);
             pass.config(config);
             for _ in 0..layers {
-                pass.draw(&rig.heap.map, &mut arena, &bundle.materials[bundle.material(name)], env, mesh)?;
+                pass.draw(&mut arena, &bundle.materials[bundle.material(name)], env, mesh)?;
             }
             triangles = pass.triangles;
             let lists = pass.finish(&rig.heap.map, &mut arena, &tiles, 0xff30_2010)?;

@@ -6,7 +6,12 @@ import { encode, type Cond } from "./isa.ts";
 import { fragment, vertex } from "./lir.ts";
 import { compile, type Compiled, type Options } from "./sched.ts";
 
-export interface VertexResult { clip: [Node, Node, Node, Node]; varyings: Record<string, Node> }
+export interface VertexResult {
+  clip: [Node, Node, Node, Node];
+  varyings: Record<string, Node>;
+  /** z is `depthA` w + `depthB` for every vertex: a perspective camera. */
+  perspective?: boolean;
+}
 export interface FragmentResult { color?: Node; depth?: boolean; keep?: { test: Node; cond: Cond } }
 export interface Material {
   name: string;
@@ -21,10 +26,13 @@ export interface CompiledMaterial { name: string; attributes: number; clipWords:
 
 /** Rows of the shaded vertex: XsYs, Zs, 1/Wc. The viewport's half size is in
  *  sixteenths of a pixel. */
-function shaded(g: Graph, [x, y, z, w]: VertexResult["clip"]): Node[] {
+function shaded(g: Graph, [x, y, z, w]: VertexResult["clip"], perspective = false): Node[] {
   const inv = g.sfu("recip", w);
   const xs = g.mul(g.mul(x, g.uniform("viewX")), inv), ys = g.mul(g.mul(y, g.uniform("viewY")), inv);
-  return [g.make("ftoi16", [xs, ys]), g.add(g.mul(g.mul(z, g.uniform("viewZ")), inv), g.uniform("viewZ0")), inv];
+  // The SFU's reciprocal has an error near 2^-17 of its value. Times z that is
+  // centimetres of depth at 40 m; times the small constant it is a hundredth.
+  const zs = perspective ? g.add(g.mul(g.uniform("depthB"), inv), g.uniform("depthA")) : g.add(g.mul(g.mul(z, g.uniform("viewZ")), inv), g.uniform("viewZ0"));
+  return [g.make("ftoi16", [xs, ys]), zs, inv];
 }
 
 export function compileMaterial(m: Material, options: Options = {}): CompiledMaterial {
@@ -40,10 +48,10 @@ export function compileMaterial(m: Material, options: Options = {}): CompiledMat
   }
   const stage = (full: boolean): Compiled => {
     const v = new Graph();
-    const { clip, varyings } = m.vertex(v);
+    const { clip, varyings, perspective } = m.vertex(v);
     const rows = full
-      ? [...shaded(v, clip), ...fs.varyings.map((key) => varyings[key] ?? fail(`${m.name}: no varying ${key}`))]
-      : [...clip, ...shaded(v, clip)];
+      ? [...shaded(v, clip, perspective), ...fs.varyings.map((key) => varyings[key] ?? fail(`${m.name}: no varying ${key}`))]
+      : [...clip, ...shaded(v, clip, perspective)];
     return compile(vertex(v, { rows, attributes: full ? m.attributes : m.attributes.slice(0, m.clipWords) }), { trials: options.trials ?? 200 });
   };
   return { name: m.name, attributes: m.attributes.length, clipWords: m.clipWords, fs, vs: stage(true), cs: stage(false) };

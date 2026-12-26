@@ -218,11 +218,11 @@ def scene():
         print(f"  {name:8}", np.round(d / max(d.sum(), 1e-9), 2).tolist())
 
 
-def levels(name, image, encode):
-    """Writes every level of `image` (linear floats, h x w x 4), encoded."""
+def levels(name, image, encode, count=None):
+    """Writes the levels of `image` (linear floats, h x w x 4), encoded."""
     h, w = image.shape[:2]
     with open(OUT / f"{name}.raw", "wb") as file:
-        n = int(np.log2(min(w, h))) - 1
+        n = count or int(np.log2(min(w, h))) - 1
         file.write(struct.pack("<III", w, h, n))
         for _ in range(n):
             file.write(np.rint(encode(image).clip(0, 1) * 255).astype("u1").tobytes())
@@ -242,6 +242,58 @@ def load(name, size=None, mode="RGB"):
 
 def opaque(rgb):
     return np.dstack([rgb, np.ones(rgb.shape[:2], "f4")]).astype("f4")
+
+
+# The part of the city with surveyed paving: x, y, width, height in metres.
+BASIN = (-80, 278, 160, 104)
+
+
+def basins():
+    """Where water stands: walk/pavement.ts, `retention`, at 1024 x 1024."""
+    grid = json.loads((SRC / "paving-height.json").read_text())
+    heights = np.fromfile(SRC / "paving-height.bin", "<u2").reshape(grid["height"], grid["width"]).astype("f4")
+    s = grid["scale"]
+    x0, y0 = int((BASIN[0] - grid["ox"]) * s), int((BASIN[1] - grid["oy"]) * s)
+    y, x = np.mgrid[y0 : y0 + BASIN[3] * s, x0 : x0 + BASIN[2] * s]
+    here = heights[y, x]
+
+    def bowl(metres):
+        d = max(1, round(metres * s))
+        return (heights[y - d, x] + heights[y + d, x] + heights[y, x - d] + heights[y, x + d]) / 4 - here
+
+    level = 0.5 + (bowl(0.265) / 12).clip(-0.29, 0.29) + (bowl(0.675) / 55).clip(-0.204, 0.204)
+    # The slow variation the material adds, from the road's grain.
+    grain = load("road-n")[:, :, 0]
+    yy, xx = y / s + grid["oy"], x / s + grid["ox"]
+    u, v = [(a * 0.696 * 0.154 * grain.shape[0]).astype(int) % grain.shape[0] for a in (xx * 0.8 + yy * 0.6, yy * 0.8 - xx * 0.6)]
+    level += (grain[v, u] - 0.5) * 2.7
+    level = np.where(here > 0, level, 0.5).clip(0, 1)
+    image = Image.fromarray(np.rint(level * 255).astype("u1")).resize((1024, 1024), Image.Resampling.BILINEAR)
+    levels("basin", opaque(np.repeat(np.asarray(image, "f4")[:, :, None] / 255, 3, 2)), lambda x: x)
+
+
+def bed():
+    """The street from above, as the Vita cook baked it, at 2048 x 2048."""
+    data = asset("ground")
+    at = 4
+    for _ in range(2):
+        v, i = struct.unpack_from("<II", data, at)
+        at += 8 + v * 16 + i * 2
+    w, h = struct.unpack_from("<II", data, at)
+    blocks = np.frombuffer(data, np.dtype([("c", "<u2", 2), ("bits", "<u4")]), w * h // 16, at + 20)
+    c = blocks["c"].astype("i4")
+    ends = np.stack([(c >> 11) * 255 / 31, (c >> 5 & 63) * 255 / 63, (c & 31) * 255 / 31], -1)
+    a, b = ends[:, 0], ends[:, 1]
+    four = (c[:, 0] > c[:, 1])[:, None]
+    palette = np.stack([a, b, np.where(four, (2 * a + b) / 3, (a + b) / 2), np.where(four, (a + 2 * b) / 3, 0)], 1)
+    code = blocks["bits"][:, None] >> (np.arange(16, dtype="u4") * 2) & 3
+    texels = np.take_along_axis(palette, code[:, :, None].astype("i8"), 1).reshape(h // 4, w // 4, 4, 4, 3)
+    image = texels.transpose(0, 2, 1, 3, 4).reshape(h, w, 3)
+    image = 0.5 * (image[:, ::2] + image[:, 1::2])
+    # Vertex colour times a texture of mean 170, both on the display curve.
+    linear = np.interp(image / 170, np.arange(256) / 255, display_curve(False))
+    print("bed", w, h, linear.mean((0, 1)), linear.max())
+    levels("bed", opaque(linear.clip(0, 1)), lambda x: np.sqrt(np.maximum(x, 0)))
 
 
 def textures():
@@ -264,13 +316,25 @@ def textures():
     print("cloth", w, h, cloth.mean((0, 1)))
     cloth = Image.fromarray(cloth).resize((512, 512), Image.Resampling.BILINEAR)
     levels("fabric", opaque(srgb(np.asarray(cloth, "f4") / 255)), root)
+    basins()
+    bed()
+    sky()
+
+
+def sky():
     clouds = np.fromfile(SRC / "clouds.bin", "<f2").reshape(1024, 2048, 4)[:, :, :3].astype("f4")
     print("clouds", clouds.min(), clouds.mean((0, 1)), clouds.max())
-    # Brightness beyond 4 belongs to the sun, which the sky shader draws.
-    levels("clouds", opaque(np.minimum(clouds, 4) / 4), root)
+    # Above the horizon. Brightness beyond 4 belongs to the sun, which the sky
+    # material draws.
+    levels("clouds", opaque(np.minimum(clouds[512:], 4) / 4), np.sqrt, 1)
 
 
 if __name__ == "__main__":
+    if "ground" in sys.argv[2:]:
+        basins()
+        bed()
+        sky()
+        sys.exit()
     if "textures" not in sys.argv[2:]:
         scene()
     if "scene" not in sys.argv[2:]:
