@@ -9,6 +9,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
+name = "anyhow"
+version = "1.0.105"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
+
+[[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -124,6 +136,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -146,6 +164,131 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "log"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "memchr"
+version = "2.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "pocket-drivers"
+version = "0.18.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=df64484c#df64484cd1bbd895f425c626f127ba41064c7172"
+dependencies = [
+ "pocket-spec",
+]
+
+[[package]]
+name = "pocket-guest-rquickjs"
+version = "0.18.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=df64484c#df64484cd1bbd895f425c626f127ba41064c7172"
+dependencies = [
+ "log",
+ "pocket-drivers",
+ "pocket-runtime",
+ "rquickjs",
+]
+
+[[package]]
+name = "pocket-media"
+version = "0.18.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=df64484c#df64484cd1bbd895f425c626f127ba41064c7172"
+dependencies = [
+ "pocket-spec",
+]
+
+[[package]]
+name = "pocket-mod"
+version = "0.18.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=df64484c#df64484cd1bbd895f425c626f127ba41064c7172"
+dependencies = [
+ "anyhow",
+ "log",
+ "pocket-guest-rquickjs",
+ "pocketjs-core",
+ "rquickjs",
+]
+
+[[package]]
+name = "pocket-package"
+version = "0.18.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=df64484c#df64484cd1bbd895f425c626f127ba41064c7172"
+dependencies = [
+ "pocket-drivers",
+ "pocket-spec",
+]
+
+[[package]]
+name = "pocket-physics"
+version = "0.18.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=df64484c#df64484cd1bbd895f425c626f127ba41064c7172"
+dependencies = [
+ "pocketjs-core",
+]
+
+[[package]]
+name = "pocket-render"
+version = "0.18.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=df64484c#df64484cd1bbd895f425c626f127ba41064c7172"
+dependencies = [
+ "pocket-drivers",
+ "pocket-spec",
+]
+
+[[package]]
+name = "pocket-runtime"
+version = "0.18.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=df64484c#df64484cd1bbd895f425c626f127ba41064c7172"
+dependencies = [
+ "pocket-drivers",
+ "pocket-package",
+ "pocket-render",
+ "pocket-spec",
+ "pocketjs-core",
+]
+
+[[package]]
+name = "pocket-spec"
+version = "0.18.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=df64484c#df64484cd1bbd895f425c626f127ba41064c7172"
+
+[[package]]
+name = "pocket-ui-surface"
+version = "0.18.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=df64484c#df64484cd1bbd895f425c626f127ba41064c7172"
+dependencies = [
+ "anyhow",
+ "log",
+ "pocket-drivers",
+ "pocket-guest-rquickjs",
+ "pocket-mod",
+ "pocket-package",
+ "pocket-physics",
+ "pocket-runtime",
+ "pocket-spec",
+ "pocketjs-core",
+ "serde_json",
+]
+
+[[package]]
+name = "pocketjs-core"
+version = "0.18.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=df64484c#df64484cd1bbd895f425c626f127ba41064c7172"
+dependencies = [
+ "pocket-drivers",
+ "pocket-media",
+ "pocket-package",
+ "pocket-render",
+ "pocket-spec",
+ "taffy",
+]
 
 [[package]]
 name = "proc-macro2"
@@ -230,6 +373,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde"
+version = "1.0.230"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
+dependencies = [
+ "serde_core",
+ "serde_derive",
+]
+
+[[package]]
 name = "serde_core"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -250,10 +403,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "slotmap"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038"
+dependencies = [
+ "version_check",
+]
 
 [[package]]
 name = "syn"
@@ -267,11 +442,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "taffy"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dfde4e2f8595f222ceaae1fb16b4963952e9b33e358869dc4cd6316b0e0790cd"
+dependencies = [
+ "arrayvec",
+ "serde",
+ "slotmap",
+]
+
+[[package]]
 name = "threert-vc4"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "drm",
  "libc",
+ "log",
+ "pocket-drivers",
+ "pocket-mod",
+ "pocket-render",
+ "pocket-spec",
+ "pocket-ui-surface",
  "rquickjs",
 ]
 
@@ -280,6 +473,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "version_check"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "windows-link"
@@ -383,3 +582,9 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

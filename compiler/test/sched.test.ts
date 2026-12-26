@@ -51,6 +51,20 @@ test("a lit, textured pixel", () => {
   }
 });
 
+test("requests with a level bias take three of a FIFO's slots", () => {
+  for (const threaded of [false, true]) {
+    const g = new Graph();
+    const [u, v] = [g.varying("u"), g.varying("v")];
+    // Nine slots in a phase of eight: the simulator stops at an overflow.
+    const texels = ["a", "b", "c", "d"].map((key, n) => g.tex(key, u, g.mul(v, g.f(1 / (n + 1))), n === 1 ? g.f(1) : undefined));
+    const first = g.unpack(texels[1]!, "8a"), late = g.tex("e", first, v);
+    const sum = [...texels, late].map((t) => g.unpack(t, "8b")).reduce((a, b) => g.add(a, b));
+    const { out, made } = run(g, g.pack8([g.mul(sum, g.f(0.2)), first, first]), { u: (x) => x / 16, v: (x) => x / 32 }, {}, { threaded });
+    for (const x of lanes) expect(Math.abs((out.color![x]! & 255) - byte((x / 32) * (1 + 1 / 2 + 1 / 3 + 1 / 4 + 1) * 0.2))).toBeLessThanOrEqual(2);
+    console.log(`biased, threaded ${threaded}: ${made.length} instructions`);
+  }
+});
+
 const reaches = (roots: Node[], op: string): boolean => roots.some((n) => n.op === op || reaches(n.args, op));
 
 test("random expressions give the simulator's and the reference's values", () => {

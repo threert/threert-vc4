@@ -35,6 +35,7 @@ pub struct Part {
 }
 
 impl Gpu {
+    /// The street shows both sides of a triangle.
     pub fn new(positions: &[f32], corners: &[u32]) -> Self {
         let instance = Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions { power_preference: PowerPreference::HighPerformance, ..Default::default() })).expect("a GPU");
@@ -91,7 +92,7 @@ impl Gpu {
             label: None,
             layout: Some(&pipeline_layout(&[&mesh_layout, &eye_layout])),
             vertex: VertexState { module: &shader, entry_point: None, compilation_options: Default::default(), buffers: &[] },
-            primitive: PrimitiveState { cull_mode: Some(Face::Back), ..Default::default() },
+            primitive: PrimitiveState::default(),
             depth_stencil: Some(DepthStencilState {
                 format: TextureFormat::Depth32Float,
                 depth_write_enabled: true,

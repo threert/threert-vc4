@@ -1,11 +1,10 @@
 //! The compiler's output (`compiler/src/material.ts`, `bundle`).
-use crate::mem::Firmware;
+use crate::mem::Heap;
 use std::io;
 
 pub const CONST: u32 = 0;
 pub const VALUE: u32 = 1;
-pub const TEXTURE: u32 = 2;
-/// The result of one of the program's steps.
+/// The result of one of the program's steps. From 2 to 4 are a texture's words.
 pub const STEP: u32 = 5;
 
 /// A value the CPU computes once per draw: `STEPS` in `compiler/src/once.ts`.
@@ -45,12 +44,13 @@ pub struct Program {
     pub arrays: Vec<[u32; 2]>,
     pub varyings: u8,
     pub threaded: bool,
-    pub length: usize,
 }
 pub struct Material {
     pub name: String,
     /// The vertex programs write a point's size.
     pub sized: bool,
+    /// The vertex word each of the mesh's buffers starts with.
+    pub streams: Vec<u32>,
     pub fs: Program,
     pub vs: Program,
     pub cs: Program,
@@ -76,7 +76,7 @@ impl Reader<'_> {
         bytes.truncate(len);
         String::from_utf8(bytes).map_err(io::Error::other)
     }
-    fn program(&mut self, heap: &mut Firmware) -> io::Result<Program> {
+    fn program(&mut self, heap: &mut Heap) -> io::Result<Program> {
         let (threaded, varyings, uniforms, length) = (self.word()? == 1, self.word()? as u8, self.word()?, self.word()? as usize);
         let uniforms = (0..uniforms).map(|_| Ok((self.word()?, self.word()?))).collect::<io::Result<Vec<_>>>()?;
         let count = self.word()?;
@@ -96,19 +96,23 @@ impl Reader<'_> {
         for _ in 0..length * 2 {
             code.extend(self.word()?.to_le_bytes());
         }
-        Ok(Program { code: heap.upload(&code, 64)?.bus, uniforms, steps, arrays, varyings, threaded, length })
+        Ok(Program { code: heap.upload(&code, 64)?.bus, uniforms, steps, arrays, varyings, threaded })
     }
 }
 
 impl Bundle {
-    pub fn load(bytes: &[u8], heap: &mut Firmware) -> io::Result<Self> {
+    pub fn load(bytes: &[u8], heap: &mut Heap) -> io::Result<Self> {
         let mut r = Reader(bytes);
-        if (r.word()?, r.word()?) != (0x4234_4356, 2) {
+        if (r.word()?, r.word()?) != (0x4234_4356, 3) {
             return Err(io::Error::other("not a program bundle"));
         }
         let count = r.word()?;
         let materials = (0..count)
-            .map(|_| Ok(Material { name: r.text()?, sized: r.word()? == 1, fs: r.program(heap)?, vs: r.program(heap)?, cs: r.program(heap)? }))
+            .map(|_| {
+                let (name, sized, count) = (r.text()?, r.word()? == 1, r.word()?);
+                let streams = (0..count).map(|_| r.word()).collect::<io::Result<_>>()?;
+                Ok(Material { name, sized, streams, fs: r.program(heap)?, vs: r.program(heap)?, cs: r.program(heap)? })
+            })
             .collect::<io::Result<_>>()?;
         let count = r.word()?;
         let names = (0..count).map(|_| r.text()).collect::<io::Result<_>>()?;

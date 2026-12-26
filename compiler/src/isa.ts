@@ -94,7 +94,7 @@ export function show(i: Inst): string {
     mux < 6 ? `r${mux}${mux === 4 && i.pm ? un : ""}`
     : mux === MUX_A ? ((i.raddrA ?? 39) < 32 ? `a${i.raddrA}${i.pm ? "" : un}` : name(R, i.raddrA ?? 39))
     : i.imm !== undefined ? immText
-    : (i.raddrB ?? 39) < 32 ? `b${i.raddrB}` : (i.raddrB === 41 ? "y" : name(R, i.raddrB ?? 39));
+    : (i.raddrB ?? 39) < 32 ? `b${i.raddrB}` : (i.raddrB === 41 ? "y" : i.raddrB === 42 ? "rev" : name(R, i.raddrB ?? 39));
   const dst = (d: number, file: "a" | "b", pack: string) => (d < 32 ? `${file}${d}` : name(W, d)) + pack;
   const packText = i.pack ? `.${name(i.pm ? PACK_MUL : PACK_A, i.pack)}` : "";
   const alu = (a: Alu<string> | undefined, file: "a" | "b", mul: boolean) => {

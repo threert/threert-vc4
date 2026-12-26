@@ -1,7 +1,7 @@
 //! The panel: dumb buffers the V3D block renders into, flipped at vblank.
 use crate::{
     gpu::Target,
-    mem::{DevMem, BUS_ALIAS},
+    mem::{physical, BUS_ALIAS},
 };
 use drm::{
     buffer::{Buffer, DrmFourcc},
@@ -65,15 +65,13 @@ pub struct Panel {
     pub pages: Vec<Page>,
     lit: bool,
     pending: bool,
-    /// When the last flip happened, on the monotonic clock.
+    /// When the last flip happened, on the monotonic clock, and when it was due.
     shown: Duration,
+    due: Duration,
 }
 
-/// The CMA region, from the kernel's log line at boot.
-const CMA: (u32, usize) = (0x0a40_0000, 64 << 20);
-
 impl Panel {
-    pub fn open(mem: &DevMem, pages: usize) -> io::Result<Self> {
+    pub fn open(pages: usize) -> io::Result<Self> {
         let card = Card(OpenOptions::new().read(true).write(true).open("/dev/dri/card0")?);
         let resources = card.resource_handles()?;
         let output = resources
@@ -87,29 +85,18 @@ impl Panel {
         let crtc = encoder.crtc().or_else(|| resources.filter_crtcs(encoder.possible_crtcs()).first().copied()).ok_or_else(|| io::Error::other("no CRTC"))?;
         let old = card.get_crtc(crtc)?;
         let size = [mode.size().0 as u32, mode.size().1 as u32];
-        let mut panel = Self { card, crtc, connector: output.handle(), mode, old, size, pitch: 0, pages: Vec::new(), lit: false, pending: false, shown: Duration::ZERO };
-        let cma = mem.map(CMA.0, CMA.1)?;
-        for n in 0..pages {
+        let mut panel = Self { card, crtc, connector: output.handle(), mode, old, size, pitch: 0, pages: Vec::new(), lit: false, pending: false, shown: Duration::ZERO, due: Duration::ZERO };
+        for _ in 0..pages {
             // Texture units read plain rows when a power of two apart (HW-2898).
             let mut buffer = panel.card.create_dumb_buffer((size[0].next_power_of_two(), size[1]), DrmFourcc::Xrgb8888, 32)?;
             panel.pitch = buffer.pitch();
-            // KMS does not tell a buffer's address: write a mark and look for it.
-            let mark = [0x7ec0_0000 ^ n as u32, std::process::id(), 0x5eed_c0de, 0x1234_0000 + n as u32];
-            {
+            let bus = {
                 let mut map = panel.card.map_dumb_buffer(&mut buffer)?;
                 map.fill(0);
-                for (bytes, word) in map.chunks_exact_mut(4).zip(mark) {
-                    bytes.copy_from_slice(&word.to_le_bytes());
-                }
-            }
-            #[cfg(target_arch = "aarch64")]
-            unsafe {
-                std::arch::asm!("dsb sy")
+                physical(map.as_mut_ptr())? | BUS_ALIAS
             };
-            let at = (0..CMA.1).step_by(4096).find(|&at| (0..4).all(|w| cma.read(at + w * 4) == mark[w]));
-            let at = at.ok_or_else(|| io::Error::other("a dumb buffer is not in the CMA region"))?;
             let fb = panel.card.add_planar_framebuffer(&Xbgr(&buffer, size), FbCmd2Flags::empty())?;
-            panel.pages.push(Page { buffer, fb, bus: (CMA.0 + at as u32) | BUS_ALIAS });
+            panel.pages.push(Page { buffer, fb, bus });
         }
         Ok(panel)
     }
@@ -141,16 +128,21 @@ impl Panel {
         }
         Ok(())
     }
-    /// As `flip`, `refreshes` or more after the flip before it.
+    /// As `flip`, `refreshes` after the time the flip before it was due at. So a
+    /// frame that came a refresh late is followed by one that comes earlier.
     pub fn flip_after(&mut self, page: usize, refreshes: u32) -> io::Result<()> {
         self.wait()?;
         if refreshes > 1 {
             let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
             unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
             let now = Duration::new(now.tv_sec as u64, now.tv_nsec as u32);
+            let refresh = self.refresh();
+            let behind = (self.shown.saturating_sub(self.due).as_secs_f32() / refresh.as_secs_f32()).round();
+            // More is not made up for.
+            let behind = if behind > refreshes as f32 { 0.0 } else { behind };
+            self.due = self.shown + refresh.mul_f32(refreshes as f32 - behind);
             // Into the refresh before the one to show at.
-            let at = self.shown + self.refresh().mul_f32(refreshes as f32 - 0.8);
-            std::thread::sleep(at.saturating_sub(now));
+            std::thread::sleep(self.due.saturating_sub(refresh.mul_f32(0.8)).saturating_sub(now));
         }
         self.flip(page)
     }

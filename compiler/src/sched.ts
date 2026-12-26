@@ -4,7 +4,7 @@
 // order of the ready operations is their critical path plus noise; the shortest
 // of all trials is the program. Compilation is offline, so trials are cheap.
 import { type Inst, MUX_A, MUX_B, R, type Sig, SMALL_IMM, UNPACK, W } from "./isa.ts";
-import type { Op, Operand, Program } from "./lir.ts";
+import { FIFO, slotsOf, type Op, type Operand, type Program } from "./lir.ts";
 
 export interface Options {
   /** Two threads per QPU: 16 registers of each file, a switch per texture phase. */
@@ -171,6 +171,7 @@ class Trial {
       if (op.sig ? this.requests[unit(op)]![0] !== op.request : this.openRequest !== undefined && this.openRequest !== op.request) return false;
     }
     if (op.sf && this.flagsOwner !== undefined && this.flagsLeft > 0) return false;
+    if (op.sf && this.info.flagsAhead[op.id]!.some((id) => this.issued[id]! < 0)) return false;
     if (isTlb(op) && this.t < 2) return false;
     if (op.out === W.z && this.left > this.info.tail + Z_GAP * 2) return false;
     return true;
@@ -285,8 +286,11 @@ class Trial {
       next.dsts.push([op.dst!, { file: "r4", n: 4, ready: this.t + 1 }]);
       return next;
     }
-    const limit = this.o.threaded ? 2 : 4;
-    if ((op.out === W.t0t || op.out === W.t1t) && this.requests[unit(op)]!.length >= limit) return;
+    if (op.out === W.t0t || op.out === W.t1t) {
+      const waiting = this.requests[unit(op)]!, alone = this.o.threaded ? 1 : 2;
+      const slots = [...waiting, op.request!].reduce((sum, r) => sum + this.info.slots.get(r)!, 0);
+      if (waiting.length >= FIFO.requests * alone || slots > FIFO.slots * alone) return;
+    }
     if (op.r4) {
       const next = this.encode(slot, op, undefined);
       if (next) next.dsts.push([op.dst!, { file: "r4", n: 4, ready: this.t + 3 }]);
@@ -440,6 +444,7 @@ class Trial {
       case "r5": return 5;
       case "x": return portA(R.x) ? ((slot.aPlain = true), MUX_A) : undefined;
       case "y": return portB(R.y) ? MUX_B : undefined;
+      case "rev": return portB(R.rev) ? MUX_B : undefined;
       case "vpm": return either(R.vpm);
     }
   }
@@ -544,8 +549,12 @@ interface Info {
    *  field for r4, so the value has to stay there. */
   r4only: boolean[];
   unpacked: boolean[]; packedA: boolean[]; partners: number[][]; flagUsers: number[];
+  /** Of an operation that sets the flags: the others that what waits for them
+   *  waits for as well. There is one set of flags, so those have to go first. */
+  flagsAhead: number[][];
   /** Operations from the depth test on. */
   tail: number;
+  slots: Map<number, number>;
 }
 function analyze(p: Program, latency: number): Info {
   const uses = Array(p.regs).fill(0), defs = Array(p.regs).fill(0), lastPhase = Array(p.regs).fill(0);
@@ -583,7 +592,31 @@ function analyze(p: Program, latency: number): Info {
     if (!def || !list.length) return 99;
     return Math.max(...list.map((u) => Math.abs(height[def.id]! - height[u.id]!))) + (list.length - 1);
   });
-  return { uses, defs, height, near, lastPhase, unpacked, r4only, packedA, partners, flagUsers, tail };
+  return { uses, defs, height, near, lastPhase, unpacked, r4only, packedA, partners, flagUsers, tail, flagsAhead: ahead(p), slots: slotsOf(p.ops) };
+}
+function ahead(p: Program): number[][] {
+  const setters = p.ops.filter((op) => op.sf).map((op) => op.id), size = (setters.length + 31) >> 5;
+  const writers: number[][] = Array.from({ length: p.regs }, () => []);
+  // Bits of the setters that each operation comes after.
+  const behind = p.ops.map(() => new Uint32Array(size));
+  const place = new Map(setters.map((id, n) => [id, n]));
+  const join = (into: Uint32Array, id: number): void => {
+    behind[id]!.forEach((b, n) => { into[n]! |= b; });
+    const n = place.get(id);
+    if (n !== undefined) into[n >> 5]! |= 1 << (n & 31);
+  };
+  for (const op of p.ops) {
+    const own = behind[op.id]!;
+    for (const id of op.after) join(own, id);
+    if (op.flags !== undefined) join(own, op.flags);
+    for (const s of op.src) if (s.k === "v") for (const id of writers[s.v]!) join(own, id);
+    if (op.dst !== undefined) writers[op.dst]!.push(op.id);
+  }
+  const out: number[][] = p.ops.map(() => []);
+  for (const op of p.ops) if (op.flags !== undefined) setters.forEach((id, n) => { if (id !== op.flags && behind[op.id]![n >> 5]! >>> (n & 31) & 1 && !out[op.flags!]!.includes(id)) out[op.flags!]!.push(id); });
+  // Two that wait for each other cannot be helped here.
+  for (const id of setters) out[id] = out[id]!.filter((other) => !out[other]!.includes(id));
+  return out;
 }
 
 export function compile(p: Program, options: Options = {}): Compiled {

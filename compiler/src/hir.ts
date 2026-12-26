@@ -2,7 +2,7 @@
 // 32-bit value per pixel; vectors are arrays of nodes. Equal nodes are one node.
 import { ADD_OPS, bits, float, MUL_OPS, type Cond } from "./isa.ts";
 
-export type Leaf = "const" | "uniform" | "varying" | "flat" | "attribute" | "w" | "z" | "x" | "y";
+export type Leaf = "const" | "uniform" | "varying" | "flat" | "attribute" | "w" | "z" | "x" | "y" | "rev";
 export type Sfu = "recip" | "recipsqrt" | "exp" | "log";
 export interface Node {
   id: number;
@@ -36,7 +36,7 @@ export class Graph {
   varying(key: string): Node { return this.make("varying", [], { key }); }
   flat(key: string): Node { return this.make("flat", [], { key }); }
   attribute(key: string): Node { return this.make("attribute", [], { key }); }
-  leaf(op: "w" | "z" | "x" | "y"): Node { return this.make(op, []); }
+  leaf(op: "w" | "z" | "x" | "y" | "rev"): Node { return this.make(op, []); }
 
   value(n: Node): number | undefined { return n.op === "const" ? float(n.word!) : undefined; }
 
@@ -117,6 +117,40 @@ export class Graph {
   }
   /** Two floats as halves of one word. */
   pack16(a: Node, b: Node): Node { return this.make("pack16", [a, b]); }
+}
+
+/** Expressions apart from a graph, as plain data: each node is its operation,
+ *  the places of its arguments, and its word, key, part and condition. */
+export type Portable = [op: string, args: number[], rest?: Pick<Node, "word" | "key" | "part" | "cond">][];
+/** Writes what `roots` need into `out`; returns where the roots are. */
+export function lift(roots: Node[], out: Portable, places: Map<Node, number>): number[] {
+  const walk = (n: Node): number => {
+    let at = places.get(n);
+    if (at === undefined) {
+      const { op, word, key, part, cond } = n, args = n.args.map(walk);
+      const rest = Object.fromEntries(Object.entries({ word, key, part, cond }).filter(([, v]) => v !== undefined));
+      at = out.push(Object.keys(rest).length ? [op, args, rest] : [op, args]) - 1;
+      places.set(n, at);
+    }
+    return at;
+  };
+  return roots.map(walk);
+}
+/** The inverse: a function from places to nodes of `g`. `leaf` may put another
+ *  node where a named one stood. */
+export function plant(g: Graph, from: Portable, leaf: (op: string, key: string) => Node | undefined): (at: number) => Node {
+  const made: Node[] = [];
+  const get = (at: number): Node => {
+    if (made[at]) return made[at]!;
+    const [op, places, rest] = from[at]!;
+    const own = rest?.key !== undefined && op !== "tex" ? leaf(op, rest.key) : undefined;
+    if (own) return (made[at] = own);
+    const args = places.map(get), [a, b] = args as [Node, Node];
+    // The arguments' order and what folds depend on the graph.
+    const again: Record<string, () => Node> = { fadd: () => g.add(a, b), fsub: () => g.sub(a, b), fmul: () => g.mul(a, b), fmin: () => g.min(a, b), fmax: () => g.max(a, b) };
+    return (made[at] = again[op]?.() ?? g.make(op, args, rest));
+  };
+  return get;
 }
 
 /** Operations the CPU does as well. */

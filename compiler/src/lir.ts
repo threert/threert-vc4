@@ -8,7 +8,7 @@ export type Operand =
   | { k: "u"; key: string }
   | { k: "vary"; key: string }
   | { k: "r5" }
-  | { k: "x" } | { k: "y" } | { k: "vpm" };
+  | { k: "x" } | { k: "y" } | { k: "rev" } | { k: "vpm" };
 
 export interface Op {
   id: number;
@@ -153,7 +153,7 @@ class Builder {
     switch (n.op) {
       case "const": return { k: "c", word: n.word! };
       case "uniform": return { k: "u", key: n.key! };
-      case "x": case "y": {
+      case "x": case "y": case "rev": {
         const dst = this.reg();
         this.mov({ k: n.op }, dst);
         return { k: "v", v: dst };
@@ -336,6 +336,7 @@ function assignPhases(ops: Op[]): number {
   }
   // Loads happen right after their request's phase, and results written in
   // parts stay together.
+  spreadRequests(ops, ops.filter(load), early, last);
   for (const op of ops) if (load(op)) op.phase = early.get(op)!;
   for (let changed = true; changed; ) {
     changed = false;
@@ -344,15 +345,55 @@ function assignPhases(ops: Op[]): number {
   return last + 1;
 }
 
-/** Each of a slice's two TMUs has a FIFO of four requests per QPU, two per
- *  thread, and a cache of its own. Requests of a phase alternate between them. */
+/** What a TMU's FIFO holds for one thread: requests, and slots for the s, t and
+ *  b they write. More than that stops the block for good. One program alone on
+ *  its QPU has twice as much. */
+export const FIFO = { requests: 2, slots: 4 };
+/** Slots each request takes. */
+export const slotsOf = (ops: Op[]): Map<number, number> => {
+  const slots = new Map<number, number>();
+  for (const op of ops) if (op.request !== undefined && !op.sig) slots.set(op.request, (slots.get(op.request) ?? 0) + 1);
+  return slots;
+};
+/** The TMU for each request of a phase, by its slots: one after the other from
+ *  `first` on, or as evenly as it goes. Undefined when a FIFO would overflow. */
+function units(slots: number[], first: number): number[] | undefined {
+  const load = (way: number[]) => [0, 1].map((u) => {
+    const mine = slots.filter((_, n) => way[n] === u);
+    return mine.length > FIFO.requests ? Infinity : mine.reduce((a, b) => a + b, 0);
+  });
+  const worst = (way: number[]) => Math.max(...load(way));
+  const turns = slots.map((_, n) => (n + first) % 2);
+  if (worst(turns) <= FIFO.slots) return turns;
+  if (slots.length > FIFO.requests * 2) return;
+  const ways = Array.from({ length: 1 << slots.length }, (_, bits) => slots.map((_, n) => (bits >> n) & 1)).sort((a, b) => worst(a) - worst(b));
+  return worst(ways[0]!) <= FIFO.slots ? ways[0] : undefined;
+}
+/** Requests that do not fit into a phase's FIFOs wait for the next one, if the
+ *  users of their texels let them. `early` has the phase of each load. */
+function spreadRequests(ops: Op[], loads: Op[], early: Map<Op, number>, last: number): void {
+  const slots = slotsOf(ops);
+  for (let phase = 1; phase <= last; phase++) {
+    for (;;) {
+      const here = loads.filter((op) => early.get(op) === phase);
+      const need = here.map((op) => slots.get(op.request!)!);
+      if (units(need, phase - 1)) break;
+      const free = here.filter((op) => op.phase > phase);
+      const enough = free.filter((op) => units(need.filter((_, n) => here[n] !== op), phase - 1));
+      const next = enough[0] ?? free[0];
+      if (!next) break;
+      early.set(next, phase + 1);
+    }
+  }
+}
+/** Each of a slice's two TMUs has a FIFO and a cache of its own: the requests of
+ *  a phase take turns. */
 function shareUnits(ops: Op[]): void {
-  const asked = new Map<number, number>(), second = new Set<number>();
-  for (const op of ops) {
-    if (op.out !== W.t0s) continue;
-    const n = asked.get(op.phase) ?? op.phase;
-    asked.set(op.phase, n + 1);
-    if (n % 2) second.add(op.request!);
+  const slots = slotsOf(ops), phases = new Map<number, number[]>(), second = new Set<number>();
+  for (const op of ops) if (op.out === W.t0s) phases.set(op.phase, [...(phases.get(op.phase) ?? []), op.request!]);
+  for (const [phase, requests] of phases) {
+    const way = units(requests.map((r) => slots.get(r)!), phase) ?? requests.map((_, n) => (n + phase) % 2);
+    requests.forEach((r, n) => way[n] && second.add(r));
   }
   for (const op of ops) {
     if (op.request === undefined || !second.has(op.request)) continue;
