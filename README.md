@@ -7,6 +7,7 @@ Three.js on VideoCore IV without OpenGL ES. `compiler/` turns **TSL node graphs 
 | `compiler/src/tsl.ts` | three's live node graph to scalar expressions |
 | `compiler/src/hir.ts`, `once.ts` | folding, common subexpressions, and uniform-only expressions moved to the CPU |
 | `compiler/src/lir.ts`, `sched.ts` | instructions; a randomised list scheduler with register allocation, dual issue, texture phases, two threads and the chip's errata |
+| `compiler/src/cg.ts` | **the same materials as Cg for the PlayStation Vita's GXM**: scalars gathered into vectors, half precision where the range allows it, attributes, samplers and uniforms by name |
 | `compiler/src/sim.ts` | a QPU simulator the tests run every program on |
 | `src/gpu.rs`, `cl.rs`, `v3d.rs` | binning and render lists, uniform streams, the block's registers |
 | `src/soft.rs` | the V3D block in software: the same control lists and QPU programs on a computer without one |
@@ -37,13 +38,25 @@ The scripts reach the device as `zero` through the ssh configuration in `VC4_SSH
 
 What limits this chip: a pixel waits for SDRAM more often than for arithmetic, so textures are ETC1 or two bytes per texel, mipmapped, and read one phase after another. All lit materials run per pixel at 1280×720 with 4x multisampling. The tile buffer's 16x decimated store stops the block in multisample mode, whatever format it writes; the glow reads the finished picture instead, whose rows are a power of two apart (erratum HW-2898).
 
+## One set of materials, two machines
+
+`scenes/edinburgh/materials.ts` and `models.ts` describe every surface of the walk once, in TSL. `materials.ts` compiles them for the VideoCore IV and `vita.ts` for the PlayStation Vita; neither machine has a shader of its own. A material is a node graph, a layout of attributes and names of textures and uniforms. The two back ends share `tsl.ts`, `hir.ts` and `once.ts`: tracing, folding, and moving expressions of uniforms to the CPU.
+
+```sh
+bun scenes/edinburgh/vita.ts <EdinburghRT checkout>            # programs, compiled by the Vita: edrt-materials.bin
+uv run ... python scenes/edinburgh/vita.py <checkout>          # vertices of 20 bytes and textures by name
+bun scenes/edinburgh/vita.ts <checkout> road --show            # one material's Cg and its instruction counts
+```
+
+What differs is data: ETC1 or BC1 to BC5, 1280×720 or 960×544, budgets of triangles, and the bias of a texture's level of detail. The two pictures of one evening pose, with both cars and wet setts, have a mean colour within 1 % of each other.
+
 ## The walk
 
 EdinburghRT's own `play.ts` runs in QuickJS: the traveller, the camera, pedestrians, both cars, the clock, the weather and the tour. The runtime draws what it says.
 
 **The HUD is EdinburghRT's too** (`walk/hud.tsx`): sticks, buttons and the name of the stop, as components of PocketJS. `scenes/edinburgh/game.ts` compiles it with ThreeRT's `cli/src/hud.ts` into `hud.js`, a script in the realm of `walk.js` that shares the game's modules with it. PocketJS lays the tree out at 640×360 with two pixels to a logical one; `src/ui` makes triangles of its draw list over one atlas of 1024×512 texels, sends the 4 KB tiles of it that changed, and draws them last in the view's pass. **What the HUD painted takes a finger until it lifts**, and the scene gets the others: PocketJS's `hitTest` says which. This program knows no stick and no button.
 
-The survey of the street has 4.3 million triangles, of which 2.5 million can be seen from where a camera can go. **What shows is decided on the build machine**: for every cell of 2 × 2 m, `sight` draws the street around 16 eyes on the host's GPU, picks a level of detail for each piece so that no picture shows more than 26,000 triangles of the street, and keeps the list of triangles that cover a pixel. The device reads the lists of the cells around the camera and draws them; it does no visibility tests of its own. Paving nearer than 7 m has one level in every cell, and two more up to 16 m: a camera that turns around a person crosses 12 to 20 cells, and each stone that changes its level at a crossing jumps. Slabs begin at their finest level, because the next one closes the joints between them; setts begin at their third, which is still one piece for each stone. The first levels take their light from the top of the same stone in the full survey. Wet ground has a list of its own for the mirror image.
+The survey of the street has 4.3 million triangles, of which 2.5 million can be seen from where a camera can go. **What shows is decided on the build machine**: for every cell of 2 × 2 m, `sight` draws the street around 16 eyes on the host's GPU, picks a level of detail for each piece so that no picture shows more than 26,000 triangles of the street, and keeps the list of triangles that cover a pixel. The device reads the lists of the cells around the camera and draws them; it does no visibility tests of its own. Paving nearer than 7 m has one level in every cell, and two more up to 16 m: a camera that turns around a person crosses 12 to 20 cells, and each stone that changes its level at a crossing jumps. Slabs begin at their finest level, because the next one closes the joints between them; setts begin at their third, which is still one piece for each stone. The first levels take their light from the top of the same stone in the full survey. Wet ground has a list of its own for the mirror image, taken from eyes below the street. Triangles under the paving are left out there: one of the slabs below the setts would hide the whole street from an eye that a standing camera has mirrored.
 
 Levels of detail follow what the thing is (`scenes/edinburgh/lods.py`): stones of a wall become the rectangle of their front and then join along their course, the sides of stones and setts end 2 to 4 cm behind the face, twigs become triangles that come to a point, letters keep their shape until they go, and everything else goes through meshoptimizer with the baked light as an attribute. A stone keeps its own light in every level that draws it alone; where stones join, a corner takes the mean light of the wall around it.
 
