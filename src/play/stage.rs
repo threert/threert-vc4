@@ -153,13 +153,17 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
         let mut make = || -> io::Result<()> {
             let (mut clock, mut count, mut part, mut from) = (0.0f32, 0, Part::default(), 0.0f32);
             let mut input = Input::default();
+            let mut lag = 0.0f32;
             while start.elapsed().as_secs_f32() < show.seconds && !touch::stopped() && !pad.leave {
                 let Ok((slot, mut took)) = freed.recv() else { break };
                 // Even steps of time for even steps on the panel.
                 let now = start.elapsed().as_secs_f32();
                 let late = now - clock - step;
                 let dt = if pace > 0 && late.abs() < 2.5 * step { step } else { (now - clock).clamp(0.001, 0.1) };
-                part.late += (late > 1.5 * step) as usize;
+                // Frames shown later than the one before: a lag that stays is none.
+                part.late += ((late - lag) > 0.5 * step) as usize;
+                lag = late;
+                let since = if count == 0 { -1.0 } else { clock };
                 clock = if dt == step { clock + step } else { now };
                 if show.controls {
                     if let Some(fingers) = &mut fingers {
@@ -167,7 +171,7 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                         input = pad.read(&fingers.down(), dt);
                     }
                 }
-                let pressed = show.script.input(clock);
+                let pressed = show.script.input(since, clock);
                 input.buttons |= pressed.buttons;
                 for (a, b) in input.sticks.iter_mut().zip(pressed.sticks) {
                     *a = if b != 0.0 { b } else { *a };

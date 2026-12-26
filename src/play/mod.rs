@@ -40,15 +40,16 @@ impl Script {
                     let (name, when) = t.split_once('@').unwrap_or((t, "0"));
                     let (from, to) = when.split_once('-').unwrap_or((when, when));
                     let from = from.parse().unwrap_or(0.0);
-                    (name.to_string(), from, to.parse().unwrap_or(from) + TICK * 0.5)
+                    (name.to_string(), from, to.parse().unwrap_or(from))
                 })
                 .collect(),
         )
     }
-    fn input(&self, t: f32) -> Input {
+    /// What is pressed in the time after `since` up to `t`.
+    fn input(&self, since: f32, t: f32) -> Input {
         let mut input = Input::default();
         for (name, from, to) in &self.0 {
-            if t + TICK * 0.5 < *from || t > *to {
+            if t < *from || since >= *to {
                 continue;
             }
             input.buttons |= match name.as_str() {
@@ -155,7 +156,7 @@ fn stills(dir: &str, s: &Setup) -> io::Result<()> {
     let mut state = State::default();
     for (n, &at) in shots.iter().enumerate() {
         while t < at + TICK * 0.5 {
-            let input = s.script.input(t);
+            let input = s.script.input(t - TICK * 0.5, t + TICK * 0.5);
             state = game.tick(TICK, Input { jump: input.jump.max((t == 0.0) as u32), ..input })?;
             t += TICK;
         }
