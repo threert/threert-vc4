@@ -302,8 +302,9 @@ def shallow(rows, unit, faces, part, shape, some, depth):
     return made
 
 
-def rectangles(rows, unit, position, uv, faces, shape, some, error):
-    """The parts `some` as the rectangle of their front."""
+def rectangles(rows, unit, position, uv, faces, part, shape, some, error):
+    """The parts `some` as the rectangle of their front. Each corner has the light
+    of the nearest one the stone has there."""
     face, axes, low, high = courses(shape, some, error)
     places = np.stack([np.where([x, y, True], high, low) for x, y in ((0, 0), (1, 0), (1, 1), (0, 1))], 1)
     p = np.einsum("nck,nkj->ncj", places, axes)
@@ -318,6 +319,16 @@ def rectangles(rows, unit, position, uv, faces, shape, some, error):
     made = np.repeat(rows[a][:, None], 4, 1)
     made[:, :, :6] = np.rint(p / unit).clip(-32767, 32767).astype("<i2").view("u1").reshape(-1, 4, 6)
     made[:, :, 8:12] = (np.rint(at * 256) / 256).astype("<f2").view("u1").reshape(-1, 4, 4)
+    if len(face) == len(some):
+        # Parts lie far apart along a fourth axis.
+        e1, e2 = position[faces[:, 1]] - position[faces[:, 0]], position[faces[:, 2]] - position[faces[:, 0]]
+        n = cross(e1, e2)
+        front = (n * shape[1][part, 2]).sum(1) > 0.7 * np.linalg.norm(n, axis=1)
+        front[face] = True
+        known, own = faces[front].reshape(-1), np.repeat(part[front], 3)
+        tree = cKDTree(np.c_[position[known], own * 1000.0])
+        near = tree.query(np.c_[p.reshape(-1, 3), np.repeat(some, 4) * 1000.0])[1]
+        made[:, :, 12:18] = rows[known[near], 12:18].reshape(-1, 4, 6)
     return made[:, [0, 1, 2, 0, 2, 3]].reshape(-1, 20)
 
 
@@ -401,7 +412,7 @@ def pieces(job):
                         corners.append(level(rows, position, uv, mine[some], min(error, 0.3 * size), material))
                 some = np.flatnonzero(flat & (owner == g) & (most > error))
                 if len(some):
-                    corners.append(rectangles(rows, unit, position, uv, faces, shape, some, error))
+                    corners.append(rectangles(rows, unit, position, uv, faces, part, shape, some, error))
                 for size in (0.05, 0.1, 0.2, 0.4, 0.8):
                     some = (stone & (least >= size) & ((least < size * 2) | (size == 0.8)))[its]
                     if some.any():

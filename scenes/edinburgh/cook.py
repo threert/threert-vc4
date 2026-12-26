@@ -485,12 +485,28 @@ LIFTED = (1, 3, 5, 6)
 JOINT = 0.9
 
 
+def spread(size):
+    """Points on faces of `size`, the root of their area, two or more to a length
+    of 1: the face of each and its share of the corners."""
+    many = np.ceil(size * 2).clip(1, 12).astype("i8")
+    faces, shares = [], []
+    for n in np.unique(many):
+        i, j = (a.ravel() for a in np.mgrid[:n, :n])
+        # The middles of the n * n triangles that a face splits into.
+        up, down = i + j < n, i + j < n - 1
+        at = np.concatenate([np.stack([i, j], 1)[up] + 1 / 3, np.stack([i, j], 1)[down] + 2 / 3]) / n
+        mine = np.flatnonzero(many == n)
+        faces.append(np.repeat(mine, len(at)))
+        shares.append(np.tile(np.c_[at, 1 - at.sum(1)], (len(mine), 1)).astype("f4"))
+    return np.concatenate(faces), np.concatenate(shares)
+
+
 def soften(table, vertices, faces):
     """Every stone of the survey has a colour of its own, and walls are stones
     before a dark backing. Coarse levels span several stones, and the backing
     comes through between them. So a corner of a coarse level takes the mean of
-    all faces around it that look the same way, the brighter ones above all, and
-    moves out of the wall a little. A backing, which has one mesh for all levels,
+    all stones around it that look the same way, and moves out of the wall a
+    little. A backing, which has one mesh for all levels,
     is no darker than joints are. The order of vertices and faces stays."""
     words = table.view("<u4").reshape(-1, 6 + 4 * len(ERRORS))
     origin, unit = words[:, :3].copy().view("<f4"), words[:, 3].copy().view("<f4")
@@ -520,13 +536,16 @@ def soften(table, vertices, faces):
     light = vertices[:, 12:18].astype("f4")
     # Out of the backing's way.
     lift = np.where(np.isin(material, LIFTED), np.array(LIFT)[level], 0) / unit[owner]
+    back = np.minimum(np.array(ERRORS)[level] + 0.01, 0.1) / unit[owner]
     codes = vertices[:, :6].copy().view("<u2").astype("i8")
     _, weld = np.unique(codes[:, 0] | codes[:, 1] << 16 | codes[:, 2] << 32, return_inverse=True)
     _, weld = np.unique(weld.ravel() * len(spans) + by_vertex, return_inverse=True)
     weld = weld.ravel()
     out = np.stack([np.bincount(weld, full[:, d])[weld] for d in range(3)], 1)
     out /= np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-20)
-    # What is no higher than the paving beside it stays behind the kerb.
+    # What is no higher than the paving beside it stays behind the kerb. A wall
+    # that bends is straight in a coarse level, and so as far in front of itself
+    # as the level's error: it draws back by that.
     walls = np.flatnonzero((lift > 0)[by_face])
     part = np.zeros(weld.max() + 1, "i8")
     part[weld[corner[walls]]] = lods.parts(weld[corner[walls]])[:, None] + 1
@@ -534,13 +553,20 @@ def soften(table, vertices, faces):
     top = np.full(part.max() + 1, -np.inf)
     np.maximum.at(top, part, place[:, 2])
     paving = np.flatnonzero((np.isin(material, (9, 10, 11)) & (level == 0))[by_face] & (normal[:, 2] > 0.7))
-    distance, near = cKDTree(centre[paving, :2]).query(place[:, :2], 4, distance_upper_bound=1, workers=-1)
-    beside = np.where(np.isfinite(distance), np.append(centre[paving, 2], -np.inf)[near], -np.inf).max(1)
+    # Slabs of a kerb are long: their corners tell where they are, too.
+    known = np.concatenate([centre[paving], place[corner[paving]].reshape(-1, 3)])
+    known = known[np.unique((known * 20).round().astype("i8"), axis=0, return_index=True)[1]]
+    tree = cKDTree(known[:, :2])
+    beside = np.full(len(place), -np.inf)
+    some = np.flatnonzero((lift > 0)[by_vertex])
+    for some in np.array_split(some, len(some) // 500_000 + 1):
+        distance, near = tree.query(place[some, :2], 24, distance_upper_bound=1, workers=-1)
+        beside[some] = np.where(np.isfinite(distance), np.append(known[:, 2], -np.inf)[near], -np.inf).max(1)
     low = np.zeros(len(top), bool)
     low[part[beside > top[part] - 0.1]] = True
     low[0] = False
     print(f"  {low.sum()} of {len(low) - 1} parts of walls lie under the paving")
-    moved = vertices[:, :6].copy().view("<i2") + out * np.where(low[part], 0, lift[by_vertex])[:, None]
+    moved = vertices[:, :6].copy().view("<i2") + out * np.where(low[part], -back[by_vertex], lift[by_vertex])[:, None]
     vertices[:, :6] = np.rint(moved).clip(-32767, 32767).astype("<i2").view("u1")
     light[:, 3] -= 128
     light *= np.abs(light)
@@ -548,19 +574,23 @@ def soften(table, vertices, faces):
     TURN = 1.4
     for group in ((1, 2, 3, 4, 5, 6), (9, 10, 11)):
         mine = np.isin(material, group)
-        source = np.flatnonzero((mine & (level == 0))[by_face])
-        colour = light[corner[source]].mean(1)
-        bright = area[source] * (colour[:, :3].sum(1) + 1)
         backing = mine & (shared >= 5) & np.isin(material, LIFTED)
+        source = np.flatnonzero((mine & (level == 0) & ~backing)[by_face])
         for l, radius in enumerate(AROUND):
             target = np.flatnonzero((mine & (level == l) if l else backing)[by_vertex])
             radius = radius or 0.9
-            if l == 1 or not len(target):
+            # Paving is stone by stone up to level 4 and walls are up to 3, with the
+            # stones' own colours.
+            if 0 < l < (5 if group[0] == 9 else 4) or not len(target):
                 continue
-            tree = cKDTree(np.hstack([centre[source] / radius, normal[source] * TURN]).astype("f4"), balanced_tree=False)
+            of, at = spread(np.sqrt(area[source]) / radius)
+            of = source[of]
+            colour = (light[corner[of]] * at[:, :, None]).sum(1)
+            size = area[of] / np.bincount(of, minlength=len(area))[of]
+            tree = cKDTree(np.hstack([(place[corner[of]] * at[:, :, None]).sum(1) / radius, normal[of] * TURN]).astype("f4"), balanced_tree=False)
             for some in np.array_split(target, len(target) // 200_000 + 1):
                 distance, near = tree.query(np.hstack([place[some] / radius, full[some] * TURN]), 48, workers=-1)
-                weight = bright[near] * np.exp(-distance * distance) + 1e-20
+                weight = size[near] * np.exp(-distance * distance) + 1e-20
                 mean = (colour[near] * weight[:, :, None]).sum(1) / weight.sum(1)[:, None]
                 root = np.sign(mean) * np.sqrt(np.abs(mean))
                 if l == 0:
