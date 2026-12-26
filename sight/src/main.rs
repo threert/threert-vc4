@@ -38,6 +38,10 @@ const WET: u32 = 9;
 const WATER: u32 = 12;
 const LAND: u32 = 13;
 const AROUND: usize = 16;
+/// Paving nearer than so many metres has this level, whatever it costs. A stone
+/// that changes its level between two cells jumps, and an eye that turns around
+/// somebody crosses a dozen cells: so stones have few, and the near ones one.
+const HELD: [(f32, usize); 3] = [(7.0, 2), (11.0, 3), (16.0, 4)];
 
 struct Level {
     vertices: Range<usize>,
@@ -109,7 +113,8 @@ impl Scene {
         let focal = if kind == 1 { focal * 0.5 } else { focal };
         let distance: Vec<f32> = self.pieces.iter().map(|p| self.distance(p, eyes)).collect();
         let usable = |p: &Piece| kind == 0 || p.material < WET;
-        let fine: Vec<usize> = self.pieces.iter().zip(&distance).map(|(p, &d)| if usable(p) { (0..LEVELS).rev().find(|&l| self.error(p, l, d, focal) <= 0.35).unwrap_or(0) } else { LEVELS }).collect();
+        let held = |p: &Piece, d: f32| HELD.iter().find(|h| d < h.0 && kind == 0 && (WET..WATER).contains(&p.material)).map(|h| h.1);
+        let fine: Vec<usize> = self.pieces.iter().zip(&distance).map(|(p, &d)| if let Some(l) = held(p, d) { l } else if usable(p) { (0..LEVELS).rev().find(|&l| self.error(p, l, d, focal) <= 0.35).unwrap_or(0) } else { LEVELS }).collect();
         let look = |chosen: &[usize]| -> Vec<u32> {
             // Puddles are there after rain, and the ground under them before.
             let mut sum: Vec<u32> = Vec::new();
@@ -152,6 +157,9 @@ impl Scene {
             .collect();
         let level = |s: &Seen, price: f32| -> usize {
             let (p, first) = (&self.pieces[s.piece], fine[s.piece]);
+            if held(p, distance[s.piece]).is_some() {
+                return first;
+            }
             // A piece that is gone is off by its own size, to an eye that counts
             // `SIDE` / 2 pixels to the unit.
             let speck = 0.5 * s.area.sqrt() * focal / (gpu::SIDE / 2) as f32;
