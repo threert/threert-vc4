@@ -44,4 +44,4 @@ The survey of the street has 4.3 million triangles, of which 2.5 million can be 
 
 Levels of detail follow what the thing is (`scenes/edinburgh/lods.py`): stones of a wall become the rectangle of their front and then join along their course, the sides of stones and setts end 2 to 4 cm behind the face, twigs become triangles that come to a point, letters keep their shape until they go, and everything else goes through meshoptimizer with the baked light as an attribute.
 
-The cars' coat mirrors the street at every pixel, so their normals matter more than their shape. `scenes/edinburgh/cars.py` fits the normals of 13,500 triangles to the original 829,000 by least squares.
+The cars' coat mirrors the street at every pixel, so their normals matter more than their shape. `scenes/edinburgh/cars.py` fits the normals of 13,500 triangles to the original 829,000 by least squares, and of the two levels after it, which have the same coat and glass.

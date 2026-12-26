@@ -217,7 +217,7 @@ function effects(): Nodes[] {
 
 export const models = (display: (c: N) => N, encode: (c: N) => N): Nodes[] => [
   ...bodies(display, encode),
-  car("car", false, display), car("glass", true, display), matt("car.matt", display), matt("car.far", encode),
+  car("car", false, display), car("glass", true, display), matt("car.far", encode),
   canopy("canopy", display), canopy("canopy.far", encode), ...effects(),
 ];
 void [min, max, cross];

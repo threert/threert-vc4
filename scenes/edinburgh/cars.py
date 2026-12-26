@@ -22,7 +22,7 @@ random = np.random.default_rng(1)
 
 
 def originals():
-    """Per car: name -> (positions, normals, shade, triangles, near level)."""
+    """Per car: name -> (positions, normals, shade, triangles, levels)."""
     raw = (OUT / "cars.raw").read_bytes()
     at, cars, car = 0, [], {}
 
@@ -33,13 +33,13 @@ def originals():
 
     while at < len(raw):
         name = raw[at : at + 16].rstrip(b"\0").decode()
-        n, faces, near = struct.unpack_from("<III", raw, at + 16)
-        at += 28
+        n, faces, *near = struct.unpack_from("<5I", raw, at + 16)
+        at += 36
         if not name:
             cars.append(car)
             car = {}
             continue
-        mesh = [take("<f4", n), take("<f4", n), take("<f4", n, 1), take("<u4", faces).astype("i8"), take("<u4", near).astype("i8")]
+        mesh = [take("<f4", n), take("<f4", n), take("<f4", n, 1), take("<u4", faces).astype("i8"), *(take("<u4", count).astype("i8") for count in near)]
         if name in car:
             old = car[name]
             mesh = [np.concatenate([a, b + (len(old[0]) if k > 2 else 0)]) for k, (a, b) in enumerate(zip(old, mesh))]
@@ -59,7 +59,7 @@ def spread(p, faces, spacing, least):
 
 def fit(name, p, normals, levels, original):
     """New normals for the vertices of `levels`, which lie on `original`."""
-    points, theirs, _, triangles, _ = original
+    points, theirs, _, triangles, *_ = original
     face, where, _ = spread(points, triangles, SPACING[0], 1)
     surface = np.einsum("nk,nkj->nj", where, points[triangles[face]])
     looks = np.einsum("nk,nkj->nj", where, theirs[triangles[face]])
@@ -110,6 +110,12 @@ def main():
         for count in counts:
             levels.append(np.frombuffer(data, "<u2", count, at).reshape(-1, 3).astype("i8"))
             at += count * 2
+        # Each level but the nearest takes everything from the level before: what
+        # the Vita has for this distance shows holes at this size. The second one
+        # has the nearest wheels, which have an axle, and the nearest glass.
+        levels[2] = levels[1]
+        whole = (vertices[:, 6:9] != 0).any(1) if part % 2 == 0 else np.ones(n, bool)
+        levels[1] = np.concatenate([levels[1][~whole[levels[1]].all(1)], levels[0][whole[levels[0]].all(1)]])
         p, normals = vertices[:, :3] / 8192.0, vertices[:, 3:6] / 32766.0
         # Which mesh of the original a vertex is of: same place, same normal.
         owner, least = np.full(n, -1), np.full(n, 0.02)
@@ -122,23 +128,24 @@ def main():
         owner[(vertices[:, 6:9] != 0).any(1)] = -1
         print(["Ultra Red", "Ultra Red, glass", "Pearl White", "Pearl White, glass"][part])
         for k, name in enumerate(names):
-            points, theirs, shade, _, near = car[name]
+            points, theirs, shade, _, *near = car[name]
             if not (owner == k).any():
                 continue
-            if len(near):
-                # Vertices of its own for the near level, with the same surface.
+            if len(near[0]):
+                # Vertices of its own, with the same surface.
                 look = vertices[owner == k][:, 9:].copy().view("u1").astype("f8")
                 base = np.median(look[:, 2:5] / np.maximum(look[:, 5:], 1) * 255, 0)
-                used, corners = np.unique(near, return_inverse=True)
+                used, corners = np.unique(np.concatenate(near), return_inverse=True)
                 more = np.zeros((len(used), 12), "<i2")
                 more[:, :3] = np.rint(points[used] * 8192)
                 more[:, 3:6] = np.rint(theirs[used] * 32766)
                 root = np.sqrt(np.maximum(shade[used], 0))
                 more[:, 9:] = np.rint(np.hstack([np.tile(np.median(look[:, :2], 0), (len(used), 1)), base * root, root * 255])).clip(0, 255).astype("u1").view("<i2")
-                levels[0] = np.concatenate([levels[0][~(owner[levels[0]] == k).all(1)], corners.reshape(-1, 3) + len(vertices)])
+                for level, faces in enumerate(np.split(corners.reshape(-1, 3) + len(vertices), np.cumsum([len(f) for f in near[:-1]]))):
+                    levels[level] = np.concatenate([levels[level][~(owner[levels[level]] == k).all(1)], faces])
                 vertices, owner = np.concatenate([vertices, more]), np.append(owner, np.full(len(used), k))
                 p, normals = vertices[:, :3] / 8192.0, vertices[:, 3:6] / 32766.0
-            mine = [f[(owner[f] == k).all(1)] for f in levels[:2]]
+            mine = [f[(owner[f] == k).all(1)] for f in levels]
             if name in FORWARD:
                 # The bumper has corners at the same places: only what has the plate's finish.
                 some = owner == k
@@ -146,10 +153,10 @@ def main():
                 some &= (np.abs(look.astype("i4") - np.median(look[some], 0)) < 40).all(1)
                 vertices[some, 0] += np.rint(np.sign(p[some, 0]) * FORWARD[name] * 8192).astype("<i2")
             elif len(mine[0]) > 20:
-                some = np.unique(np.concatenate(mine))
+                some = np.unique(np.concatenate([f.ravel() for f in mine]))
                 new = np.full(len(vertices), -1)
                 new[some] = np.arange(len(some))
-                made = fit(name, p[some], normals[some], [(new[mine[0]], 1), (new[mine[1]], 0.2)], car[name])
+                made = fit(name, p[some], normals[some], list(zip([new[f] for f in mine], (1, 0.5, 0.2))), car[name])
                 vertices[some, 3:6] = np.rint(made * 32766).astype("<i2")
         # Vertices in the order the near level needs them, without those nothing uses.
         corners = np.concatenate([f.ravel() for f in levels])

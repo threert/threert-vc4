@@ -48,7 +48,6 @@ pub struct Rigid {
 }
 struct Programs {
     near: usize,
-    matt: usize,
     far: usize,
     glass: usize,
     canopy: [usize; 2],
@@ -79,7 +78,7 @@ impl Rigid {
             return Err(io::Error::other(format!("rigid.bin has {} parts", parts.len())));
         }
         let by = |name: &str| paint.bundle.material(name);
-        let programs = Programs { near: by("car"), matt: by("car.matt"), far: by("car.far"), glass: by("glass"), canopy: [by("canopy"), by("canopy.far")] };
+        let programs = Programs { near: by("car"), far: by("car.far"), glass: by("glass"), canopy: [by("canopy"), by("canopy.far")] };
         Ok(Self { parts, programs, cars: Vec::new() })
     }
     pub fn prepare(&mut self, eye: Vec3, state: &State, field: &Field, air: &Air) {
@@ -108,9 +107,6 @@ impl Rigid {
             }
             let pixels = cam.pixels(distance, height);
             let level = [76.0, 33.0].iter().filter(|&&s| pixels < s).count();
-            if glass && level == 2 {
-                continue;
-            }
             let clear = air.clear(distance);
             paint.lit(&seen.light, air, cam, car.at, super::people::upright(0.0), 1.0);
             let (s, env) = (&paint.slots, &mut paint.env);
@@ -135,7 +131,7 @@ impl Rigid {
                 paint.draw(pass, arena, self.programs.glass, &self.mesh(n * 2 + 1, level))?;
             } else {
                 pass.config(gpu::OPAQUE | gpu::FRONT | gpu::BACK);
-                let program = if mirror { self.programs.far } else if level < 2 { self.programs.near } else { self.programs.matt };
+                let program = if mirror { self.programs.far } else { self.programs.near };
                 paint.draw(pass, arena, program, &self.mesh(n * 2, if mirror { 2 } else { level }))?;
             }
         }
