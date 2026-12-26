@@ -47,15 +47,20 @@ impl Area {
         if i < 0.0 || j < 0.0 || i >= self.size[0] as f32 || j >= self.size[1] as f32 { 0.0 } else { self.paving[j as usize * self.size[0] + i as usize] }
     }
     /// The corners of the scene's triangles without those that lie under the
-    /// paving, as no triangles at all: an eye below the ground, where the mirror
-    /// puts it, would see little else.
+    /// paving, all of them or two thirds, like the sides of a kerb. An eye below
+    /// the ground, where the mirror puts it, would see little else.
     pub fn above(&self, scene: &Scene) -> Vec<u32> {
         let mut corners = scene.corners.clone();
         for (f, face) in corners.chunks_exact_mut(3).enumerate() {
             let at = [0, 1, 2].map(|k| scene.corner(f as u32, k));
             let ground = at.map(|p| self.paved(p[0], p[1]));
             let most = ground.into_iter().fold(0.0, f32::max);
-            if most > 0.0 && at.iter().zip(ground).all(|(p, g)| p[2] < if g > 0.0 { g } else { most } - 0.05) {
+            if most == 0.0 {
+                continue;
+            }
+            let over = [0, 1, 2].map(|k| at[k][2] - if ground[k] > 0.0 { ground[k] } else { most });
+            let (low, high) = over.into_iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v), h.max(v)));
+            if high < -0.05 || -low > 2.0 * high.max(0.05) {
                 face.fill(face[0]);
             }
         }
