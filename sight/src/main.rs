@@ -56,6 +56,10 @@ struct Options {
     /// Pixels, summed over a place's eyes, that make a triangle visible.
     seen: u32,
     eyes: usize,
+    /// Triangles that a picture may show: on dry ground, on wet, and in the
+    /// mirror.
+    budget: [usize; 2],
+    mirror: usize,
     /// Triangles a draw should have.
     draw: usize,
 }
@@ -91,16 +95,13 @@ impl Scene {
     }
     /// The triangles that show around `eyes`; `kind` is 0 for the view and 1 for
     /// the mirror, whose picture has half the pixels.
-    fn see(&self, gpu: &Gpu, eyes: &[Vec3], focal: f32, kind: usize, wet: Range<bool>, o: &Options) -> Shown {
+    /// `frames` are the pictures to hold to a budget of triangles; the price
+    /// grows until they keep it. Returns the most that one of them shows.
+    fn see(&self, gpu: &Gpu, eyes: &[Vec3], frames: &[Stand], focal: f32, kind: usize, wet: Range<bool>, o: &Options) -> (Shown, usize) {
         let focal = if kind == 1 { focal * 0.5 } else { focal };
         let distance: Vec<f32> = self.pieces.iter().map(|p| self.distance(p, eyes)).collect();
         let usable = |p: &Piece| kind == 0 || p.material < WET;
-        let fine: Vec<usize> = self
-            .pieces
-            .iter()
-            .zip(&distance)
-            .map(|(p, &d)| if usable(p) { (0..LEVELS).rev().find(|&l| self.error(p, l, d, focal) <= 0.35).unwrap_or(0) } else { LEVELS })
-            .collect();
+        let fine: Vec<usize> = self.pieces.iter().zip(&distance).map(|(p, &d)| if usable(p) { (0..LEVELS).rev().find(|&l| self.error(p, l, d, focal) <= 0.35).unwrap_or(0) } else { LEVELS }).collect();
         let look = |chosen: &[usize]| -> Vec<u32> {
             // Puddles are there after rain, and the ground under them before.
             let mut sum: Vec<u32> = Vec::new();
@@ -115,39 +116,54 @@ impl Scene {
             sum
         };
         let counts = look(&fine);
-        let chosen: Vec<usize> = self
-            .pieces
-            .iter()
-            .enumerate()
-            .map(|(n, p)| {
-                let first = fine[n];
-                if first >= LEVELS {
-                    return LEVELS;
+        let budget = if kind == 1 { o.mirror } else { o.budget[wet.start as usize] };
+        let mut price = o.price[kind];
+        loop {
+            let chosen: Vec<usize> = self
+                .pieces
+                .iter()
+                .enumerate()
+                .map(|(n, p)| {
+                    let first = fine[n];
+                    if first >= LEVELS {
+                        return LEVELS;
+                    }
+                    let faces = &counts[p.levels[first].faces.clone()];
+                    let area = faces.iter().sum::<u32>() as f32 / eyes.len() as f32;
+                    let visible = faces.iter().filter(|&&c| c >= o.seen).count() as f32;
+                    let share = visible / faces.len().max(1) as f32;
+                    let cost = |l: usize| {
+                        let e = self.error(p, l, distance[n], focal);
+                        let faces = if l < LEVELS { p.levels[l].faces.len() as f32 } else { 0.0 };
+                        if e > 3.5 && l > first { f32::INFINITY } else { area.max(0.5) * e * e + price * share.max(0.02) * faces }
+                    };
+                    (first..=LEVELS).min_by(|&a, &b| cost(a).total_cmp(&cost(b))).unwrap()
+                })
+                .collect();
+            let counts = look(&chosen);
+            let mut shown = Vec::new();
+            for (n, &l) in chosen.iter().enumerate() {
+                if l >= LEVELS {
+                    continue;
                 }
-                let faces = &counts[p.levels[first].faces.clone()];
-                let area = faces.iter().sum::<u32>() as f32 / eyes.len() as f32;
-                let visible = faces.iter().filter(|&&c| c >= o.seen).count() as f32;
-                let share = visible / faces.len().max(1) as f32;
-                let cost = |l: usize| {
-                    let e = self.error(p, l, distance[n], focal);
-                    let faces = if l < LEVELS { p.levels[l].faces.len() as f32 } else { 0.0 };
-                    if e > 2.5 && l > first { f32::INFINITY } else { area.max(0.5) * e * e + o.price[kind] * share.max(0.02) * faces }
-                };
-                (first..=LEVELS).min_by(|&a, &b| cost(a).total_cmp(&cost(b))).unwrap()
-            })
-            .collect();
-        let counts = look(&chosen);
-        let mut shown = Vec::new();
-        for (n, &l) in chosen.iter().enumerate() {
-            if l >= LEVELS {
-                continue;
+                let faces: Vec<u32> = self.pieces[n].levels[l].faces.clone().filter(|&f| counts[f] >= o.seen).map(|f| f as u32).collect();
+                if !faces.is_empty() {
+                    shown.push((n, l, faces));
+                }
             }
-            let faces: Vec<u32> = self.pieces[n].levels[l].faces.clone().filter(|&f| counts[f] >= o.seen).map(|f| f as u32).collect();
-            if !faces.is_empty() {
-                shown.push((n, l, faces));
+            let most = frames
+                .iter()
+                .map(|s| {
+                    let (eye, sign) = if kind == 0 { (s.eye, 1.0) } else { (s.mirrored(s.eye), -1.0) };
+                    shown.iter().flat_map(|(_, _, faces)| faces).filter(|&&f| s.shows(eye, sign, scale((0..3).map(|k| self.corner(f, k)).fold([0.0; 3], add), 1.0 / 3.0))).count()
+                })
+                .max()
+                .unwrap_or(0);
+            if most <= budget || price > 3000.0 {
+                return (shown, most);
             }
+            price *= (most as f32 / budget as f32).powi(2).clamp(1.15, 3.0);
         }
-        shown
     }
     fn corner(&self, face: u32, k: usize) -> Vec3 {
         let v = self.corners[face as usize * 3 + k] as usize * 3;
@@ -245,7 +261,7 @@ impl Stand {
 fn main() {
     let mut args = std::env::args().skip(1);
     let dir = args.next().expect("sight <directory> [name=value ...]");
-    let mut o = Options { step: 1.0, price: [15.0, 60.0], seen: 2, eyes: 8, draw: 300 };
+    let mut o = Options { step: 1.0, price: [15.0, 60.0], seen: 3, eyes: 8, budget: [42_000, 24_000], mirror: 9_000, draw: 300 };
     let mut only = usize::MAX;
     for arg in args {
         let (name, value) = arg.split_once('=').expect("name=value");
@@ -256,6 +272,9 @@ fn main() {
             "mirror-price" => o.price[1] = n,
             "seen" => o.seen = n as u32,
             "eyes" => o.eyes = n as usize,
+            "budget" => o.budget[0] = n as usize,
+            "wet-budget" => o.budget[1] = n as usize,
+            "mirror-budget" => o.mirror = n as usize,
             "draw" => o.draw = n as usize,
             "only" => only = n as usize,
             _ => panic!("no option {name}"),
@@ -297,19 +316,13 @@ fn main() {
         let focal = wide.clone().map(|f| 360.0 / walk[f].tan).fold(0.0, f32::max);
         let wet = wide.clone().all(|f| walk[f].wet)..wide.clone().any(|f| walk[f].wet);
         let center = scale(place.clone().map(|f| walk[f].eye).fold([0.0; 3], add), 1.0 / place.len() as f32);
-        let made: [Shown; 2] = std::array::from_fn(|kind| {
+        let frames: Vec<Stand> = place.clone().step_by((place.len() / 4).max(1)).map(|f| walk[f]).collect();
+        let made: [(Shown, usize); 2] = std::array::from_fn(|kind| {
             let eyes: Vec<Vec3> = eyes.iter().map(|e| if kind == 0 { e.0 } else { e.1 }).collect();
-            scene.see(&gpu, &eyes, focal, kind, wet.clone(), &o)
+            scene.see(&gpu, &eyes, &frames, focal, kind, wet.clone(), &o)
         });
-        let mut most = [0; 2];
-        for f in place.clone().step_by((place.len() / 4).max(1)) {
-            let s = &walk[f];
-            for kind in 0..2 {
-                let (eye, sign) = if kind == 0 { (s.eye, 1.0) } else { (s.mirrored(s.eye), -1.0) };
-                let n = made[kind].iter().flat_map(|(_, _, faces)| faces).filter(|&&f| s.shows(eye, sign, scale((0..3).map(|k| scene.corner(f, k)).fold([0.0; 3], add), 1.0 / 3.0))).count();
-                most[kind] = most[kind].max(n);
-            }
-        }
+        let most = [made[0].1, made[1].1];
+        let made = made.map(|m| m.0);
         for k in 0..2 {
             worst[k] = worst[k].max(most[k]);
         }
@@ -395,7 +408,13 @@ fn write(path: &str, scene: &Scene, rows: &[u8], shown: &[(Vec3, [Shown; 2])], o
             // Pieces of one block, going around the eye, in draws of a few
             // hundred triangles. Each draw starts with what is near.
             let middle = |n: usize| sub(scale(add(scene.pieces[n].low, scene.pieces[n].high), 0.5), *center);
-            let mut order: Vec<(usize, f32, f32, &Vec<u32>)> = shown.iter().map(|(n, l, faces)| { let d = middle(*n); (block_of[&(*n, *l)], d[1].atan2(d[0]), dot(d, d), faces) }).collect();
+            let mut order: Vec<(usize, f32, f32, &Vec<u32>)> = shown
+                .iter()
+                .map(|(n, l, faces)| {
+                    let d = middle(*n);
+                    (block_of[&(*n, *l)], d[1].atan2(d[0]), dot(d, d), faces)
+                })
+                .collect();
             order.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
             let mut at = 0;
             while at < order.len() {

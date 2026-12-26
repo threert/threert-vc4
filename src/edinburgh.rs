@@ -546,6 +546,9 @@ fn build(map: &Mapping, world: &mut World, tour: &Tour, frame: &mut Frame, targe
     Ok(Built { lists, draws, triangles, mirrored: second, cpu: [chosen, start.elapsed() - chosen].map(|t| t.as_secs_f32() * 1e3) })
 }
 
+/// Seconds of the walk that `film` reports together.
+const PART: f32 = 4.0;
+
 /// Plays the walk. The CPU writes one frame's lists while the binner works on
 /// the frame before it and the renderer on the one before that.
 fn film(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], o: &Options) -> io::Result<()> {
@@ -566,6 +569,8 @@ fn film(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], o: 
         let (to_bin, bins) = channel::<Vec<List>>();
         let (to_render, renders) = channel::<Work>();
         let (free, freed) = channel::<(usize, [f32; 2])>();
+        let mut spent: Vec<[f32; 3]> = vec![[0.0; 3]; (tour.seconds() / PART) as usize + 1];
+        let mut shows = vec![0.0; frames.len()];
         for slot in 0..frames.len() {
             let _ = free.send((slot, [0.0; 2]));
         }
@@ -609,8 +614,13 @@ fn film(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], o: 
                 for k in 0..2 {
                     stalls[k] += took[k];
                 }
+                if took[1] > 0.0 {
+                    let part = &mut spent[(shows[slot] / PART) as usize];
+                    *part = [part[0] + 1.0, part[1] + took[0] + took[1], part[2].max(took[0] + took[1])];
+                }
+                shows[slot] = (o.from + start.elapsed().as_secs_f32()) % tour.seconds();
                 let page = count % targets.len();
-                let built = build(map, world, tour, &mut frames[slot], targets[page], (o.from + start.elapsed().as_secs_f32()) % tour.seconds(), o)?;
+                let built = build(map, world, tour, &mut frames[slot], targets[page], shows[slot], o)?;
                 for k in 0..2 {
                     cpu[k] += built.cpu[k];
                 }
@@ -638,6 +648,9 @@ fn film(rig: &mut Rig, world: &mut World, tour: &Tour, frames: &mut [Frame], o: 
             stalls[0] / n,
             stalls[1] / n
         );
+        for (n, [frames, sum, most]) in spent.iter().enumerate().filter(|(_, p)| p[0] > 0.0) {
+            println!("  from {:4.1} s: GPU {:5.1} ms, at most {most:5.1}, {frames} frames", n as f32 * PART, sum / frames);
+        }
         Ok(())
     })
 }

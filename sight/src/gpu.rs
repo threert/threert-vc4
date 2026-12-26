@@ -9,14 +9,8 @@ const FACES: usize = 6;
 const EYES: usize = 8;
 
 /// The cube's faces: forward and up.
-pub const AXES: [(Vec3, Vec3); FACES] = [
-    ([1., 0., 0.], [0., 0., 1.]),
-    ([0., 1., 0.], [0., 0., 1.]),
-    ([-1., 0., 0.], [0., 0., 1.]),
-    ([0., -1., 0.], [0., 0., 1.]),
-    ([0., 0., 1.], [1., 0., 0.]),
-    ([0., 0., -1.], [1., 0., 0.]),
-];
+pub const AXES: [(Vec3, Vec3); FACES] =
+    [([1., 0., 0.], [0., 0., 1.]), ([0., 1., 0.], [0., 0., 1.]), ([-1., 0., 0.], [0., 0., 1.]), ([0., -1., 0.], [0., 0., 1.]), ([0., 0., 1.], [1., 0., 0.]), ([0., 0., -1.], [1., 0., 0.])];
 
 pub struct Gpu {
     device: Device,
@@ -59,7 +53,18 @@ impl Gpu {
         let staging = device.create_buffer(&BufferDescriptor { label: None, size, usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST, mapped_at_creation: false });
         let target = |format, usage| {
             let size = Extent3d { width: SIDE, height: SIDE, depth_or_array_layers: 1 };
-            device.create_texture(&TextureDescriptor { label: None, size, mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2, format, usage: usage | TextureUsages::RENDER_ATTACHMENT, view_formats: &[] }).create_view(&Default::default())
+            device
+                .create_texture(&TextureDescriptor {
+                    label: None,
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format,
+                    usage: usage | TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
         };
         let item = target(TextureFormat::R32Uint, TextureUsages::TEXTURE_BINDING);
         let depth = target(TextureFormat::Depth32Float, TextureUsages::empty());
@@ -87,14 +92,27 @@ impl Gpu {
             layout: Some(&pipeline_layout(&[&mesh_layout, &eye_layout])),
             vertex: VertexState { module: &shader, entry_point: None, compilation_options: Default::default(), buffers: &[] },
             primitive: PrimitiveState { cull_mode: Some(Face::Back), ..Default::default() },
-            depth_stencil: Some(DepthStencilState { format: TextureFormat::Depth32Float, depth_write_enabled: true, depth_compare: CompareFunction::Greater, stencil: Default::default(), bias: Default::default() }),
+            depth_stencil: Some(DepthStencilState {
+                format: TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: CompareFunction::Greater,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
             multisample: Default::default(),
             fragment: Some(FragmentState { module: &shader, entry_point: None, compilation_options: Default::default(), targets: &[Some(TextureFormat::R32Uint.into())] }),
             multiview: None,
             cache: None,
         });
         let shader = device.create_shader_module(include_wgsl!("count.wgsl"));
-        let count = device.create_compute_pipeline(&ComputePipelineDescriptor { label: None, layout: Some(&pipeline_layout(&[&count_layout])), module: &shader, entry_point: None, compilation_options: Default::default(), cache: None });
+        let count = device.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&pipeline_layout(&[&count_layout])),
+            module: &shader,
+            entry_point: None,
+            compilation_options: Default::default(),
+            cache: None,
+        });
         Self { device, queue, draw, count, mesh, eyes: (eye_buffer, eyes), counter, item, depth, counts, staging }
     }
 
@@ -119,8 +137,16 @@ impl Gpu {
                 for (f, &(forward, up)) in AXES.iter().enumerate() {
                     {
                         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                            color_attachments: &[Some(RenderPassColorAttachment { view: &self.item, resolve_target: None, ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store } })],
-                            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment { view: &self.depth, depth_ops: Some(Operations { load: LoadOp::Clear(0.0), store: StoreOp::Discard }), stencil_ops: None }),
+                            color_attachments: &[Some(RenderPassColorAttachment {
+                                view: &self.item,
+                                resolve_target: None,
+                                ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store },
+                            })],
+                            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                                view: &self.depth,
+                                depth_ops: Some(Operations { load: LoadOp::Clear(0.0), store: StoreOp::Discard }),
+                                stencil_ops: None,
+                            }),
                             ..Default::default()
                         });
                         pass.set_pipeline(&self.draw);
