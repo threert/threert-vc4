@@ -96,6 +96,9 @@ impl State {
     pub fn seconds(&self) -> f32 {
         self.s[22]
     }
+    pub fn touring(&self) -> bool {
+        self.s[23] >= 0.0
+    }
     pub fn beams(&self) -> bool {
         self.s[25] > 0.5
     }

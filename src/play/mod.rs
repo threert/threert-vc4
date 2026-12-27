@@ -95,6 +95,8 @@ struct Setup {
     pace: u32,
     frames: usize,
     controls: bool,
+    /// The guided walk again and again.
+    again: bool,
     /// Prints what V3D counts while it draws each still's view.
     counters: bool,
     /// From, to, and pictures a second of a film.
@@ -105,7 +107,7 @@ struct Setup {
     o: Options,
 }
 fn setup(args: &[String]) -> io::Result<Setup> {
-    let mut s = Setup { script: Script::new(""), at: Vec::new(), soft: false, seconds: f32::INFINITY, pace: 2, frames: 2, controls: true, counters: false, film: None, out: "out/walk".into(), photo: None, o: Options::default() };
+    let mut s = Setup { script: Script::new(""), at: Vec::new(), soft: false, seconds: f32::INFINITY, pace: 2, frames: 2, controls: true, again: false, counters: false, film: None, out: "out/walk".into(), photo: None, o: Options::default() };
     for arg in args {
         let (key, value) = arg.split_once('=').unwrap_or((arg, "1"));
         let all: Vec<f32> = value.split(',').filter_map(|v| v.parse().ok()).collect();
@@ -128,6 +130,7 @@ fn setup(args: &[String]) -> io::Result<Setup> {
             "pace" => s.pace = n as u32,
             "frames" => s.frames = n as usize,
             "controls" => s.controls = n > 0.0,
+            "again" => s.again = n > 0.0,
             "counters" => s.counters = n > 0.0,
             name => s.o.set.push((name.to_string(), n)),
         }
@@ -278,7 +281,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let dir = std::env::var("EDINBURGH").unwrap_or_else(|_| "edinburgh".into());
     let s = setup(args)?;
     if s.at.is_empty() && s.film.is_none() {
-        let show = stage::Show { seconds: s.seconds, pace: s.pace, frames: s.frames, controls: s.controls, script: s.script };
+        let show = stage::Show { seconds: s.seconds, pace: s.pace, frames: s.frames, controls: s.controls, script: s.script, again: s.again };
         return stage::run(&dir, &show, &s.o);
     }
     stills(&dir, &s)

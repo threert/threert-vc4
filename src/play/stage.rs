@@ -2,7 +2,7 @@
 //! writes a frame's lists while the binner works on the frame before it and the
 //! renderer on the one before that.
 use super::{
-    game::Ahead,
+    game::{button, Ahead},
     ground::Ground,
     light::meter,
     world::{Frame, Options, World},
@@ -33,6 +33,8 @@ const STUCK: Duration = Duration::from_secs(10);
 /// coarser and rain thinner, and the share of them below which they get finer again.
 const BUSY: [f32; 2] = [29.0, 31.0];
 const CALM: f32 = 0.85;
+/// Seconds without a finger after which a walk that goes on by itself returns.
+const AGAIN: f32 = 20.0;
 
 struct Work {
     slot: usize,
@@ -102,6 +104,9 @@ pub struct Show {
     pub frames: usize,
     pub controls: bool,
     pub script: Script,
+    /// Starts the guided walk by itself, and again whenever none runs and no
+    /// finger has touched the panel for a while.
+    pub again: bool,
 }
 
 pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
@@ -183,6 +188,7 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
             let (mut clock, mut count, mut part, mut from) = (0.0f32, 0, Part::default(), 0.0f32);
             let mut leave = false;
             let (mut lag, mut lent) = (0.0f32, 0);
+            let (mut untouched, mut touring) = (f32::MAX, false);
             while start.elapsed().as_secs_f32() < show.seconds && !touch::stopped() && !leave {
                 let Ok((slot, mut took, greys)) = freed.recv() else { break };
                 // Even steps of time for even steps on the panel.
@@ -199,10 +205,15 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                     fingers.update();
                     down = fingers.down();
                 }
-                let (input, more) = show.script.input(since, clock);
+                let (mut input, more) = show.script.input(since, clock);
                 down.extend(more);
+                untouched = if down.is_empty() { untouched + dt } else { 0.0 };
+                if show.again && !touring && untouched > AGAIN {
+                    input.buttons |= button::TOUR;
+                }
                 let (step, spent) = game.next(dt, input, down)?;
                 leave = step.leave;
+                touring = step.state.touring();
                 if let Some(change) = step.hud {
                     world.hud.update(map, change);
                 }
