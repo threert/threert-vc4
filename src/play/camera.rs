@@ -64,6 +64,10 @@ impl Camera {
         let eye = sub(self.eye, scale(n, k * (self.eye[2] - z)));
         Self { eye, axes: self.axes.map(|a| sub(a, scale(n, k * dot(a, n)))), ..*self }
     }
+    /// What a program with `perspective` needs: z of the depth buffer is the first plus the second divided by w.
+    pub fn depths(&self) -> [f32; 2] {
+        [0.5 + 0.5 * self.depth[0], 0.5 * self.depth[1]]
+    }
     /// The street's.
     pub const DEPTH: [f32; 2] = depth(0.125, 790.0);
     /// A frame with these columns, `offset` from the eye, to clip space with z

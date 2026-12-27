@@ -17,6 +17,9 @@ use threert_still::{App, Choice, Key, Place, Still, Stream};
 /// Places in memory: those around the camera, and those of the frames on their way.
 const PLACES: usize = 14;
 
+/// What a number of the programs is until somebody gives it.
+const NOBODY: u32 = 0x7fc0_dead;
+
 /// Memory for the lists of one frame while the GPU works on them.
 pub struct Frame {
     pub arena: Arena,
@@ -91,8 +94,10 @@ impl Scene {
         let stream = Stream::new(still.clone(), File::open(format!("{dir}/scene0.bin"))?, files, &sets, Slots { map: heap.map.clone(), blocks: blocks.clone() }, counts)?;
         let boxes = still.bounds().iter().map(|(low, high)| (std::array::from_fn(|k| (low[k] + high[k]) * 0.5), std::array::from_fn(|k| (high[k] - low[k]) * 0.5))).collect();
         println!("{:.1} MB of GPU memory", heap.used() as f32 / 1e6);
+        let mut env = Env::new(&bundle);
+        env.values.fill(NOBODY);
         Ok(Self {
-            env: Env::new(&bundle), unit: Slot::new(&bundle, "unit"), offset: Slot::new(&bundle, "offset"), clip: Slot::new(&bundle, "clip"), map: bundle.name("map"),
+            env, unit: Slot::new(&bundle, "unit"), offset: Slot::new(&bundle, "offset"), clip: Slot::new(&bundle, "clip"), map: bundle.name("map"),
             bundle, materials, still, stream, blocks, boxes, sky, before: None, choice: Choice::default(),
         })
     }
@@ -115,6 +120,9 @@ impl Scene {
                 self.env.set(&self.bundle, &format!("{name}.{}", ["x", "y", "z", "w"][n]), *v);
             }
             self.env.set(&self.bundle, name, value[0]);
+        }
+        for (name, value) in ["depthA", "depthB"].into_iter().zip(cam.depths()) {
+            self.env.set(&self.bundle, name, value);
         }
         frame.arena.reset();
         let mut pass = Pass::new(target, &frame.tiles);
@@ -153,6 +161,11 @@ impl Scene {
         self.clip.put(&mut self.env, clip);
         pass.config(gpu::FRONT | gpu::BACK | gpu::LESS_EQUAL | gpu::EARLY_Z);
         pass.draw(&mut frame.arena, &self.bundle.materials[self.sky.0], &self.env, &self.sky.1)?;
+        // A number that nobody gives would be zero, and the picture only a little wrong.
+        let missing: Vec<&str> = self.bundle.names.iter().enumerate().filter(|(n, _)| self.env.values[*n] == NOBODY && self.map != Some(*n)).map(|(_, name)| name.as_str()).collect();
+        if !missing.is_empty() {
+            return Err(io::Error::other(format!("the programs read {}, and nobody gives it", missing.join(", "))));
+        }
         let (draws, triangles) = (pass.draws, pass.triangles);
         let lists = pass.finish(map, &mut frame.arena, &frame.tiles, 0xff00_0000)?;
         Ok(Built { lists, place, draws, triangles })
