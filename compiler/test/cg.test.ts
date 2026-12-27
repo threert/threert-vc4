@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import * as THREE from "three/webgpu";
 import * as TSL from "three/tsl";
-import { compileCg, type CgStage } from "../src/cg.ts";
+import { compileCg, compileRsx, type CgStage } from "../src/cg.ts";
 import { Graph } from "../src/hir.ts";
 import { float } from "../src/isa.ts";
 import { word } from "../src/once.ts";
@@ -9,7 +9,7 @@ import { material, type Layout } from "../src/tsl.ts";
 import { materials } from "../../scenes/edinburgh/materials.ts";
 import { reckon, run, type Sampler, type Value } from "./cg.ts";
 
-const { attribute, dot, mix, normalize, texture, uniform, uv, varying, vec2, vec3, vec4, Discard, Fn } = TSL as any;
+const { attribute, dot, mix, normalize, positionLocal, texture, uniform, uv, varying, vec2, vec3, vec4, Discard, Fn } = TSL as any;
 /** Numbers that depend on a name alone, 0 to 1. */
 const chance = (text: string) => { let h = 0x811c9dc5; for (const c of text) h = Math.imul(h ^ c.charCodeAt(0), 0x01000193) >>> 0; h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d) >>> 0; return ((h ^ (h >>> 13)) >>> 0) / 2 ** 32; };
 
@@ -96,3 +96,18 @@ test("attributes, blending and Discard", () => {
   expect(own(Fn(() => { Discard(uv().x.greaterThan(0.5)); return vec3(uv(), 0); })()).fragment.source).toMatch(/if \(t\d+ < 0.0\) discard;/);
 });
 void vec2;
+test("the PS3 gets the same material with names of its own", () => {
+  const unit = uniform(0).setName("unit"), offset = uniform(new THREE.Vector3()).setName("offset"), fromEye = positionLocal.mul(unit).add(offset);
+  const far = varying(dot(fromEye, fromEye).mul(uniform(0).setName("fog")).exp2(), "far"), up = varying(attribute("normal"), "up");
+  const light = uniform(new THREE.Vector3()).setName("sky").mul(up.y), small: Layout = { words: 3, attributes: { position: { word: 0, format: "i16", size: 3 }, normal: { word: 2, format: "u8n", size: 3 } } };
+  const made = compileRsx(material({ name: "own", layout: small, color: light.mul(texture(picture("map"), up.xy).rgb).mul(far) }));
+  expect(made.attributes).toEqual([{ name: "position", register: 0, offset: 0, format: "i16", size: 3 }, { name: "normal", register: 1, offset: 8, format: "u8n", size: 3 }]);
+  expect([made.stride, made.samplers, made.params.sort()]).toEqual([12, ["map"], ["fog", "sky"]]);
+  expect(made.vertex).toContain("clip = project(part_position(a_position.xyz));");
+  expect(made.vertex).toMatch(/a_position.xyz \* o\[0\].wwww.x;\n.* t0 \+ offset.xyz;/);
+  expect(made.fragment).toContain("uniform sampler2D s_map : TEXUNIT0");
+  // It says the same as the Vita's: the runtime of that one fills `f`, the app of this one p_NAME.
+  const inputs = { v0: [0.2, 0.7, 0.1], v1: [0.5] }, sky = [0.3, 0.6, 0.9];
+  const colour = run(made.fragment.replace(/^uniform.*\n/gm, ""), { ...inputs, p_sky: [...sky, 0] }, () => [0.5, 0.25, 1, 1], false).result!;
+  colour.slice(0, 3).forEach((c, n) => expect(c).toBeCloseTo(sky[n]! * 0.7 * [0.5, 0.25, 1][n]! * 0.5, 5));
+});

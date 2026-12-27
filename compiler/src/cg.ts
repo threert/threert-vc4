@@ -1,7 +1,8 @@
 // A material as two Cg programs, for GPUs whose instructions work on vectors: the
-// PlayStation Vita's SGX543MP4+ through Sony's libshacccg. The functions that a
-// material brings are the ones `compileMaterial` in material.ts turns into QPU
-// programs, so both machines draw one set of materials.
+// PlayStation Vita's SGX543MP4+ through Sony's libshacccg, and the PlayStation 3's
+// RSX through NVIDIA's cgc. The functions that a material brings are the ones
+// `compileMaterial` in material.ts turns into QPU programs, so all three machines
+// draw one set of materials.
 //
 // The graph is scalar. Isomorphic scalars come together again as vectors, from
 // the results backwards ("superword level parallelism"): a pack of n nodes with
@@ -403,8 +404,17 @@ function allocate(asked: { keys: string[]; kind: Kind }[]): { f: (string | undef
   return { f: files.float.flat(), h: files.half.flat(), at };
 }
 
-/** Writes `roots`, a few ways, and keeps the shortest. */
-function write(g: Graph, packs: Node[][], vectors: Node[][], floats: Set<Node> | undefined, leaf: ConstructorParameters<typeof Writer>[3], finish: (refs: string[], w: Writer) => string[]) {
+/** Where a uniform is that has a name in the program: a vector and one of its components. */
+type Named = (key: string) => [vector: string, part: string];
+/** The text of uniforms that are read together. */
+function together(keys: string[], kind: Kind, named: Named): string {
+  const all = keys.map(named), one = all.every(([v]) => v === all[0]![0]);
+  const text = one ? `${all[0]![0]}.${all.map(([, p]) => p).join("")}` : `float${all.length}(${all.map((p) => p.join(".")).join(", ")})`;
+  return kind === "half" ? `${vector("half", keys.length)}(${text})` : text;
+}
+
+/** Writes `roots`, a few ways, and keeps the shortest. Uniforms are in arrays, or where `named` says. */
+function write(g: Graph, packs: Node[][], vectors: Node[][], floats: Set<Node> | undefined, leaf: ConstructorParameters<typeof Writer>[3], finish: (refs: string[], w: Writer) => string[], named?: Named) {
   let best: { w: Writer; lines: string[] } | undefined;
   for (const [dots, hints] of [[true, true], [true, false], [false, true], [false, false]] as const) {
     let before: Map<Node, Node[]> | undefined;
@@ -416,7 +426,7 @@ function write(g: Graph, packs: Node[][], vectors: Node[][], floats: Set<Node> |
       before = w.packs;
     }
   }
-  const { w, lines } = best!, { f, h, at } = allocate(w.uniforms);
+  const { w, lines } = best!, { f, h, at } = named ? { f: [], h: [], at: w.uniforms.map(({ keys, kind }) => together(keys, kind, named)) } : allocate(w.uniforms);
   return { lines: lines.map((l) => l.replace(/@(\d+)@/g, (_, n) => at[Number(n)]!)), f, h, cost: w.cost, samplers: w.samplers };
 }
 const arrays = (f: unknown[], h: unknown[]) => [...(f.length ? [`uniform float4 f[${f.length / 4}]`] : []), ...(h.length ? [`uniform half4 h[${h.length / 4}]`] : [])];
@@ -456,7 +466,7 @@ function forward(g: Graph, roots: Node[]): { roots: Node[]; more: Map<string, Po
 }
 
 /** Puts what the fragment program reads into interpolators. */
-function interpolators(roots: Node[], floats: Set<Node>): { slots: Slot[]; at: Map<string, { slot: number; part: number }> } {
+function interpolators(roots: Node[], floats: Set<Node>, most: number): { slots: Slot[]; at: Map<string, { slot: number; part: number }> } {
   const read = new Set<Node>();
   const visit = (n: Node) => { if (!read.has(n)) { read.add(n); n.args.forEach(visit); } };
   roots.forEach(visit);
@@ -480,12 +490,15 @@ function interpolators(roots: Node[], floats: Set<Node>): { slots: Slot[]; at: M
     if (slot < 0) slot = slots.push({ kind, keys: [] }) - 1;
     for (const n of group) place(slot, n.key!);
   }
-  if (slots.length > 10) throw new Error(`Cg: ${slots.length} interpolators`);
+  if (slots.length > most) throw new Error(`Cg: ${slots.length} interpolators, not ${most}`);
   return { slots, at };
 }
 
-export function compileCg(m: Material & { link: Link }): CgMaterial {
+/** Both programs before anybody wrote them down, with `most` interpolators. `alone`: nobody works out before the draw what
+ *  depends on uniforms alone, nor sets a texture's bias, and the renderer knows by itself where a vertex goes. */
+function stages(m: Material & { link: Link }, most: number, alone = false) {
   if (m.shape === "points") throw new Error(`${m.name}: points are not translated to Cg`);
+  const settle = alone ? (_: Graph, roots: Node[]) => [...roots] : hoist;
   // The fragment program.
   const g = new Graph(true), out = m.fragment(g);
   if (!out.color || out.color.op !== "pack8") throw new Error(`${m.name}: no colour`);
@@ -497,7 +510,8 @@ export function compileCg(m: Material & { link: Link }): CgMaterial {
   const from = forward(g, [...ends, ...kept.flat()]);
   const biases = new Map<string, Set<number>>();
   // A bias that is a number belongs to the texture's own state.
-  const steady = (n: Node, memo = new Map<Node, Node>()): Node => {
+  const steady = (n: Node, memo: Map<Node, Node>): Node => {
+    if (alone) return n;
     const known = memo.get(n);
     if (known) return known;
     let args = n.args.map((a) => steady(a, memo));
@@ -510,20 +524,11 @@ export function compileCg(m: Material & { link: Link }): CgMaterial {
     return made;
   };
   const memo = new Map<Node, Node>();
-  const all = hoist(g, from.roots.map((r) => steady(r, memo))), roots = all.splice(0, ends.length), vectors = kept.map((v) => all.splice(0, v.length));
+  const all = settle(g, from.roots.map((r) => steady(r, memo))), roots = all.splice(0, ends.length), vectors = kept.map((v) => all.splice(0, v.length));
   for (const [name, some] of biases) if (some.size > 1) throw new Error(`${m.name}: ${name} with several biases`);
-  const floats = precise(roots), { slots, at } = interpolators(roots, floats);
+  const floats = precise(roots), { slots, at } = interpolators(roots, floats, most);
   const colour = roots.slice(0, 4), test = roots[4];
   const pixels = [...new Set(roots.flatMap((r) => [...reach(r)]))].some((n) => n.op === "x" || n.op === "y");
-  // An alpha of one is a word of its own: three lanes are enough for the colour.
-  const solid = g.value(colour[3]!) !== undefined;
-  const fs = write(g, [solid ? colour.slice(0, 3) : colour, ...(test ? [[test]] : [])], vectors, floats, (n) => { const { slot, part } = at.get(n.key!)!; return { name: `v${slot}`, part, kind: slots[slot]!.kind }; }, ([rgb, stay]) => [
-    ...(stay ? [`if (${stay} < 0.0) discard;`] : []),
-    solid ? `return half4(${rgb}, ${literal(g.value(colour[3]!)!, "half")});` : `return half4(${rgb});`,
-  ]);
-  const inputs = [...slots.map((s, n) => `${vector(s.kind, s.keys.length)} v${n} : TEXCOORD${n}`), ...(pixels ? ["float4 pixel : WPOS"] : []), ...[...fs.samplers].map((s) => `uniform sampler2D s_${identifier(s)}`), ...arrays(fs.f, fs.h)];
-  const fragment = { source: `half4 main(\n    ${inputs.join(",\n    ")}) : COLOR {\n${fs.lines.map((l) => `    ${l}\n`).join("")}}\n`, f: fs.f, h: fs.h, cost: fs.cost };
-
   // The vertex program computes what that one reads.
   const v = new Graph(true), { clip, varyings } = m.vertex(v);
   const varying = (key: string): Node => {
@@ -531,23 +536,92 @@ export function compileCg(m: Material & { link: Link }): CgMaterial {
     if (own) return plant(v, own, (op, name) => (op === "varying" ? varying(name) : undefined))(own.length - 1);
     return varyings[key] ?? fail(`${m.name}: no varying ${key}`);
   };
-  const packs = [clip, ...slots.map((s) => s.keys.map(varying))], parts = live(v, packs.flat()), flat = hoist(v, [...packs, ...parts].flat());
+  const packs = [...(alone ? [] : [clip]), ...slots.map((s) => s.keys.map(varying))], parts = live(v, packs.flat()), flat = settle(v, [...packs, ...parts].flat());
   const [rows, hints] = [packs, parts].map((some) => some.map((p) => flat.splice(0, p.length))) as [Node[][], Node[][]];
   const read = new Set(rows.flat().flatMap((r) => [...reach(r)]).filter((n) => n.op === "attribute").map((n) => n.key!.split(".")[0]!));
+  if (alone) read.add("position");
   const { layout } = m.link;
   const attributes = [...read].map((name) => {
     const a = layout.attributes[name]!, streams = layout.streams ?? [0];
     const stream = streams.reduce((best, first, n) => (first <= a.word ? n : best), 0);
     return { name, stream, offset: (a.word - streams[stream]!) * 4 + (a.part ?? 0) * (a.format === "f32" ? 4 : a.format === "u8" || a.format === "u8n" ? 1 : 2), format: a.format, size: a.size };
   }).sort((a, b) => a.stream - b.stream || a.offset - b.offset);
-  const vs = write(v, rows, hints, undefined, (n) => { const [name, part] = n.key!.split(".") as [string, string]; return { name: `a_${name}`, part: Number(part), kind: "float" }; }, (refs) => refs.map((r, n) => `${n ? `v${n - 1}` : "clip"} = ${r};`));
-  const outputs = [...attributes.map((a) => `${vector("float", a.size)} a_${a.name}`), ...arrays(vs.f, vs.h), "out float4 clip : POSITION", ...slots.map((s, n) => `out ${vector(s.kind, s.keys.length)} v${n} : TEXCOORD${n}`)];
-  const vertex = { source: `void main(\n    ${outputs.join(",\n    ")}) {\n${vs.lines.map((l) => `    ${l}\n`).join("")}}\n`, f: vs.f, h: vs.h, cost: vs.cost };
   const strides = (layout.streams ?? [0]).map((first, n, all) => ((all[n + 1] ?? layout.words) - first) * 4);
+  // An alpha of one is a word of its own: three lanes are enough for the colour.
+  const solid = g.value(colour[3]!) !== undefined;
+  /** The statements of the two programs. */
+  const fragment = (named?: Named) => write(g, [solid ? colour.slice(0, 3) : colour, ...(test ? [[test]] : [])], vectors, floats, (n) => { const { slot, part } = at.get(n.key!)!; return { name: `v${slot}`, part, kind: slots[slot]!.kind }; }, ([rgb, stay]) => [
+    ...(stay ? [`if (${stay} < 0.0) discard;`] : []),
+    solid ? `return half4(${rgb}, ${literal(g.value(colour[3]!)!, "half")});` : `return half4(${rgb});`,
+  ], named);
+  const vertex = (named?: Named) => write(v, rows, hints, undefined, (n) => { const [name, part] = n.key!.split(".") as [string, string]; return { name: `a_${name}`, part: Number(part), kind: "float" }; }, (refs) => refs.map((r, n) => `${alone ? `v${n}` : n ? `v${n - 1}` : "clip"} = ${r};`), named);
+  const blend: CgMaterial["blend"] = !out.blend ? "none" : left ? "premultiplied" : "add";
+  return { vertex, fragment, slots, pixels, attributes, strides, biases, blend, depth: out.depth !== false, shape: m.shape ?? "triangles" };
+}
+const input = (s: Slot, n: number) => `${vector(s.kind, s.keys.length)} v${n} : TEXCOORD${n}`;
+const program = (kind: string, inputs: string[], end: string, lines: string[]) => `${kind} main(\n    ${inputs.join(",\n    ")})${end} {\n${lines.map((l) => `    ${l}\n`).join("")}}\n`;
+
+/** For the Vita. */
+export function compileCg(m: Material & { link: Link }): CgMaterial {
+  const { slots, pixels, attributes, strides, biases, blend, depth, shape, ...write } = stages(m, 10), fs = write.fragment(), vs = write.vertex();
+  const inputs = [...slots.map(input), ...(pixels ? ["float4 pixel : WPOS"] : []), ...[...fs.samplers].map((s) => `uniform sampler2D s_${identifier(s)}`), ...arrays(fs.f, fs.h)];
+  const outputs = [...attributes.map((a) => `${vector("float", a.size)} a_${a.name}`), ...arrays(vs.f, vs.h), "out float4 clip : POSITION", ...slots.map((s, n) => `out ${input(s, n)}`)];
   return {
-    name: m.name, vertex, fragment, attributes, strides, slots,
+    name: m.name, attributes, strides, slots, blend, depth, shape,
+    vertex: { source: program("void", outputs, "", vs.lines), f: vs.f, h: vs.h, cost: vs.cost },
+    fragment: { source: program("half4", inputs, " : COLOR", fs.lines), f: fs.f, h: fs.h, cost: fs.cost },
     samplers: [...fs.samplers].map((name) => ({ name, bias: [...(biases.get(name) ?? [0])][0]! })),
-    blend: !out.blend ? "none" : left ? "premultiplied" : "add", depth: out.depth !== false, shape: m.shape ?? "triangles",
+  };
+}
+
+export interface RsxMaterial {
+  name: string;
+  /** For ThreeRT's console/ps3, beside its engine.cg. */
+  vertex: string;
+  fragment: string;
+  /** ATTR n of a vertex, and where it is in it. */
+  attributes: { name: string; register: number; offset: number; format: Attribute["format"]; size: number }[];
+  stride: number;
+  /** Names of the textures of units 0 to 7. */
+  samplers: string[];
+  /** The uniforms it reads, for all draws of a picture. The app sets p_NAME. */
+  params: string[];
+  blend: CgMaterial["blend"];
+  depth: boolean;
+  /** Operations on vectors, a measure of the programs' length. */
+  cost: { vertex: number; fragment: number };
+}
+/** For the RSX. What the renderer knows of a part and of the eye is `unit`, `offset` and `camera`; everything else is a
+ *  parameter of the app's. `place` says what the vertices are: those of a still part, or of a sky all around the eye. */
+export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" = "part"): RsxMaterial {
+  const { slots, pixels, attributes, strides, blend, depth, shape, ...write } = stages(m, 8, true);
+  if (shape !== "triangles" || strides.length > 1) throw new Error(`${m.name}: the PS3 draws triangles, of vertices in one row`);
+  const params = new Set<string>();
+  const named = (own: Record<string, string>) => {
+    const used = new Set<string>(), get: Named = (key) => {
+      const [name, part = "x"] = key.split(".") as [string, string?];
+      if (own[name]) return [own[name], part];
+      if (!/^[xyzw]$/.test(part) || !/^\w+$/.test(name)) throw new Error(`${m.name}: the PS3 has no uniform ${key}`);
+      params.add(name);
+      used.add(`p_${name}`);
+      return [`p_${name}`, part];
+    };
+    return { get, declared: () => [...used].map((n) => `uniform float4 ${n};\n`).join("") };
+  };
+  const v = named({ unit: "o[0].wwww", offset: "offset", camera: "e_eye" }), f = named({});
+  const vs = write.vertex(v.get), fs = write.fragment(f.get), samplers = [...fs.samplers];
+  // The place is worked out in one way in all programs, or the passes would not agree on what is in front.
+  const way = "part_position(a_position.xyz)";
+  const outputs = [...attributes.map((a, n) => `${a.name === "position" ? "float4" : vector("float", a.size)} a_${a.name} : ATTR${n}`), "out float4 clip : POSITION", ...slots.map((s, n) => `out ${input(s, n)}`)];
+  const vertex = program("void", outputs, "", [
+    "float3 offset = O_CENTER - e_eye.xyz;", ...vs.lines,
+    ...(place === "sky" ? [`clip = project(e_eye.xyz + ${way} * 100);`, "clip.z = clip.w * 0.99999;"] : [`clip = project(${way});`]),
+  ]);
+  const inputs = [...slots.map(input), ...(pixels ? ["float4 pixel : WPOS"] : []), ...samplers.map((s, n) => `uniform sampler2D s_${identifier(s)} : TEXUNIT${n}`)];
+  return {
+    name: m.name, stride: strides[0]!, samplers, blend, depth, cost: { vertex: vs.cost, fragment: fs.cost },
+    vertex: `#define VERTEX\n#include "engine.cg"\n${v.declared()}${vertex}`, fragment: `${f.declared()}${program("half4", inputs, " : COLOR", fs.lines)}`,
+    attributes: attributes.map(({ name, offset, format, size }, register) => ({ name, register, offset, format, size })), params: [...params],
   };
 }
 const FORMATS: Attribute["format"][] = ["f32", "f16", "i16", "i16n", "u8", "u8n"];
