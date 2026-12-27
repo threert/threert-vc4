@@ -36,21 +36,3 @@ impl<'a> Reader<'a> {
 pub fn halves(bytes: &[u8]) -> Vec<u16> {
     bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect()
 }
-pub fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
-}
-pub fn floats(bytes: &[u8]) -> Vec<f32> {
-    bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
-}
-/// A file of named parts: 16 bytes of name, the size, and zeros to skip.
-pub fn parts<'a>(bytes: &'a [u8], magic: &[u8; 4]) -> io::Result<std::collections::HashMap<String, &'a [u8]>> {
-    let mut r = Reader::new(bytes, magic)?;
-    (0..r.word()?)
-        .map(|_| {
-            let name = String::from_utf8_lossy(r.take(16)?).trim_end_matches('\0').to_string();
-            let (size, pad) = (r.word()?, r.word()?);
-            r.take(pad as usize)?;
-            Ok((name, r.take(size as usize)?))
-        })
-        .collect()
-}

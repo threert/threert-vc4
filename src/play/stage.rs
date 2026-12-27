@@ -2,9 +2,9 @@
 //! writes a frame's lists while the binner works on the frame before it and the
 //! renderer on the one before that.
 use super::{
-    city::Scene,
     game::Ahead,
     ground::Ground,
+    light::meter,
     world::{Frame, Options, World},
     Script, MEMORY, STREET,
 };
@@ -22,6 +22,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use threert_still::Place;
 
 /// Seconds that one line of the report covers.
 const PART: f32 = 4.0;
@@ -37,7 +38,7 @@ struct Work {
     slot: usize,
     page: usize,
     lists: Vec<[List; 2]>,
-    scene: Arc<Scene>,
+    scene: Arc<Place>,
 }
 /// Milliseconds of one frame at each station.
 #[derive(Clone, Copy, Default)]
@@ -109,6 +110,8 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
     let ground = Arc::new(Ground::load(dir)?);
     let game = Ahead::new(dir, ground.clone(), show.controls);
     let mut world = World::load(dir, &mut rig.heap, ground, STREET, o.turn)?;
+    // A frame's picture is there when its slot is free again.
+    world.meter = meter(show.frames);
     let mut frames: Vec<Frame> = (0..show.frames).map(|_| Frame::new(&mut rig.heap)).collect::<io::Result<_>>()?;
     let mut fingers = touch::Fingers::open(o.turn);
     let mut o = o.clone();
@@ -121,11 +124,11 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
     std::thread::scope(|scope| {
         let (to_bin, bins) = channel::<Vec<List>>();
         let (to_render, renders) = channel::<Work>();
-        let (free, freed) = channel::<(usize, Took)>();
+        let (free, freed) = channel::<(usize, Took, Vec<u8>)>();
         let (binned, from_bin) = channel::<(f32, u32)>();
         let (shown, pulse) = channel::<()>();
         for slot in 0..frames.len() {
-            let _ = free.send((slot, Took::default()));
+            let _ = free.send((slot, Took::default(), Vec::new()));
         }
         let binner = scope.spawn(move || -> io::Result<()> {
             for lists in bins {
@@ -153,7 +156,7 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
             }
         });
         let renderer = scope.spawn(move || -> io::Result<()> {
-            for work in renders {
+            for (frame, work) in renders.iter().enumerate() {
                 let mut took = Took::default();
                 let last = work.lists.len() - 1;
                 for (n, list) in work.lists.iter().enumerate() {
@@ -167,9 +170,10 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                 }
                 (took.bin, took.room) = from_bin.recv().unwrap_or_default();
                 drop(work.scene);
+                let greys = panel.greys(work.page, frame);
                 panel.flip_after(work.page, pace)?;
                 let _ = shown.send(());
-                if free.send((work.slot, took)).is_err() {
+                if free.send((work.slot, took, greys)).is_err() {
                     break;
                 }
             }
@@ -180,7 +184,7 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
             let mut leave = false;
             let (mut lag, mut lent) = (0.0f32, 0);
             while start.elapsed().as_secs_f32() < show.seconds && !touch::stopped() && !leave {
-                let Ok((slot, mut took)) = freed.recv() else { break };
+                let Ok((slot, mut took, greys)) = freed.recv() else { break };
                 // Even steps of time for even steps on the panel.
                 let now = start.elapsed().as_secs_f32();
                 let late = now - clock - step;
@@ -205,6 +209,7 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                 took.game = spent;
                 let page = count % targets.len();
                 let building = Instant::now();
+                world.meter.meter(dt, greys.into_iter());
                 let built = world.build(map, &mut frames[slot], targets[page], &step.state, dt, &o)?;
                 took.build = building.elapsed().as_secs_f32() * 1e3;
                 part.triangles += built.triangles + built.mirrored;

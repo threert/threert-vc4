@@ -19,6 +19,7 @@ use crate::{
     soft::{Soft, Work},
 };
 use crate::ui::Down;
+use threert_still::Meter;
 use game::{button, Game, Input, State};
 use ground::Ground;
 use std::{io, sync::Arc, time::Instant};
@@ -185,6 +186,31 @@ fn stills(dir: &str, s: &Setup) -> io::Result<()> {
         };
         let target = Target { multisample: s.o.multisample, ..target };
         let start = Instant::now();
+        // A still that follows on nothing finds its light first.
+        let looks = if dt == 0.0 { 3 } else { 0 };
+        if looks > 0 {
+            world.meter.cut();
+        }
+        for pass in 0..looks {
+            let built = world.build(&heap.map, &mut frame, target, &state, dt, &s.o)?;
+            let wide = size[0] as usize;
+            let greys: Vec<u8> = match &mut machine {
+                Machine::Soft(soft) => {
+                    for list in &built.lists {
+                        soft.run(&heap.map, *list);
+                    }
+                    let pixels = &heap.map.bytes()[page..];
+                    Meter::places([wide, size[1] as usize], pass).map(|[x, y]| Meter::grey(std::array::from_fn(|k| pixels[(y * wide + x) * 4 + k]))).collect()
+                }
+                Machine::Block(v3d, panel) => {
+                    for lists in &built.lists {
+                        crate::bench::alone(v3d, *lists)?;
+                    }
+                    panel.greys(n % 2, pass)
+                }
+            };
+            world.meter.meter(0.0, greys.into_iter());
+        }
         let built = world.build(&heap.map, &mut frame, target, &state, dt, &s.o)?;
         let made = start.elapsed();
         let path = if s.film.is_some() { format!("{}-{n:05}.ppm", s.out) } else { format!("{}-{}.ppm", s.out, n + 1) };

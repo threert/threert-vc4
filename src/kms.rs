@@ -1,4 +1,5 @@
 //! The panel: dumb buffers the V3D block renders into, flipped at vblank.
+use threert_still::Meter;
 use crate::{
     gpu::Target,
     mem::{physical, BUS_ALIAS},
@@ -52,6 +53,8 @@ pub struct Page {
     fb: framebuffer::Handle,
     /// The V3D block's address of the first pixel.
     pub bus: u32,
+    /// The program's, for as long as it runs.
+    at: usize,
 }
 
 pub struct Panel {
@@ -90,13 +93,16 @@ impl Panel {
             // Texture units read plain rows when a power of two apart (HW-2898).
             let mut buffer = panel.card.create_dumb_buffer((size[0].next_power_of_two(), size[1]), DrmFourcc::Xrgb8888, 32)?;
             panel.pitch = buffer.pitch();
-            let bus = {
+            let (bus, at) = {
                 let mut map = panel.card.map_dumb_buffer(&mut buffer)?;
                 map.fill(0);
-                physical(map.as_mut_ptr())? | BUS_ALIAS
+                let at = map.as_mut_ptr();
+                let bus = physical(at)? | BUS_ALIAS;
+                std::mem::forget(map);
+                (bus, at as usize)
             };
             let fb = panel.card.add_planar_framebuffer(&Xbgr(&buffer, size), FbCmd2Flags::empty())?;
-            panel.pages.push(Page { buffer, fb, bus });
+            panel.pages.push(Page { buffer, fb, bus, at });
         }
         Ok(panel)
     }
@@ -148,6 +154,16 @@ impl Panel {
     }
     pub fn refresh(&self) -> Duration {
         Duration::from_secs_f32(1.0 / self.mode.vrefresh().max(1) as f32)
+    }
+    /// A few pixels of a picture that is done, for the meter: other ones in each frame.
+    pub fn greys(&self, page: usize, frame: usize) -> Vec<u8> {
+        let at = self.pages[page].at as *const u8;
+        let look = |[x, y]: [usize; 2]| {
+            // The pages are as wide as `pitch` and as high as `size` says.
+            let [r, g, b, _] = unsafe { at.add(y * self.pitch as usize + x * 4).cast::<u32>().read_volatile() }.to_le_bytes();
+            Meter::grey([r, g, b])
+        };
+        Meter::places(self.size.map(|n| n as usize), frame).map(look).collect()
     }
     pub fn pixels(&mut self, page: usize) -> io::Result<Vec<u8>> {
         let map = self.card.map_dumb_buffer(&mut self.pages[page].buffer)?;

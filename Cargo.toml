@@ -14,6 +14,8 @@ drm = "0.14"
 rquickjs = { version = "0.14", features = ["classes"] }
 anyhow = "1"
 log = "0.4"
+# What of a prepared scene to draw, and to have in memory.
+threert-still = { path = "../../ThreeRT/console/still" }
 # The HUD (src/ui): PocketJS lays out and draws a tree of components.
 pocket-drivers = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }
 pocket-mod = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }

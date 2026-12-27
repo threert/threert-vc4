@@ -100,11 +100,19 @@ impl Camera {
         self.top = (top + 0.06).clamp(-0.98, 1.0);
         self
     }
+    /// What is in the picture is in front of all of these: `x a + y b + z c + d` is
+    /// at least 0.
+    pub fn planes(&self) -> [[f32; 4]; 5] {
+        self.normals().map(|n| [n[0], n[1], n[2], -dot(n, self.eye)])
+    }
+    fn normals(&self) -> [Vec3; 5] {
+        let [x, y, f] = self.axes;
+        [f, sub(f, x), sub(f, scale(x, -1.0)), sub(scale(f, self.top), y), sub(f, scale(y, -1.0))]
+    }
     /// The square of the distance to a box, if some of it is in the picture.
     pub fn distance2(&self, center: Vec3, half: Vec3) -> Option<f32> {
         let d = sub(center, self.eye);
-        let [x, y, f] = self.axes;
-        for n in [f, sub(f, x), sub(f, scale(x, -1.0)), sub(scale(f, self.top), y), sub(f, scale(y, -1.0))] {
+        for n in self.normals() {
             if dot(n, d) < -(n[0].abs() * half[0] + n[1].abs() * half[1] + n[2].abs() * half[2]) {
                 return None;
             }

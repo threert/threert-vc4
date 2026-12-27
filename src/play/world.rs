@@ -3,10 +3,10 @@
 use super::{
     camera::{dot, length, ramp, scale, sub, Camera, Vec3},
     cars::Rigid,
-    city::{City, Mood, Scene, WET},
+    city::{rise, City, Mood, NAMES, WET},
     game::State,
     ground::Ground,
-    light::{Air, Field},
+    light::{self, Air, Field},
     paint::Paint,
     people::People,
     weather::{Weather, EDGE},
@@ -18,8 +18,8 @@ use crate::{
     ui::{Overlay, SCREEN},
 };
 use std::{io, sync::Arc, time::Instant};
+use threert_still::{Choice, Meter, Place};
 
-const NAMES: [&str; 14] = ["plain", "blocks", "roof", "rubble", "plaster", "stone", "kirk", "fronts", "fabric", "road", "flags", "paving", "water", "bed"];
 const MIRROR: [u32; 2] = [384, 640];
 /// Less rain than this leaves no mark.
 const DRY: f32 = 0.02;
@@ -61,7 +61,7 @@ pub struct Built {
     pub lists: Vec<[List; 2]>,
     /// The part of the street they point into. Whoever waits for the GPU lets go
     /// of it: `World::build` may wait for that memory.
-    pub scene: Arc<Scene>,
+    pub scene: Arc<Place>,
     pub draws: usize,
     pub triangles: usize,
     /// Of the mirror image.
@@ -125,6 +125,8 @@ pub struct World {
     pub people: People,
     pub rigid: Rigid,
     pub weather: Weather,
+    /// How bright the next picture is. Whoever draws it tells how the last one came out.
+    pub meter: Meter,
     /// What the game shows over the picture.
     pub hud: Overlay,
     ground: Arc<Ground>,
@@ -134,10 +136,11 @@ pub struct World {
     before: Option<Vec3>,
     /// Bundle indices of each street material: with lights or with none, on
     /// wet ground or on dry, without the light map or with it.
-    street: [[[[usize; 14]; 2]; 2]; 2],
+    street: [[[[usize; NAMES.len()]; 2]; 2]; 2],
     /// In the mirror.
-    far: [usize; 14],
+    far: [usize; NAMES.len()],
     sky: [usize; 2],
+    choice: Choice,
 }
 
 fn dome(heap: &mut Heap) -> io::Result<Mesh> {
@@ -193,7 +196,7 @@ impl World {
         let field = Field::load(dir)?;
         let city = City::load(dir, heap, memory)?;
         println!("{:.1} MB of GPU memory, {:.1} s to load", heap.used() as f32 / 1e6, start.elapsed().as_secs_f32());
-        Ok(Self { paint, city, field, people, rigid, weather, hud, ground, dome, mirror, clearance: Clearance::default(), before: None, street, far, sky })
+        Ok(Self { paint, city, field, people, rigid, weather, hud, ground, dome, mirror, clearance: Clearance::default(), before: None, street, far, sky, choice: Choice::default(), meter: light::meter(1) })
     }
     fn light(&mut self, state: &State, air: &Air, cam: &Camera, o: &Options) {
         let p = &mut self.paint;
@@ -204,7 +207,7 @@ impl World {
         p.set_all("lampColour", &air.lamp());
         p.set("lamps", air.lamps[1]);
         p.set("arcade", air.lamps[0]);
-        p.set("signs", (0.05 + 0.95 * air.lamps[1]) * e);
+        p.set("signs", air.lamps[1] * e);
         p.set_all("haze", &air.haze);
         p.set("fog", air.fog);
         p.set_all("zenith", &air.zenith);
@@ -227,17 +230,15 @@ impl World {
             p.set(name, *value);
         }
     }
-    fn street(&mut self, pass: &mut Pass, arena: &mut Arena, scene: &Scene, cam: &Camera, mirror: bool, wet: bool, puddles: bool, near: bool, lamps: bool) -> io::Result<()> {
+    fn street(&mut self, pass: &mut Pass, arena: &mut Arena, scene: &Place, cam: &Camera, mirror: bool, wet: bool, puddles: bool, near: bool, lamps: bool) -> io::Result<()> {
         // With nothing of the light map on them, with shade, and with beams.
         let [open, shade] = self.street[!lamps as usize][!wet as usize];
         let tables = if mirror { [self.far; 3] } else { [open, shade, self.street[0][!wet as usize][1]] };
         // One stream of fragment uniforms for each material.
-        let mut streams = [[0u32; 14]; 3];
-        let mut chosen = Vec::new();
-        scene.choose(cam, mirror, puddles, &mut chosen);
+        let mut streams = [[0u32; NAMES.len()]; 3];
+        let chosen = self.city.choose(scene, cam, mirror, puddles, &mut self.choice);
         pass.config(gpu::OPAQUE | gpu::FRONT | gpu::BACK);
-        for &(_, n) in &chosen {
-            let d = scene.draw(mirror, n);
+        for d in &chosen {
             let close = if near && !mirror && d.material >= WET && open[d.material] != shade[d.material] { self.weather.touches(d.center, d.half) } else { 0 };
             let material = &self.paint.bundle.materials[tables[close][d.material]];
             let stream = &mut streams[close][d.material];
@@ -277,11 +278,15 @@ impl World {
         let wet = state.wet() > DRY;
         let speed = match self.before.replace(eye) {
             Some(last) if dt > 0.0 && length(sub(eye, last)) < 1.5 => scale(sub(eye, last), 1.0 / dt),
+            Some(_) if dt > 0.0 => {
+                self.meter.cut();
+                [0.0; 3]
+            }
             _ => [0.0; 3],
         };
         let hero = state.hero().at;
         let scene = self.city.scene(eye, speed, hero, if wet { Mood::Wet } else { Mood::Dry }, dt == 0.0)?;
-        let air = Air::new(state, o.exposure);
+        let air = Air::new(state, o.exposure * self.meter.gain());
         self.light(state, &air, &cam, o);
         self.people.prepare(eye, state, &self.field, &air);
         self.rigid.prepare(eye, state, &self.field, &air);
@@ -310,7 +315,7 @@ impl World {
         let mut mirrored = 0;
         // Dry ground mirrors nothing.
         if o.mirror && wet {
-            let cam = cam.below(state.yaw(), pitch, &scene.rise).mirror(plane);
+            let cam = cam.below(state.yaw(), pitch, &rise(&self.ground, eye)).mirror(plane);
             let target = Target { tiled: true, window: cam.window(MIRROR), ..Target::new(self.mirror, MIRROR) };
             let mut pass = Pass::new(target, &frame.tiles[1]);
             pass.view(&self.paint.bundle, &mut self.paint.env);
