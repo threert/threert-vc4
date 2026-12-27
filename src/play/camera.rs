@@ -1,4 +1,6 @@
 //! Where the picture is taken from, and what is in it.
+use threert_still::Shot;
+
 pub type Vec3 = [f32; 3];
 pub fn dot(a: Vec3, b: Vec3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -35,12 +37,24 @@ pub struct Camera {
     /// A quarter turn of the picture, for a panel that lies on its side: 1 puts
     /// its top at the panel's right edge, -1 at the left.
     pub turn: f32,
+    /// z in clip space is the first times w plus the second.
+    depth: [f32; 2],
+}
+/// The scene ends at 0.998 of the depth range; the dome is behind it.
+const fn depth(near: f32, far: f32) -> [f32; 2] {
+    [0.998 * (far + near) / (far - near), -0.998 * 2.0 * near * far / (far - near)]
 }
 impl Camera {
+    /// What a script asked for (`vc4rt still`), in a picture so much wider than high.
+    pub fn of(shot: &Shot, aspect: f32, turn: f32) -> Self {
+        let tan = shot.tan(aspect);
+        let axes = [scale(shot.right, 1.0 / tan[0]), scale(shot.up, 1.0 / tan[1]), shot.forward];
+        Self { eye: shot.eye, axes, tan, top: 1.0, turn, depth: depth(shot.near, shot.far) }
+    }
     pub fn new(eye: Vec3, yaw: f32, pitch: f32, tan: [f32; 2], turn: f32) -> Self {
         let ((sy, cy), (sp, cp)) = (yaw.sin_cos(), pitch.sin_cos());
         let axes = [scale([sy, -cy, 0.0], 1.0 / tan[0]), scale([-sp * cy, -sp * sy, cp], 1.0 / tan[1]), [cp * cy, cp * sy, sp]];
-        Self { eye, axes, tan, top: 1.0, turn }
+        Self { eye, axes, tan, top: 1.0, turn, depth: Self::DEPTH }
     }
     /// The same view reflected in the plane through height `z` below the eye
     /// with slopes `sx`, `sy`.
@@ -50,18 +64,14 @@ impl Camera {
         let eye = sub(self.eye, scale(n, k * (self.eye[2] - z)));
         Self { eye, axes: self.axes.map(|a| sub(a, scale(n, k * dot(a, n)))), ..*self }
     }
-    /// z in clip space is the first times w plus the second. The street ends at
-    /// 0.998 of the depth range; the dome is behind it.
-    pub const DEPTH: [f32; 2] = {
-        let (near, far) = (0.125, 790.0);
-        [0.998 * (far + near) / (far - near), -0.998 * 2.0 * near * far / (far - near)]
-    };
+    /// The street's.
+    pub const DEPTH: [f32; 2] = depth(0.125, 790.0);
     /// A frame with these columns, `offset` from the eye, to clip space with z
     /// in -w..w.
     pub fn place(&self, columns: [Vec3; 3], offset: Vec3) -> [f32; 16] {
         let [x, y, f] = self.axes;
         let [x, y] = if self.turn != 0.0 { [scale(y, self.turn), scale(x, -self.turn)] } else { [x, y] };
-        let [a, b] = Self::DEPTH;
+        let [a, b] = self.depth;
         let row = |v: Vec3, more: f32| [dot(v, columns[0]), dot(v, columns[1]), dot(v, columns[2]), dot(v, offset) + more];
         let depth = row(scale(f, a), b);
         let rows = [row(x, 0.0), row(y, 0.0), depth, row(f, 0.0)];

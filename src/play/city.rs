@@ -40,9 +40,10 @@ pub struct Draw {
     /// Near things first; the depth test finds the others hidden.
     order: f32,
 }
-struct Slots {
-    map: Arc<Mapping>,
-    blocks: [Arc<Vec<Block>>; 2],
+/// The GPU's memory for what a stream reads: slots for vertices and for indices.
+pub struct Slots {
+    pub map: Arc<Mapping>,
+    pub blocks: [Arc<Vec<Block>>; 2],
 }
 impl Memory for Slots {
     fn vertices(&mut self, slot: usize, bytes: &[u8]) {

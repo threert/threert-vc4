@@ -1,12 +1,12 @@
 //! EdinburghRT's walk "After the Rain" on bare V3D.
-mod camera;
+pub mod camera;
 mod cars;
-mod city;
+pub mod city;
 mod data;
 mod game;
 mod ground;
 mod light;
-mod paint;
+pub mod paint;
 mod people;
 mod stage;
 mod weather;
