@@ -134,6 +134,10 @@ pub struct World {
     mirror: u32,
     clearance: Clearance,
     before: Option<Vec3>,
+    /// The eye and the ground of the last picture.
+    pub here: (Vec3, Mood),
+    /// Those of a picture that a cut will lead back to, to have its street ready.
+    pub home: Option<(Vec3, Mood)>,
     /// Bundle indices of each street material: with lights or with none, on
     /// wet ground or on dry, without the light map or with it.
     street: [[[[usize; NAMES.len()]; 2]; 2]; 2],
@@ -196,7 +200,7 @@ impl World {
         let field = Field::load(dir)?;
         let city = City::load(dir, heap, memory)?;
         println!("{:.1} MB of GPU memory, {:.1} s to load", heap.used() as f32 / 1e6, start.elapsed().as_secs_f32());
-        Ok(Self { paint, city, field, people, rigid, weather, hud, ground, dome, mirror, clearance: Clearance::default(), before: None, street, far, sky, choice: Choice::default(), meter: light::meter(1) })
+        Ok(Self { paint, city, field, people, rigid, weather, hud, ground, dome, mirror, clearance: Clearance::default(), before: None, here: ([0.0; 3], Mood::Dry), home: None, street, far, sky, choice: Choice::default(), meter: light::meter(1) })
     }
     fn light(&mut self, state: &State, air: &Air, cam: &Camera, o: &Options) {
         let p = &mut self.paint;
@@ -285,7 +289,8 @@ impl World {
             _ => [0.0; 3],
         };
         let hero = state.hero().at;
-        let scene = self.city.scene(eye, speed, hero, if wet { Mood::Wet } else { Mood::Dry }, dt == 0.0)?;
+        self.here = (eye, if wet { Mood::Wet } else { Mood::Dry });
+        let scene = self.city.scene(eye, speed, hero, self.here.1, self.home, dt == 0.0)?;
         let air = Air::new(state, o.exposure * self.meter.gain());
         self.light(state, &air, &cam, o);
         self.people.prepare(eye, state, &self.field, &air);

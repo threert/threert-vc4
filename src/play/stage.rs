@@ -213,6 +213,7 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                 }
                 let (step, spent) = game.next(dt, input, down)?;
                 leave = step.leave;
+                let starts = !touring && step.state.touring();
                 touring = step.state.touring();
                 if let Some(change) = step.hud {
                     world.hud.update(map, change);
@@ -223,6 +224,9 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                 world.meter.meter(dt, greys.into_iter());
                 let built = world.build(map, &mut frames[slot], targets[page], &step.state, dt, &o)?;
                 took.build = building.elapsed().as_secs_f32() * 1e3;
+                if show.again && starts {
+                    world.home = Some(world.here);
+                }
                 part.triangles += built.triangles + built.mirrored;
                 count += 1;
                 if took.view > 0.0 {

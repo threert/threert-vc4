@@ -87,8 +87,9 @@ impl City {
         Ok(Self { still, stream, blocks, boxes, materials })
     }
     /// What shows from `eye`. Places to have ready are around the eye, around
-    /// where it goes, and on the circle it takes about `pivot`.
-    pub fn scene(&self, eye: Vec3, speed: Vec3, pivot: Vec3, mood: Mood, exact: bool) -> io::Result<Arc<Place>> {
+    /// where it goes, and on the circle it takes about `pivot`. `home` is where a
+    /// cut will lead one day: ready when nothing else needs the memory.
+    pub fn scene(&self, eye: Vec3, speed: Vec3, pivot: Vec3, mood: Mood, home: Option<(Vec3, Mood)>, exact: bool) -> io::Result<Arc<Place>> {
         let here = self.still.row(eye).unwrap_or_else(|| self.still.nearest(eye));
         let mut wanted: Vec<Key> = vec![(here, mood as usize)];
         let mut at = vec![(here, eye)];
@@ -115,8 +116,14 @@ impl City {
             add(eye[0] + i * size, eye[1] + j * size);
         }
         // Weather changes: the other lists of the place we are in.
-        wanted.truncate(13);
+        wanted.truncate(13 - home.is_some() as usize);
         wanted.push((here, 1 - mood as usize));
+        if let Some((at, mood)) = home {
+            let key = (self.still.row(at).unwrap_or_else(|| self.still.nearest(at)), mood as usize);
+            if !wanted.contains(&key) {
+                wanted.push(key);
+            }
+        }
         // The next place will do for a moment.
         self.stream.place(&wanted, |(row, set)| {
             let (_, p) = at.iter().find(|(n, _)| *n == row).filter(|_| set == mood as usize && !exact)?;
@@ -208,7 +215,7 @@ mod tests {
                 let at = [-45.0 + (n * 577 % 90) as f32, 300.0 + (n * 131 % 30) as f32, 88.0];
                 for step in 0..3 {
                     let eye = [at[0] + step as f32 * city.still.square(), at[1], at[2]];
-                    to_draw.send(city.scene(eye, [0.0; 3], eye, if n % 5 == 4 { Mood::Dry } else { Mood::Wet }, false).unwrap()).unwrap();
+                    to_draw.send(city.scene(eye, [0.0; 3], eye, if n % 5 == 4 { Mood::Dry } else { Mood::Wet }, None, false).unwrap()).unwrap();
                 }
                 made.send(n).unwrap();
             }
