@@ -203,7 +203,9 @@ impl World {
         // One stream of fragment uniforms for each material.
         let mut streams = [[0u32; NAMES.len()]; 3];
         let chosen = self.city.choose(scene, cam, mirror, puddles, &mut self.choice);
-        pass.config(gpu::OPAQUE | gpu::FRONT | gpu::BACK);
+        // Both sides of a sheet are there, a millimetre apart, so backs stay out. The picture's first row is its top one, so what
+        // faces the camera is BACK here. A ray that is mirrored stops at a back too: at house fronts with nothing behind them.
+        pass.config(gpu::OPAQUE | gpu::BACK | if mirror { gpu::FRONT } else { 0 });
         for d in &chosen {
             let close = if near && !mirror && d.material >= WET && open[d.material] != shade[d.material] { self.weather.touches(d.center, d.half) } else { 0 };
             let material = &self.paint.bundle.materials[tables[close][d.material]];

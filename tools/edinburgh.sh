@@ -41,7 +41,7 @@ $rt tex rgba8 $(raw clouds)
 
 # The street: this device's share of the prepared one, what shows of it from each place, and the files. It affords 300 MB of
 # geometry on the card, and 42,000, 40,000 and 9,000 triangles on dry ground, on wet, and in the mirror. Its memory holds a
-# part: levels of one stone come and go in portions of 128 KiB. A picture is 1280 x 720, 78 degrees wide.
+# part, 84 MiB (STREET in src/play/mod.rs): levels of one stone come and go in portions of 128 KiB. A picture is 1280 x 720, 78 degrees wide.
 radians=0.0019
 street="$root/still/street.py"
 (cd "$threert/console/still/look" && cargo build --release)
@@ -50,4 +50,4 @@ node --no-warnings "$threert/packages/three/src/prepare/fit-file.ts" "$root/out/
 uv run -q --script "$street" views out/street/fit out/street/views.json $radians 0.81 0.456 42000 40000 9000
 "$threert/console/still/look/target/release/threert-look" out/street/fit out/street/shown out/street/views.json
 rm -f $out/street*.bin
-uv run -q --script "$street" pack out/street/fit "$root/still/street.layout.json" $out/street out/street/shown 4096 131072
+uv run -q --script "$street" pack out/street/fit "$root/still/street.layout.json" $out/street out/street/shown 4096 131072 88080384

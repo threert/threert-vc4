@@ -17,7 +17,7 @@ rquickjs = { version = "0.14", features = ["classes"] }
 anyhow = "1"
 log = "0.4"
 # What of a prepared scene to draw, and to have in memory.
-threert-still = { git = "https://github.com/meshy-dev/ThreeRT", rev = "306e156467ed3e252390b3021aa6bdaaa3f2f96b" }
+threert-still = { git = "https://github.com/meshy-dev/ThreeRT", rev = "ce0ac6c84cd8c92a378c7466566457535be768cc" }
 # The HUD (src/ui): PocketJS lays out and draws a tree of components.
 pocket-drivers = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }
 pocket-mod = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }

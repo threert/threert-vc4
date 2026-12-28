@@ -460,7 +460,7 @@ source = "git+https://github.com/meshy-dev/ThreeRT?rev=dc22abbcdbfb201b02296eaad
 [[package]]
 name = "threert-still"
 version = "0.1.0"
-source = "git+https://github.com/meshy-dev/ThreeRT?rev=306e156467ed3e252390b3021aa6bdaaa3f2f96b#306e156467ed3e252390b3021aa6bdaaa3f2f96b"
+source = "git+https://github.com/meshy-dev/ThreeRT?rev=ce0ac6c84cd8c92a378c7466566457535be768cc#ce0ac6c84cd8c92a378c7466566457535be768cc"
 
 [[package]]
 name = "threert-vc4"
