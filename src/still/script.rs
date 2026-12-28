@@ -32,7 +32,7 @@ extern "C" fn aot_log(line: *const c_char) {
 }
 
 /// The one script of the process, with its files in `dir`. `stack` is a variable of a function that every call to it comes
-/// from.
-pub fn start(dir: &str, stack: &mut u64) -> io::Result<Script> {
-    unsafe { Script::start(Calls { boot: aot_boot, frame: aot_frame, idle: aot_idle }, &format!("{dir}/"), std::ptr::from_mut(stack).cast()) }
+/// from. `far` is the first picture of a game that runs apart from it.
+pub fn start(dir: &str, stack: &mut u64, far: Vec<u8>) -> io::Result<Script> {
+    unsafe { Script::start(Calls { boot: aot_boot, frame: aot_frame, idle: aot_idle }, &format!("{dir}/"), std::ptr::from_mut(stack).cast(), far) }
 }

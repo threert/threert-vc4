@@ -10,7 +10,9 @@ use crate::{
         paint::Slot,
     },
     texture::{self, Format, Sampler, Texture},
+    ui::{self, Change, Overlay, SCREEN},
 };
+use super::stats::{Counts, Levels, Shown};
 use std::{collections::HashMap, fs::File, io, sync::Arc};
 use threert_still::{Above, App, Bodies, ABOVE, Choice, Key, Look, Moving, Place, Shot, Still, Stream, VIEWS};
 
@@ -33,15 +35,12 @@ impl Frame {
         Ok(Self { arena: Arena::new(heap, 3 << 19)?, tiles: [Tiles::new(heap, 12 << 20)?, Tiles::new(heap, 4 << 20)?, Tiles::new(heap, 1 << 20)?] })
     }
 }
-/// A frame to draw. Whoever waits for the GPU lets go of `place` then.
+/// A frame to draw. Whoever waits for the GPU lets go of its place then.
 pub struct Built {
     /// To bin and to render, for each pass: that of the view is the last.
     pub lists: Vec<[List; 2]>,
-    pub place: Arc<Place>,
-    pub draws: usize,
-    pub triangles: usize,
-    /// Of those, in the mirror.
-    pub mirrored: usize,
+    pub _place: Arc<Place>,
+    pub counts: Counts,
 }
 
 /// How something is drawn: its program in each kind of picture, and its map.
@@ -87,6 +86,8 @@ pub struct Scene {
     bundle: Bundle,
     env: Env,
     unit: Slot<1>,
+    /// The error that may show of what moves.
+    radians: f32,
     offset: Slot<3>,
     clip: Slot<16>,
     map: Option<usize>,
@@ -113,10 +114,14 @@ pub struct Scene {
     moving: Vec<Moving>,
     before: Option<Vec3>,
     choice: Choice,
+    /// The HUD of its game over all of it.
+    hud: Option<Overlay>,
+    /// The program and the texture for that, and for the statistics.
+    over_all: (usize, usize),
 }
 impl Scene {
-    /// `memory` bytes hold vertices.
-    pub fn load(dir: &str, heap: &mut Heap, memory: usize) -> io::Result<Self> {
+    /// `memory` bytes hold vertices. `turn` as in `Setup`, for the HUD if there is one.
+    pub fn load(dir: &str, heap: &mut Heap, memory: usize, hud: bool, turn: f32) -> io::Result<Self> {
         let read = |name: &str| std::fs::read(format!("{dir}/{name}")).map_err(|e| io::Error::other(format!("{name}: {e}")));
         let bundle = Bundle::load(&read("programs.qpu")?, heap)?;
         let still = Still::read(&read("scene.bin")?).map_err(io::Error::other)?;
@@ -171,6 +176,8 @@ impl Scene {
         if let Some(n) = bundle.name("clouds") {
             env.textures[n] = map("clouds", heap)?;
         }
+        let hud = hud.then(|| Overlay::new(heap, SCREEN, turn)).transpose()?;
+        let over_all = (program("hud")?, bundle.name("hud").ok_or_else(|| io::Error::other("a HUD without a picture"))?);
         let size = still.portion().next_multiple_of(4096);
         let mut slots = |size: usize, count: usize| (0..count).map(|_| heap.alloc(size, 4096)).collect::<io::Result<Vec<_>>>().map(Arc::new);
         let indices = (still.place(sets) * 2).next_multiple_of(4096);
@@ -186,18 +193,26 @@ impl Scene {
         let poses = Slot::new(&bundle, "poses");
         node.iter().chain([&poses]).for_each(|slot| slot.put(&mut env, [0.0; 4]));
         Ok(Self {
-            env, bodies, dressed, models, node, poses, moving: Vec::new(), unit: Slot::new(&bundle, "unit"), offset: Slot::new(&bundle, "offset"), clip: Slot::new(&bundle, "clip"), map: bundle.name("map"),
-            bundle, one, materials, still, stream, blocks, boxes, sky, mirror, over, above: Above::default(), before: None, choice: Choice::default(),
+            env, bodies, dressed, models, node, poses, moving: Vec::new(), radians: 0.0, unit: Slot::new(&bundle, "unit"), offset: Slot::new(&bundle, "offset"), clip: Slot::new(&bundle, "clip"), map: bundle.name("map"),
+            bundle, one, materials, still, stream, blocks, boxes, sky, mirror, over, above: Above::default(), before: None, choice: Choice::default(), hud, over_all,
         })
     }
-    /// The picture that the script asked for, `dt` seconds after the last one.
-    pub fn build(&mut self, map: &Mapping, frame: &mut Frame, target: Target, app: &App, dt: f32, turn: f32) -> io::Result<Built> {
+    /// The HUD looks like this from now on. Returns what the GPU knows its picture by.
+    pub fn over(&mut self, map: &Mapping, change: Change) -> Option<u32> {
+        let hud = self.hud.as_mut()?;
+        hud.update(map, change);
+        Some(hud.texture()[0])
+    }
+    /// The picture that the script asked for, `dt` seconds after the last one. `shown`: the statistics.
+    pub fn build(&mut self, map: &Mapping, frame: &mut Frame, target: Target, app: &App, dt: f32, turn: f32, levels: &Levels, shown: Option<&Shown>) -> io::Result<Built> {
+        let target = Target { multisample: levels.smooth, ..target };
+        self.radians = self.still.radians * levels.coarser;
         let shot = app.shot;
         let [w, h] = target.size.map(|n| n as f32);
         let aspect = if turn != 0.0 { h / w } else { w / h };
         let moved = self.before.replace(shot.eye).map(|last| sub(shot.eye, last)).filter(|d| dt > 0.0 && length(*d) < 2.0);
         let around = self.still.around(shot.eye, moved.map_or([0.0; 3], |d| scale(d, 1.0 / dt)));
-        let mirrored = shot.mirrored().filter(|_| self.mirror.is_some());
+        let mirrored = shot.mirrored().filter(|_| levels.mirror && self.mirror.is_some());
         let wanted: Vec<Key> = around.iter().map(|(row, _)| (*row, mirrored.is_some() as usize)).collect();
         // The next place will do for a moment, but not for the first picture.
         let place = self.stream.place(&wanted, |(row, _)| {
@@ -226,36 +241,53 @@ impl Scene {
         }
         frame.arena.reset();
         let Frame { arena, tiles } = frame;
-        let (mut lists, mut count, mut behind) = (Vec::new(), [0; 2], 0);
+        let (mut lists, mut counts) = (Vec::new(), Counts::default());
+        let count = |counts: &mut Counts, name: &'static str, pass: &Pass, size: [u32; 2]| {
+            (counts.draws, counts.triangles) = (counts.draws + pass.draws, counts.triangles + pass.triangles);
+            counts.passes[counts.count] = (name, pass.draws, size);
+            counts.count += 1;
+        };
         if let (Some(shot), Some((bus, texture))) = (mirrored, self.mirror) {
             let size = if turn != 0.0 { [MIRROR[1], MIRROR[0]] } else { MIRROR };
             self.env.textures[texture] = texture::config(Format::Rgba8888, size, 1, bus, Sampler { wrap: [1, 1], bilinear: true, ..Default::default() });
             let mut pass = Pass::new(Target { tiled: true, ..Target::new(bus, size) }, &tiles[1]);
             self.picture(&mut pass, arena, app, &place, &Sight { kind: Kind::Mirror, shot, aspect, turn })?;
-            (count, behind) = ([pass.draws, pass.triangles], pass.triangles);
+            counts.mirrored = pass.triangles;
+            count(&mut counts, "mirror", &pass, MIRROR);
             lists.push(pass.finish(map, arena, &tiles[1], 0xff00_0000)?);
         }
         if let Some((bus, texture)) = self.over {
-            self.above.look(app, &self.bodies, self.still.radians);
+            self.above.look(app, &self.bodies, self.radians);
             self.env.textures[texture] = texture::config(Format::Rgba8888, [ABOVE; 2], 1, bus, Sampler { wrap: [1, 1], bilinear: true, ..Default::default() });
             if !self.above.marks.is_empty() {
                 let mut pass = Pass::new(Target { tiled: true, ..Target::new(bus, [ABOVE; 2]) }, &tiles[2]);
                 self.shadows(&mut pass, arena, app)?;
-                (count[0], count[1]) = (count[0] + pass.draws, count[1] + pass.triangles);
+                count(&mut counts, "shadows", &pass, [ABOVE; 2]);
                 lists.push(pass.finish(map, arena, &tiles[2], u32::MAX)?);
             }
         }
         let mut pass = Pass::new(target, &tiles[0]);
         self.picture(&mut pass, arena, app, &place, &sight)?;
+        let (program, texture) = self.over_all;
+        let material = &self.bundle.materials[if target.multisample { program } else { self.one[program] }];
+        if let Some(hud) = &self.hud {
+            self.env.textures[texture] = hud.texture();
+            hud.draw(&mut pass, arena, material, &self.env)?;
+        }
+        if let Some(shown) = shown {
+            self.env.textures[texture] = shown.config;
+            ui::plate(&mut pass, arena, material, &self.env, shown.at, shown.size, turn)?;
+        }
         // A number that nobody gives would be zero, and the picture only a little wrong.
-        let maps = ["map", "pools", "mirror", "clouds", "over"].map(|name| self.bundle.name(name));
+        let maps = ["map", "pools", "mirror", "clouds", "over", "hud"].map(|name| self.bundle.name(name));
         let missing: Vec<&str> = self.bundle.names.iter().enumerate().filter(|(n, _)| self.env.values[*n] == NOBODY && !maps.contains(&Some(*n))).map(|(_, name)| name.as_str()).collect();
         if !missing.is_empty() {
             return Err(io::Error::other(format!("the programs read {}, and nobody gives it", missing.join(", "))));
         }
-        let [draws, triangles] = [count[0] + pass.draws, count[1] + pass.triangles];
+        count(&mut counts, "view", &pass, if turn != 0.0 { [target.size[1], target.size[0]] } else { target.size });
         lists.push(pass.finish(map, arena, &tiles[0], 0xff00_0000)?);
-        Ok(Built { lists, place, draws, triangles, mirrored: behind })
+        counts.written = arena.used();
+        Ok(Built { lists, _place: place, counts })
     }
     /// Everything that shows in the view, or in the mirror.
     fn picture(&mut self, pass: &mut Pass, arena: &mut Arena, app: &App, place: &Place, sight: &Sight) -> io::Result<()> {
@@ -297,7 +329,7 @@ impl Scene {
             pass.draw_with(arena, material, *stream, &self.env, &mesh)?;
         }
         // What moves, and once the sky is there, what lies in its shade.
-        self.bodies.choose(app, cam.eye, &cam.planes(), self.still.radians, sight.kind == Kind::Mirror, &mut self.moving);
+        self.bodies.choose(app, cam.eye, &cam.planes(), self.radians, sight.kind == Kind::Mirror, &mut self.moving);
         self.moves(pass, arena, app, sight, |blend| !blend)?;
         // The dome sits before the far plane, by more than the clipper's rounding.
         let mut clip = cam.matrix(cam.eye, 1.0);

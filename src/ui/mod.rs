@@ -146,6 +146,22 @@ impl Ui {
     }
 }
 
+const STRIDE: usize = size_of::<Corner>();
+fn write(arena: &mut Arena, corners: &[Corner]) -> io::Result<u32> {
+    arena.write(unsafe { std::slice::from_raw_parts(corners.as_ptr().cast::<u8>(), size_of_val(corners)) }, 16)
+}
+/// A whole picture over the others, with the program and the texture of a HUD: where in the view that is, in shares of it from
+/// its top left corner, and how large. `turn` as in `Overlay`.
+pub fn plate(pass: &mut Pass, arena: &mut Arena, material: &Material, env: &Env, at: [f32; 2], size: [f32; 2], turn: f32) -> io::Result<()> {
+    let corners = [[0, 0], [1, 0], [0, 1], [0, 1], [1, 0], [1, 1]].map(|corner: [i16; 2]| {
+        let [x, y] = std::array::from_fn(|k| (at[k] + corner[k] as f32 * size[k]) * 2.0 - 1.0);
+        Corner { at: if turn != 0.0 { [-y * turn, -x * turn, 0.0] } else { [x, -y, 0.0] }, uv: corner.map(|c| c * i16::MAX), tint: [255; 4] }
+    });
+    pass.config(gpu::ALWAYS | gpu::FRONT | gpu::BACK);
+    let vertices = write(arena, &corners)?;
+    pass.draw(arena, material, env, &Mesh { vertices, stride: STRIDE as u32, count: 6, last: 5, ..Default::default() })
+}
+
 /// The HUD on the thread that writes the frames.
 pub struct Overlay {
     picture: crate::mem::Block,
@@ -191,9 +207,7 @@ impl Overlay {
         if corners.is_empty() {
             return Ok(());
         }
-        const STRIDE: usize = size_of::<Corner>();
-        let bytes = unsafe { std::slice::from_raw_parts(corners.as_ptr().cast::<u8>(), corners.len() * STRIDE) };
-        let vertices = arena.write(bytes, 16)?;
+        let vertices = write(arena, corners)?;
         pass.config(gpu::ALWAYS | gpu::FRONT | gpu::BACK);
         for part in parts {
             let [x, y] = self.window(part.clip, pass.target.size);

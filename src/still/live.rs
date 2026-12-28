@@ -1,12 +1,15 @@
-//! The scene on the panel: this thread makes a frame's lists while the binner works on the frame before it and the
-//! renderer on the one before that.
+//! The scene on the panel. A game with a HUD runs a tick ahead on its own thread. This one makes a frame's lists while the
+//! binner works on the frame before it and the renderer on the one before that. Another looks at what they took and says what to
+//! change: `stats.rs`.
 use super::{
+    game::Input,
     scene::{Built, Frame, Scene},
-    script::{self, Pad},
-    Setup,
+    script::Pad,
+    stats::{serve, Board, Counts, Device, Note, Order, Reply, Shown, Took, Watch},
+    Playing, Setup,
 };
 use crate::{
-    bench::Rig,
+    bench::{upright, Rig},
     gpu::{List, Target},
     touch::{self, Fingers},
 };
@@ -21,6 +24,8 @@ const LIMIT: Duration = Duration::from_millis(1500);
 const STUCK: Duration = Duration::from_secs(10);
 /// Seconds that one line of the report covers.
 const PART: f32 = 4.0;
+/// So many fingers at once show and hide the statistics.
+const FINGERS: usize = 4;
 
 /// Two sticks under the fingers: where one comes down is the middle of a stick, the left one to walk and the right one to
 /// look around.
@@ -51,6 +56,8 @@ impl Sticks {
 struct Work {
     slot: usize,
     page: usize,
+    /// Refreshes of the panel from the picture before it.
+    pace: u32,
     built: Built,
     /// By which the script knows the picture again.
     number: f32,
@@ -62,30 +69,75 @@ struct Done {
     number: f32,
     glance: Vec<[u8; 3]>,
 }
-/// Milliseconds of binning, and of rendering the mirror and the view.
-type Took = [f32; 3];
+/// What one line of the report says.
+#[derive(Default)]
+struct Part {
+    frames: usize,
+    late: usize,
+    triangles: usize,
+    sum: [f32; 5],
+    most: [f32; 5],
+}
+impl Part {
+    fn add(&mut self, took: &Took, counts: &Counts) {
+        let view = took.each[counts.count.max(1) - 1];
+        for (n, ms) in [took.game, took.build, took.bin, took.render() - view, view].into_iter().enumerate() {
+            self.sum[n] += ms;
+            self.most[n] = self.most[n].max(ms);
+        }
+        (self.frames, self.triangles) = (self.frames + 1, self.triangles + counts.triangles);
+    }
+    fn show(&self, from: f32, seconds: f32) {
+        let n = self.frames.max(1);
+        let [game, build, bin, aside, view]: [String; 5] = std::array::from_fn(|k| format!("{:.1} ({:.1})", self.sum[k] / n as f32, self.most[k]));
+        println!("{from:6.1} s: {:.1} fps, {} late; ms mean (most): game {game}, build {build}, bin {bin}, aside {aside}, view {view}; {} triangles", n as f32 / seconds, self.late, self.triangles / n);
+    }
+}
 
 pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
     touch::catch_signals();
-    let script = script::start(dir, stack)?;
+    let playing = Playing::start(dir, 1.0 / 30.0, stack)?;
+    let (script, hud) = (&playing.script, playing.game.is_some());
     let mut rig = Rig::new(s.memory[0])?;
-    let mut scene = Scene::load(dir, &mut rig.heap, s.memory[1])?;
+    let mut scene = Scene::load(dir, &mut rig.heap, s.memory[1], hud, s.turn)?;
     let mut frames = [Frame::new(&mut rig.heap)?, Frame::new(&mut rig.heap)?];
     let mut fingers = Fingers::open(s.turn);
+    let size = rig.panel.size;
+    let picture = if s.turn != 0.0 { [size[1], size[0]] } else { size };
+    let (aspect, refresh) = (picture[0] as f32 / picture[1] as f32, rig.panel.refresh().as_secs_f32());
+    let board = Board::new(&mut rig.heap, picture, hud)?;
+    let name = Device::name().unwrap_or_else(|| "VideoCore IV".into());
+    let (watch, first) = Watch::new(dir, &s.trial, &name, Device { held: rig.heap.used(), refresh: 1.0 / refresh }, &playing.hands)?;
+    // The levels of this player, and those of the game's own axes.
+    let (mut levels, mut theirs) = (s.levels, vec![0.0f32; playing.hands.len()]);
+    let apply = |levels: &mut super::Levels, theirs: &mut Vec<f32>, orders: Vec<Order>| {
+        for order in orders {
+            match order {
+                Order::Own(hand, n) => hand(levels, n),
+                Order::Game(name, n) => playing.hands.iter().zip(theirs.iter_mut()).filter(|(hand, _)| **hand == name).for_each(|(_, level)| *level = n as f32),
+            }
+        }
+    };
+    let smooth = levels.smooth;
+    apply(&mut levels, &mut theirs, first);
+    levels.smooth &= smooth;
     let Rig { v3d, heap, panel } = &mut rig;
     let (v3d, map) = (&*v3d, &heap.map);
     let targets: Vec<Target> = (0..panel.pages.len()).map(|n| panel.target(n)).collect();
-    let (pace, step) = (s.pace, panel.refresh().as_secs_f32() * s.pace.max(1) as f32);
-    let aspect = panel.size[0].max(panel.size[1]) as f32 / panel.size[0].min(panel.size[1]) as f32;
-    let start = Instant::now();
     script.frame(0.0, Pad::default())?;
+    let start = Instant::now();
 
-    std::thread::scope(|scope| {
+    let mut last = 0;
+    std::thread::scope(|scope| -> io::Result<()> {
+        let panel = &mut *panel;
         let (to_bin, bins) = channel::<Vec<List>>();
         let (to_render, renders) = channel::<Work>();
         let (free, freed) = channel::<Done>();
         let (binned, from_bin) = channel::<f32>();
-        let (shown, pulse) = channel::<()>();
+        let (alive, pulse) = channel::<()>();
+        let (note, notes) = channel::<Note>();
+        let (reply, replies) = channel::<Reply>();
+        let watcher = scope.spawn(move || serve(watch, board, map, picture, notes, reply));
         for slot in 0..frames.len() {
             let _ = free.send(Done { slot, took: Took::default(), number: 0.0, glance: Vec::new() });
         }
@@ -116,22 +168,22 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
         let renderer = scope.spawn(move || -> io::Result<()> {
             for (n, work) in renders.into_iter().enumerate() {
                 let mut took = Took::default();
-                let view = work.built.lists.len() - 1;
                 for (pass, [_, list]) in work.built.lists.iter().enumerate() {
                     let start = Instant::now();
-                    // The view reads the mirror's picture, that is in memory now.
+                    // The view reads the pictures that are in memory now.
                     v3d.clear_caches();
                     let next = v3d.frames().wrapping_add(1);
                     v3d.run(1, list.start, list.end);
                     v3d.wait_frame(next, LIMIT)?;
-                    took[if pass == view { 2 } else { 1 }] = start.elapsed().as_secs_f32() * 1e3;
+                    took.each[pass] = start.elapsed().as_secs_f32() * 1e3;
                 }
-                took[0] = from_bin.recv().unwrap_or_default();
+                took.bin = from_bin.recv().unwrap_or_default();
                 // Its place may go now.
                 drop(work.built);
                 let glance = panel.glance(work.page, n);
-                panel.flip_after(work.page, pace)?;
-                let _ = shown.send(());
+                panel.flip_after(work.page, work.pace)?;
+                took.shown = panel.shown();
+                let _ = alive.send(());
                 if free.send(Done { slot: work.slot, took, number: work.number, glance }).is_err() {
                     break;
                 }
@@ -140,54 +192,83 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
         });
         let mut sticks = Sticks::default();
         let mut make = || -> io::Result<()> {
-            let (mut clock, mut count) = (0.0f32, 0usize);
-            // Of the report: when it began, its frames, their milliseconds, the most of them, and their triangles.
-            let (mut from, mut some, mut sum, mut most, mut triangles) = (0.0f32, 0usize, [0.0f32; 4], [0.0f32; 4], 0usize);
+            let (mut clock, mut count, mut part, mut from) = (0.0f32, 0usize, Part::default(), 0.0f32);
+            // What the frame in each slot has in it, with the milliseconds of the game, of its lists, and of the wait before them.
+            let mut built_with = [(Counts::default(), [0.0f32; 3]); 2];
+            let (mut shown, mut touches, mut lag) = (None::<Shown>, 0, 0.0f32);
             while start.elapsed().as_secs_f32() < s.seconds && !touch::stopped() && !script.app.borrow().leave {
-                let Ok(Done { slot, took: [bin, mirror, view], number, glance }) = freed.recv() else { break };
+                let waiting = Instant::now();
+                let Ok(Done { slot, mut took, number, glance }) = freed.recv() else { break };
+                let waited = waiting.elapsed().as_secs_f32() * 1e3;
+                for Reply { orders, shown: new } in replies.try_iter() {
+                    apply(&mut levels, &mut theirs, orders);
+                    shown = new.unwrap_or(shown);
+                }
                 if !glance.is_empty() {
                     script.app.borrow_mut().see(number, glance.into_iter());
                 }
                 // Even steps of time for even steps on the panel.
                 let now = start.elapsed().as_secs_f32();
-                let even = pace > 0 && (now - clock - step).abs() < 2.5 * step;
-                let dt = if even { step } else { (now - clock).clamp(0.001, 0.1) };
-                clock = if even { clock + step } else { now };
-                let mut pad = s.pad(clock);
+                let pace = (1.0 / (refresh * levels.rate.max(1) as f32)).round().max(1.0);
+                let step = refresh * pace;
+                let late = now - clock - step;
+                let dt = if late.abs() < 2.5 * step { step } else { (now - clock).clamp(0.001, 0.1) };
+                // Shown later than the one before it: a lag that stays is none.
+                part.late += (late - lag > 0.5 * step) as usize;
+                lag = late;
+                clock = if dt == step { clock + step } else { now };
+                let mut input = Input { levels: theirs.clone(), ..s.input(clock) };
                 if let Some(fingers) = &mut fingers {
                     fingers.update();
-                    pad.sticks = sticks.pad(&fingers.down(), aspect).sticks;
+                    input.down.extend(fingers.down());
+                }
+                if input.down.len() >= FINGERS && touches < FINGERS {
+                    let _ = note.send(Note::Toggle);
+                }
+                touches = input.down.len();
+                // A game with a HUD has its sticks there.
+                if !hud {
+                    input.pad.sticks = sticks.pad(&input.down, aspect).sticks;
                 }
                 let building = Instant::now();
-                script.frame(dt, pad)?;
+                let (over, game) = playing.step(dt, input)?;
+                over.and_then(|over| scene.over(map, over));
                 let page = count % targets.len();
-                let built = scene.build(map, &mut frames[slot], Target { multisample: s.smooth, ..targets[page] }, &script.app.borrow(), dt, s.turn)?;
-                let took = [building.elapsed().as_secs_f32() * 1e3, bin, mirror, view];
-                for (k, ms) in took.into_iter().enumerate() {
-                    sum[k] += ms;
-                    most[k] = most[k].max(ms);
+                last = page;
+                let built = scene.build(map, &mut frames[slot], targets[page], &script.app.borrow(), dt, s.turn, &levels, shown.as_ref())?;
+                // The frame that left this place is the one that was timed.
+                let (counts, before) = std::mem::replace(&mut built_with[slot], (built.counts, [game, building.elapsed().as_secs_f32() * 1e3, waited]));
+                [took.game, took.build, took.wait] = before;
+                if counts.count > 0 {
+                    part.add(&took, &counts);
+                    let _ = note.send(Note::Frame(start.elapsed().as_micros() as u64, took, counts));
                 }
-                (count, some, triangles) = (count + 1, some + 1, triangles + built.triangles);
+                count += 1;
                 if now - from > PART {
-                    let mean = sum.map(|ms| ms / some as f32);
-                    println!("{from:6.1} s: {:.1} fps; ms mean (most): build {:.1} ({:.1}), bin {:.1} ({:.1}), mirror {:.1} ({:.1}), view {:.1} ({:.1}); {} triangles", some as f32 / (now - from), mean[0], most[0], mean[1], most[1], mean[2], most[2], mean[3], most[3], triangles / some);
-                    (from, some, sum, most, triangles) = (now, 0, [0.0; 4], [0.0; 4], 0);
+                    part.show(from, now - from);
+                    (part, from) = (Part::default(), now);
                 }
                 let number = script.app.borrow().number;
-                if to_bin.send(built.lists.iter().map(|[bin, _]| *bin).collect()).is_err() || to_render.send(Work { slot, page, built, number }).is_err() {
+                if to_bin.send(built.lists.iter().map(|[bin, _]| *bin).collect()).is_err() || to_render.send(Work { slot, page, pace: pace as u32, built, number }).is_err() {
                     break;
                 }
                 script.rest();
             }
-            println!("{count} frames, {:.1} fps, {:?} places made, bytes read, pictures from the next place", count as f32 / start.elapsed().as_secs_f32(), scene.report());
+            println!("{count} frames, {:.1} fps, {:?} places made, bytes read, pictures from the next place; {levels:?}, {theirs:?}", count as f32 / start.elapsed().as_secs_f32(), scene.report());
             Ok(())
         };
         let made = make();
-        drop((to_bin, to_render));
+        drop((to_bin, to_render, note));
         binner.join().unwrap()?;
         renderer.join().unwrap()?;
+        watcher.join().unwrap()?;
         made
-    })
+    })?;
+    if let Some(out) = &s.out {
+        let (size, rgb) = upright(&panel.pixels(last)?, panel.pitch as usize / 4, panel.size, s.turn);
+        super::write(&format!("{out}.ppm"), size, rgb)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
