@@ -99,11 +99,12 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
     let playing = Playing::start(dir, 1.0 / 30.0, stack)?;
     let (script, hud) = (&playing.script, playing.game.is_some());
     let mut rig = Rig::new(s.memory[0])?;
-    let mut scene = Scene::load(dir, &mut rig.heap, s.memory[1], hud, s.turn)?;
-    let mut frames = [Frame::new(&mut rig.heap)?, Frame::new(&mut rig.heap)?];
-    let mut fingers = Fingers::open(s.turn);
     let size = rig.panel.size;
-    let picture = if s.turn != 0.0 { [size[1], size[0]] } else { size };
+    let turn = s.turned(size);
+    let mut scene = Scene::load(dir, &mut rig.heap, s.memory[1], hud, turn)?;
+    let mut frames = [Frame::new(&mut rig.heap)?, Frame::new(&mut rig.heap)?];
+    let mut fingers = Fingers::open(turn);
+    let picture = if turn != 0.0 { [size[1], size[0]] } else { size };
     let (aspect, refresh) = (picture[0] as f32 / picture[1] as f32, rig.panel.refresh().as_secs_f32());
     let board = Board::new(&mut rig.heap, picture, hud)?;
     let name = Device::name().unwrap_or_else(|| "VideoCore IV".into());
@@ -235,7 +236,7 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
                 over.and_then(|over| scene.over(map, over));
                 let page = count % targets.len();
                 last = page;
-                let built = scene.build(map, &mut frames[slot], targets[page], &script.app.borrow(), dt, s.turn, &levels, shown.as_ref())?;
+                let built = scene.build(map, &mut frames[slot], targets[page], &script.app.borrow(), dt, turn, &levels, shown.as_ref())?;
                 // The frame that left this place is the one that was timed.
                 let (counts, before) = std::mem::replace(&mut built_with[slot], (built.counts, [game, building.elapsed().as_secs_f32() * 1e3, waited]));
                 [took.game, took.build, took.wait] = before;
@@ -265,7 +266,7 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
         made
     })?;
     if let Some(out) = &s.out {
-        let (size, rgb) = upright(&panel.pixels(last)?, panel.pitch as usize / 4, panel.size, s.turn);
+        let (size, rgb) = upright(&panel.pixels(last)?, panel.pitch as usize / 4, panel.size, turn);
         super::write(&format!("{out}.ppm"), size, rgb)?;
     }
     Ok(())

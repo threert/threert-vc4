@@ -34,8 +34,8 @@ struct Setup {
     /// Fingers on the panel, each from one time to another.
     touch: Vec<([f32; 2], f32, f32)>,
     soft: bool,
-    /// As in `play::camera::Camera`: the panel lies on its side.
-    turn: f32,
+    /// As in `play::camera::Camera`: the panel lies on its side. If nobody says so, one does that is higher than wide.
+    turn: Option<f32>,
     /// Bytes for the GPU in all, and what of it holds vertices.
     memory: [usize; 2],
     seconds: f32,
@@ -48,6 +48,9 @@ struct Setup {
     out: Option<String>,
 }
 impl Setup {
+    fn turned(&self, [w, h]: [u32; 2]) -> f32 {
+        self.turn.unwrap_or(if h > w { 1.0 } else { 0.0 })
+    }
     /// What is pressed and touched at a time.
     fn input(&self, t: f32) -> Input {
         let t = t.max(0.0) % self.every;
@@ -63,7 +66,7 @@ fn button(name: &str) -> Option<u32> {
     names.iter().find(|(n, _)| *n == name).map(|(_, bit)| *bit)
 }
 fn setup(args: &[String]) -> io::Result<Setup> {
-    let mut s = Setup { at: Vec::new(), press: Vec::new(), touch: Vec::new(), soft: false, turn: 0.0, memory: [196 << 20, 96 << 20], seconds: f32::INFINITY, every: f32::INFINITY, levels: Levels::default(), trial: Trial { pace: 2, ..Default::default() }, out: None };
+    let mut s = Setup { at: Vec::new(), press: Vec::new(), touch: Vec::new(), soft: false, turn: None, memory: [196 << 20, 96 << 20], seconds: f32::INFINITY, every: f32::INFINITY, levels: Levels::default(), trial: Trial { pace: 2, ..Default::default() }, out: None };
     for arg in args {
         let bad = || io::Error::other(format!("what is {arg}?"));
         let (key, value) = arg.split_once('=').ok_or_else(bad)?;
@@ -87,7 +90,7 @@ fn setup(args: &[String]) -> io::Result<Setup> {
                 }
             }
             "soft" => s.soft = n.ok_or_else(bad)? > 0.0,
-            "turn" => s.turn = n.ok_or_else(bad)?,
+            "turn" => s.turn = Some(n.ok_or_else(bad)?),
             "memory" => s.memory[1] = (n.ok_or_else(bad)? as usize) << 20,
             "seconds" => s.seconds = n.ok_or_else(bad)?,
             "every" => s.every = n.ok_or_else(bad)?,
@@ -147,9 +150,10 @@ fn stills(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
         let Rig { heap, v3d, panel } = Rig::new(s.memory[0])?;
         (heap, None, Some((v3d, panel)))
     };
-    let mut scene = Scene::load(dir, &mut heap, s.memory[1], playing.game.is_some(), s.turn)?;
+    let turn = s.turned(rig.as_ref().map_or([1280, 720], |(_, panel)| panel.size));
+    let mut scene = Scene::load(dir, &mut heap, s.memory[1], playing.game.is_some(), turn)?;
     let mut frame = Frame::new(&mut heap)?;
-    let size = if s.turn != 0.0 { [720, 1280] } else { [1280, 720] };
+    let size = if turn != 0.0 { [720, 1280] } else { [1280, 720] };
     // Behind the V3D block the picture goes to the panel's own memory.
     let page = if s.soft { heap.alloc((size[0] * size[1] * 4) as usize, 4096)?.offset } else { 0 };
     let mut t = 0.0;
@@ -170,7 +174,7 @@ fn stills(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
         let target = rig.as_ref().map_or_else(|| Target::new(BUS_ALIAS + page as u32, size), |(_, panel)| panel.target(n % 2));
         // The eye gets used to what it sees before the picture is taken.
         for look in 0..LOOKS {
-            let built = scene.build(&heap.map, &mut frame, target, &script.app.borrow(), 0.0, s.turn, &s.levels, None)?;
+            let built = scene.build(&heap.map, &mut frame, target, &script.app.borrow(), 0.0, turn, &s.levels, None)?;
             let glance: Vec<[u8; 3]> = if let Some((v3d, panel)) = &mut rig {
                 for lists in &built.lists {
                     alone(v3d, *lists)?;
@@ -191,7 +195,7 @@ fn stills(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
         }
         let start = Instant::now();
         // Each picture stands alone: it waits for its own place.
-        let built = scene.build(&heap.map, &mut frame, target, &script.app.borrow(), 0.0, s.turn, &s.levels, None)?;
+        let built = scene.build(&heap.map, &mut frame, target, &script.app.borrow(), 0.0, turn, &s.levels, None)?;
         let made = start.elapsed().as_secs_f32() * 1e3;
         let path = format!("{}-{}.ppm", s.out.as_deref().unwrap_or("still"), n + 1);
         let told = format!("{at:6.2} s: {} draws, {} triangles, {} of them mirrored; built in {made:.1} ms", built.counts.draws, built.counts.triangles, built.counts.mirrored);
@@ -199,7 +203,7 @@ fn stills(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
             let works: Vec<Work> = built.lists.iter().map(|lists| soft.run(&heap.map, *lists)).collect();
             let (vertices, vertex_cycles, pixel_cycles) = works.iter().fold((0, 0, 0), |(a, b, c), w| (a + w.vertices, b + w.vertex_cycles, c + w.pixel_cycles));
             println!("{told}; {vertices} vertices; QPU ms: vertices {:.1}, pixels {:.1}; {:.1} MB arena", ms(vertex_cycles), ms(pixel_cycles), frame.arena.used() as f32 / 1e6);
-            let (size, rgb) = upright(&heap.map.bytes()[page..], size[0] as usize, size, s.turn);
+            let (size, rgb) = upright(&heap.map.bytes()[page..], size[0] as usize, size, turn);
             write(&path, size, rgb)?;
         } else if let Some((v3d, panel)) = &mut rig {
             let mut took = [0.0; 2];
@@ -212,7 +216,7 @@ fn stills(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
             panel.flip(n % 2)?;
             panel.wait()?;
             let row = panel.pitch as usize / 4;
-            let (size, rgb) = upright(&panel.pixels(n % 2)?, row, panel.size, s.turn);
+            let (size, rgb) = upright(&panel.pixels(n % 2)?, row, panel.size, turn);
             write(&path, size, rgb)?;
         }
     }

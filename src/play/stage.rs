@@ -215,6 +215,8 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                 untouched = if down.is_empty() { untouched + dt } else { 0.0 };
                 if show.again && !touring && untouched > AGAIN {
                     input.ask("tour");
+                    // The state that says so is a tick behind, and a second one would end it.
+                    untouched = AGAIN - 5.0;
                 }
                 if down.len() >= FINGERS && touches < FINGERS {
                     let _ = note.send(Note::Toggle);
