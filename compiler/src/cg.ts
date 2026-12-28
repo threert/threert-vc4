@@ -589,9 +589,12 @@ export interface RsxMaterial {
   /** For ThreeRT's console/ps3, beside its engine.cg. */
   vertex: string;
   fragment: string;
-  /** ATTR n of a vertex, and where it is in it. */
-  attributes: { name: string; register: number; offset: number; format: Attribute["format"]; size: number }[];
+  /** ATTR n of a vertex, and where it is in it: in its own bytes, or, for what bends, from 1 in one of the poses that the program
+   *  goes between. */
+  attributes: { name: string; register: number; key: number; offset: number; format: Attribute["format"]; size: number }[];
   stride: number;
+  /** Bytes that a vertex has in each pose, 0 for what is stiff. */
+  posed: number;
   /** Names of the textures of units 0 to 7. */
   samplers: string[];
   /** The uniforms it reads, for all draws of a picture. The app sets p_NAME. */
@@ -607,12 +610,15 @@ const RENDERER: Record<string, [name: string, part: string]> = { "screen.invX": 
 const MIRROR = 9;
 /** For the RSX. What the renderer knows of a part and of the eye is `unit`, `offset` and `camera`; everything else is a
  *  parameter of the app's. `place` says what the vertices are: those of a still part, of a sky all around the eye, or of a
- *  node, that has a matrix. Its materials go by its own axes, and find its four values as `node0` to `node3`. A texture
+ *  node, that has a matrix. Its materials go by its own axes, and find its four values as `node0` to `node3`. One that bends
+ *  has a stream for each pose, all alike, before the one of what stays the same, and finds as `poses` how much it has of
+ *  them. A texture
  *  called `mirror` is the picture of what the view's plane mirrors, and a program that is `mirrored` draws into that: it
  *  leaves out what is below the plane. */
 export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" | "node" = "part", mirrored = false): RsxMaterial {
-  const { slots, pixels, attributes, strides, blend, depth, shape, moved, ...write } = stages(m, 8, true, place === "node" ? /^node[0-3]\./ : undefined);
-  if (shape !== "triangles" || strides.length > 1) throw new Error(`${m.name}: the PS3 draws triangles, of vertices in one row`);
+  const { slots, pixels, attributes, strides, blend, depth, shape, moved, ...write } = stages(m, 8, true, place === "node" ? /^(node[0-3]|poses)\./ : undefined);
+  const stride = strides.pop()!, posed = strides[0] ?? 0;
+  if (shape !== "triangles" || (posed && (place !== "node" || strides.some((s) => s !== posed)))) throw new Error(`${m.name}: the PS3 draws triangles, of vertices in one row, or of a node with poses that are all alike`);
   const params = new Set<string>();
   const named = (own: Record<string, string>) => {
     const used = new Set<string>(), get: Named = (key) => {
@@ -627,7 +633,7 @@ export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" |
     };
     return { get, declared: () => [...used].map((n) => `uniform float4 ${n};\n`).join("") };
   };
-  const values: Record<string, string> = place === "node" ? Object.fromEntries([0, 1, 2, 3].map((k) => [`node${k}`, `o[${4 + k}]`])) : {};
+  const values: Record<string, string> = place === "node" ? { ...Object.fromEntries([0, 1, 2, 3].map((k) => [`node${k}`, `o[${4 + k}]`])), poses: "o[8]" } : {};
   const v = named({ unit: "o[0].wwww", offset: "offset", camera: "e_eye", ...values }), f = named({});
   const vs = write.vertex(v.get), fs = write.fragment(f.get), all = [...fs.samplers], samplers = all.filter((s) => s !== "mirror");
   if (samplers.length > 8) throw new Error(`${m.name}: ${samplers.length} textures, not 8`);
@@ -642,9 +648,9 @@ export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" |
   ]);
   const inputs = [...slots.map(input), ...(pixels ? ["float4 pixel : WPOS"] : []), ...all.map((s) => `uniform sampler2D s_${identifier(s)} : TEXUNIT${s === "mirror" ? MIRROR : samplers.indexOf(s)}`)];
   return {
-    name: m.name, stride: strides[0]!, samplers, blend, depth, cost: { vertex: vs.cost, fragment: fs.cost },
+    name: m.name, stride, posed, samplers, blend, depth, cost: { vertex: vs.cost, fragment: fs.cost },
     vertex: `#define VERTEX\n#include "engine.cg"\n${mirrored ? '#include "mirror.cg"\n' : ""}${v.declared()}${vertex}`, fragment: `${f.declared()}${program("half4", inputs, " : COLOR", fs.lines)}`,
-    attributes: attributes.map(({ name, offset, format, size }, register) => ({ name, register, offset, format, size })), params: [...params],
+    attributes: attributes.map(({ name, stream, offset, format, size }, register) => ({ name, register, key: posed && stream < strides.length ? stream + 1 : 0, offset, format, size })), params: [...params],
   };
 }
 const FORMATS: Attribute["format"][] = ["f32", "f16", "i16", "i16n", "u8", "u8n"];

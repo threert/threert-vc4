@@ -101,8 +101,8 @@ test("the PS3 gets the same material with names of its own", () => {
   const far = varying(dot(fromEye, fromEye).mul(uniform(0).setName("fog")).exp2(), "far"), up = varying(attribute("normal"), "up");
   const light = uniform(new THREE.Vector3()).setName("sky").mul(up.y), small: Layout = { words: 3, attributes: { position: { word: 0, format: "i16", size: 3 }, normal: { word: 2, format: "u8n", size: 3 } } };
   const made = compileRsx(material({ name: "own", layout: small, color: light.mul(texture(picture("map"), up.xy).rgb).mul(far) }));
-  expect(made.attributes).toEqual([{ name: "position", register: 0, offset: 0, format: "i16", size: 3 }, { name: "normal", register: 1, offset: 8, format: "u8n", size: 3 }]);
-  expect([made.stride, made.samplers, made.params.sort()]).toEqual([12, ["map"], ["fog", "sky"]]);
+  expect(made.attributes).toEqual([{ name: "position", register: 0, key: 0, offset: 0, format: "i16", size: 3 }, { name: "normal", register: 1, key: 0, offset: 8, format: "u8n", size: 3 }]);
+  expect([made.posed, made.stride, made.samplers, made.params.sort()]).toEqual([0, 12, ["map"], ["fog", "sky"]]);
   expect(made.vertex).toContain("clip = project(part_position(a_position.xyz));");
   expect(made.vertex).toMatch(/a_position.xyz \* o\[0\].wwww.x;\n.* t0 \+ offset.xyz;/);
   expect(made.fragment).toContain("uniform sampler2D s_map : TEXUNIT0");
@@ -136,6 +136,17 @@ test("a material moves its vertices, and the renderer places them", () => {
   expect(at).toBeGreaterThan(0);
   expect(made.vertex.indexOf("clip = project(node_point(part_position(moved)));")).toBeGreaterThan(at);
   expect(compileRsx(m).vertex).toContain("clip = project(part_position(moved));");
+});
+test("what bends has a stream for each pose on the PS3, and a node says how much of them", () => {
+  const poses = uniform(new THREE.Vector4()).setName("poses"), posed: Layout = { words: 7, streams: [0, 3, 6], attributes: { position: { word: 0, format: "i16", size: 3 }, facing: { word: 2, format: "u8n", size: 4 }, position1: { word: 3, format: "i16", size: 3 }, facing1: { word: 5, format: "u8n", size: 4 }, own: { word: 6, format: "u8n", size: 4 } } };
+  const bends = (layout: Layout) => material({ name: "own", layout, position: positionLocal.mul(poses.x).add(attribute("position1").mul(poses.y)), color: varying(attribute("facing").xyz.mul(poses.x).add(attribute("facing1").xyz.mul(poses.y)).mul(attribute("own").xyz), "c") });
+  const made = compileRsx(bends(posed), "node");
+  expect(made.attributes.map(({ name, register, key, offset }) => [name, register, key, offset])).toEqual([["position", 0, 1, 0], ["facing", 1, 1, 8], ["position1", 2, 2, 0], ["facing1", 3, 2, 8], ["own", 4, 0, 0]]);
+  expect([made.posed, made.stride, made.params]).toEqual([12, 4, []]);
+  expect(made.vertex).toContain("o[8].x");
+  // Of a part there is one shape, and poses are all alike.
+  expect(() => compileRsx(bends(posed))).toThrow(/poses/);
+  expect(() => compileRsx(bends({ ...posed, words: 8, streams: [0, 3, 7], attributes: { ...posed.attributes, own: { word: 7, format: "u8n", size: 4 } } }), "node")).toThrow(/alike/);
 });
 test("the picture of a mirror on the PS3", () => {
   const small: Layout = { words: 2, attributes: { position: { word: 0, format: "i16", size: 3 } } };

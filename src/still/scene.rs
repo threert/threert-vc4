@@ -100,6 +100,7 @@ pub struct Scene {
     dressed: Vec<Dress>,
     models: u32,
     node: [Slot<4>; 4],
+    poses: Slot<4>,
     moving: Vec<Moving>,
     before: Option<Vec3>,
     choice: Choice,
@@ -162,9 +163,10 @@ impl Scene {
         let boxes = still.bounds().iter().map(|(low, high)| (std::array::from_fn(|k| (low[k] + high[k]) * 0.5), std::array::from_fn(|k| (high[k] - low[k]) * 0.5))).collect();
         println!("{:.1} MB of GPU memory", heap.used() as f32 / 1e6);
         let node = ["node0", "node1", "node2", "node3"].map(|name| Slot::new(&bundle, name));
-        node.iter().for_each(|slot| slot.put(&mut env, [0.0; 4]));
+        let poses = Slot::new(&bundle, "poses");
+        node.iter().chain([&poses]).for_each(|slot| slot.put(&mut env, [0.0; 4]));
         Ok(Self {
-            env, bodies, dressed, models, node, moving: Vec::new(), unit: Slot::new(&bundle, "unit"), offset: Slot::new(&bundle, "offset"), clip: Slot::new(&bundle, "clip"), map: bundle.name("map"),
+            env, bodies, dressed, models, node, poses, moving: Vec::new(), unit: Slot::new(&bundle, "unit"), offset: Slot::new(&bundle, "offset"), clip: Slot::new(&bundle, "clip"), map: bundle.name("map"),
             bundle, materials, still, stream, blocks, boxes, sky, mirror, before: None, choice: Choice::default(),
         })
     }
@@ -283,7 +285,14 @@ impl Scene {
             if let (Some(n), Some(map)) = (self.map, dress.map) {
                 self.env.textures[n] = map;
             }
-            let it = Mesh { vertices: self.models + mesh.vertices, stride: mesh.stride, indices: self.models + m.indices, count: m.count, last: mesh.count - 1, ..Default::default() };
+            let pose = app.pose(node);
+            self.poses.put(&mut self.env, pose.shares);
+            // What bends has four poses in buffers of their own, and then what is the same in all of them.
+            let mut buffers = mesh.rows(pose).into_iter().flatten().chain([mesh.vertices]).map(|at| self.models + at).zip(mesh.strides());
+            let (vertices, stride) = buffers.next().unwrap_or_default();
+            let mut more = [(0, 0); 4];
+            more.iter_mut().zip(buffers).for_each(|(to, from)| *to = from);
+            let it = Mesh { vertices, stride, more, indices: self.models + m.indices, count: m.count, last: mesh.count - 1, ..Default::default() };
             pass.draw(arena, &self.bundle.materials[program], &self.env, &it)?;
         }
         Ok(())
