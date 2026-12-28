@@ -4,7 +4,7 @@ use super::{
     camera::{ramp, scale, sub, Camera, Vec3},
     cars::{Fold, Rigid},
     data::Reader,
-    game::{State, PEOPLE},
+    game::{facts::STATURES, State},
     light::{Air, Field, Lit},
     paint::Paint,
     world::Options,
@@ -56,6 +56,7 @@ pub struct People {
     /// the suit have lost the seams of its texture, and nobody is nearer.
     keep: f32,
 }
+const PEOPLE: usize = STATURES.len();
 /// By the number of keys: four, then two.
 struct Programs {
     hero: usize,
@@ -91,7 +92,7 @@ impl People {
     pub fn prepare(&mut self, eye: Vec3, state: &State, field: &Field, air: &Air, o: &Options) {
         self.keep = (0.5 / o.detail).max(1.0);
         self.bodies.clear();
-        let hero = state.hero();
+        let hero = state.player;
         // The pace decides between standing, walking and running.
         let (first, blend, phases) = if hero.speed < 1.49 {
             (0, ramp(hero.speed, 0.0, 0.931), [hero.seconds * 0.371, hero.cycle])
@@ -99,18 +100,16 @@ impl People {
             (1, ramp(hero.speed, 1.49, 2.51), [hero.cycle; 2])
         };
         let head = -hero.facing * 0.45 - hero.turn.clamp(-3.0, 3.0) * 0.06;
-        self.body(0, 1.0, hero.at, hero.yaw, first, blend, phases, (head, None), field, air);
-        for n in 0..PEOPLE {
-            let w = state.walker(n);
-            let d = sub(eye, w.at);
-            if w.at[2] < 70.0 || d[0] * d[0] + d[1] * d[1] > FAR.min(o.crowd * o.crowd) {
+        self.body(0, 1.0, state.hero(), hero.yaw, first, blend, phases, (head, None), field, air);
+        for (n, w) in state.people.iter().enumerate() {
+            let d = sub(eye, w.at());
+            if w.z < 70.0 || d[0] * d[0] + d[1] * d[1] > FAR.min(o.crowd * o.crowd) {
                 continue;
             }
             let (model, tint) = self.cast[n];
-            let size = 1.0 + 0.036 * (n as f32 * 13.64).sin();
             let cloth = [16, 8, 0].map(|k| ((tint >> k & 255) as f32 / 255.0).powi(2));
-            let umbrella = (tint != 0).then(|| (Fold::at(w.canopy), cloth));
-            self.body(model, size, w.at, w.yaw, 1, ramp(w.canopy, -0.018, 0.532), [w.cycle; 2], (0.0, umbrella), field, air);
+            let umbrella = (tint != 0).then(|| (Fold::at(w.open), cloth));
+            self.body(model, STATURES[n], w.at(), w.yaw, 1, ramp(w.open, -0.018, 0.532), [w.cycle; 2], (0.0, umbrella), field, air);
         }
     }
     #[allow(clippy::too_many_arguments)]

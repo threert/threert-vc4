@@ -1,103 +1,28 @@
-"""The EdinburghRT street for the PlayStation Vita, in the formats the materials of
-materials.ts and models.ts read, which are the CardputerZero's as well.
+"""What the materials of materials.ts and models.ts read on a PlayStation Vita: the CardputerZero's own textures and cars
+in the formats of GXM, in `out/vita` of the port (tools/vita.sh).
 
-The Vita keeps its own pieces, levels of detail and visibility, so every batch has
-its vertices and indices in the order they had. The files it adds to `out/vita` of
-the port:
-
-    edrt-street.bin   the header of edrt-city.bin, with vertices of 20 bytes
-    edrt-stones*.bin  the batches
-    edrt-land.bin     the land under the paving, and the rooms behind windows
     edrt-maps*.bin    textures by name, from the raw levels cook.py wrote
     edrt-cars.bin     cars and umbrellas, from rigid.bin of cars.py
 
-    uv run --with numpy --with scipy --with pillow --with meshoptimizer --with resvg-py \\
-        python scenes/edinburgh/vita.py <port> [scene] [maps]
+    uv run --with numpy --with pillow python scenes/edinburgh/vita.py <port>
 """
 
 import struct
 import sys
-import time
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
-import cook
 import numpy as np
-from cook import BATCH, MATERIALS, OUT, ROOT, VITA, asset
 from PIL import Image
 
+ROOT = Path(sys.argv[1]).resolve()
+VITA = ROOT / "out/vita"
+OUT = Path(__file__).resolve().parents[2] / "out/edinburgh"
 sys.path.insert(0, str(ROOT / "vita/cook"))
 import bc1  # noqa: E402
 
 # A file fits the 16 MiB the development container takes at once.
 LIMIT = 16 * 1024 * 1024 - 65536
-LAND = np.array([0.0, 320.0, 86.0])
-STRIDE = 20
-
-
-def job(args):
-    return cook.convert(*args)
-
-
-def scene():
-    city = bytearray(asset("city"))
-    n, parts = struct.unpack_from("<II", city, 4)
-    batches = np.frombuffer(city, BATCH, n, 12)
-    mesh = [asset(f"mesh{i}") for i in range(parts)]
-    tree, colours, strengths, _ = cook.emitters()
-    jobs = []
-    for b in batches:
-        at, m = int(b["offset"]), int(b["material"])
-        end = at + int(b["vertices"]) * 16
-        raw = np.frombuffer(mesh[b["part"]], "u1", end - at, at).reshape(-1, 16)
-        faces = np.frombuffer(mesh[b["part"]], "<u2", int(b["counts"][0]) * 3, end).reshape(-1, 3).astype("i8")
-        glow = None
-        if m in (0, 7, 8):
-            p = raw[:, :6].copy().view("<i2") * float(b["unit"]) + b["origin"]
-            distance, near = tree.query(p[faces].mean(1), workers=-1)
-            hit = distance < 0.004
-            colour, strength = np.ones((len(p), 3)), np.zeros(len(p))
-            for k in range(3):
-                colour[faces[hit, k]] = colours[near[hit]]
-                strength[faces[hit, k]] = strengths[near[hit]]
-            glow = (colour, strength)
-        jobs.append((raw, faces, float(b["unit"]), b["origin"].astype("f8"), m, glow))
-    # The land under the paving wears the map `bed`; rooms are plain.
-    ground, at, surfaces = asset("ground"), 4, []
-    for material in (12, 0):
-        v, i = struct.unpack_from("<II", ground, at)
-        faces = np.frombuffer(ground, "<u2", i, at + 8 + v * 16).reshape(-1, 3).astype("i8")
-        jobs.append((np.frombuffer(ground, "u1", v * 16, at + 8).reshape(-1, 16), faces, 1 / 128, LAND, material, None))
-        surfaces.append(faces)
-        at += 8 + v * 16 + i * 2
-    start = time.time()
-    with ProcessPoolExecutor() as pool:
-        made = list(pool.map(job, jobs, chunksize=16))
-    print(f"{sum(map(len, made))} vertices in {time.time() - start:.0f} s")
-    land, rooms = made[n:]
-    land[:, :6] = cook.settle(land[:, :6].copy().view("<i2") / 128 + LAND)
-    # The light of the paving under puddles. It writes into the rows.
-    rows = [[r, j[1], j[2], j[4]] for r, j in zip(made[:n], jobs)]
-    cook.drain(rows, [tuple(b["origin"]) for b in batches])
-
-    files, table = [bytearray()], np.frombuffer(city, BATCH, n, 12)
-    for b, row, source in zip(table, rows, jobs):
-        faces = source[1].astype("<u2").tobytes()
-        size = len(row[0]) * STRIDE + len(faces)
-        if len(files[-1]) + size + 16 > LIMIT:
-            files.append(bytearray())
-        out = files[-1]
-        out += bytes(-len(out) % 16)
-        b["part"], b["offset"] = len(files) - 1, len(out)
-        out += row[0].tobytes() + faces
-    city[:12] = struct.pack("<4sII", b"ECT3", n, len(files))
-    write("street", city)
-    for k, data in enumerate(files):
-        write(f"stones{k}", data)
-    out = bytearray(b"EGR3")
-    for row, faces in zip((land, rooms), surfaces):
-        out += struct.pack("<II", len(row), faces.size) + row.tobytes() + faces.astype("<u2").tobytes()
-    write("land", out)
-    write("cars", (OUT / "rigid.bin").read_bytes())
 
 
 def write(name, data):
@@ -155,7 +80,7 @@ GROUND = ["road", "flags", "paving"]
 # What wears each map: the material reads the first channel of `bc4`, the first
 # and the last of `bc5`, and three of the others.
 FORMATS = {
-    **dict.fromkeys([*STONES, *GROUND, "bed", "fronts", "fabric", "dome"], "bc1"),
+    **dict.fromkeys([*STONES, *GROUND, "fronts", "fabric", "dome"], "bc1"),
     **dict.fromkeys([f"{name}-n" for name in STONES], "bc5"),
     **dict.fromkeys([f"{name}-n" for name in GROUND], "565"),
     **dict.fromkeys(["basin", "metal"], "bc4"),
@@ -166,7 +91,7 @@ FORMATS = {
 def clothes():
     """The Vita's own maps of what people wear, four times the CardputerZero's
     texels: sRGB bytes, which the materials square."""
-    data, at = asset("cloth"), 4
+    data, at = (VITA / "edrt-cloth.bin").read_bytes(), 4
     for person in range(5):
         w, h, levels, kind, size = struct.unpack_from("<5I", data, at)
         # The first has metal in its alpha, which `metal` holds by itself.
@@ -199,14 +124,12 @@ def maps():
             files.append([])
         files[-1].append(struct.pack("<16s5I", name.encode(), KINDS.index(kind), w, h, levels, len(data)) + data)
         print(f"  {name:10} {kind:6} {w} x {h}, {levels} levels, {len(data) / 1e6:.2f} MB")
+    for old in VITA.glob("edrt-maps*.bin"):
+        old.unlink()
     for k, rows in enumerate(files):
         write(f"maps{k}", struct.pack("<4sII", b"EMP2", len(files), len(rows)) + b"".join(rows))
 
 
 if __name__ == "__main__":
-    wanted = sys.argv[2:] or ["scene", "maps"]
-    if "maps" in wanted:
-        maps()
-    if "scene" in wanted:
-        scene()
-assert MATERIALS[0] == "white"
+    maps()
+    write("cars", (OUT / "rigid.bin").read_bytes())

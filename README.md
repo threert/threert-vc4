@@ -12,20 +12,25 @@ Three.js on VideoCore IV without OpenGL ES. `compiler/` turns **TSL node graphs 
 | `src/gpu.rs`, `cl.rs`, `v3d.rs` | binning and render lists, uniform streams, the block's registers |
 | `src/soft.rs` | the V3D block in software: the same control lists and QPU programs on a computer without one |
 | `src/mem.rs` | the GPU's memory, from the firmware's heap or from Linux's CMA region |
-| `src/play/`, `scenes/edinburgh/`, `sight/` | EdinburghRT's walk "After the Rain" with its two cars |
+| `src/play/`, `scenes/edinburgh/` | EdinburghRT's walk "After the Rain" with its two cars: a [hand port](#why-this-hand-port-still-exists) |
+| `src/still/` | the player of any scene that ThreeRT prepared, and what the walk draws its street with |
+| `src/replay.rs` | plays a game's recording in this program's script engine: ThreeRT's `console/state/replay.ts` compares the result with other devices |
 | `src/ui/`, `pocket.host.json` | an app's own HUD of components over its scene, laid out by PocketJS: `ui.components` of ThreeRT's host contract |
 | `src/three/` | ordinary three.js scenes and an app's own node materials: ThreeRT's console bridge (`console/vc4` in ThreeRT) |
 
 ```bash
 sh tools/t.sh                                # compiler tests
 cargo test --release                         # runtime tests; THREERT_APP is a build of ThreeRT's console/vc4, EDINBURGH the cooked walk
-sh tools/edinburgh.sh $PORT                  # cooks the walk into out/edinburgh; THREERT is a checkout of ThreeRT
+sh tools/edinburgh.sh $PORT                  # cooks the walk into out/edinburgh
+target/release/vc4rt replay replay.iife.js   # a game's recording, on this processor: nothing is drawn
 FILES=1 sh tools/shots.sh at=2,30 do=tour@0  # copies it, stills from the device in out/sheet.png
 FILES=1 sh tools/three.sh demo=0 still=12    # stills of ThreeRT's showcase, out/three.png
 sh tools/play.sh walk                        # or `three`: leaves it playing
 ```
 
-`$PORT` is `console/ports/edinburgh` of a [ThreeRT](https://github.com/meshy-dev/ThreeRT) checkout, with [EdinburghRT](https://github.com/threert/EdinburghRT) linked into it (`node link.mjs`). **The game knows no device**: what this one, the PS3 and the Vita need of it beyond its own modules is there and here, never in the game ([the rule](https://github.com/meshy-dev/ThreeRT/blob/main/AGENTS.md)). `scenes/edinburgh` and `src/play` are a *hand port* in the words of that rule. `vc4rt still` is the other way: it plays any scene that ThreeRT prepared, and knows no game.
+`$PORT` is `console/ports/edinburgh` of a [ThreeRT](https://github.com/meshy-dev/ThreeRT) checkout, with [EdinburghRT](https://github.com/threert/EdinburghRT) linked into it. [Its README](https://github.com/meshy-dev/ThreeRT/blob/main/console/ports/edinburgh/README.md) says how to link it and has the two steps that come before `tools/edinburgh.sh`: the street that the game prepares once for every device, and people, cars and their light.
+
+**The game knows no device**: what this one, the PS3 and the Vita need of it beyond its own modules is there and here, never in the game ([the rule](https://github.com/meshy-dev/ThreeRT/blob/main/AGENTS.md)). `vc4rt still` is the way without a port: it plays any scene that ThreeRT prepared, and knows no game.
 
 Every still can be drawn without the device:
 
@@ -45,8 +50,7 @@ What limits this chip: a pixel waits for SDRAM more often than for arithmetic, s
 `scenes/edinburgh/materials.ts` and `models.ts` describe every surface of the walk once, in TSL. `materials.ts` compiles them for the VideoCore IV and `vita.ts` for the PlayStation Vita; neither machine has a shader of its own. A material is a node graph, a layout of attributes and names of textures and uniforms. The two back ends share `tsl.ts`, `hir.ts` and `once.ts`: tracing, folding, and moving expressions of uniforms to the CPU.
 
 ```sh
-bun scenes/edinburgh/vita.ts $PORT                             # programs, compiled by the Vita: edrt-materials.bin
-uv run ... python scenes/edinburgh/vita.py $PORT               # vertices of 20 bytes and textures by name
+sh tools/vita.sh $PORT                                         # programs, compiled by the Vita, textures and cars
 bun scenes/edinburgh/vita.ts $PORT road --show                 # one material's Cg and its instruction counts
 ```
 
@@ -54,22 +58,33 @@ What differs is data: ETC1 or BC1 to BC5, 1280×720 or 960×544, budgets of tria
 
 ## The walk
 
-EdinburghRT's own `play.ts` runs in QuickJS: the traveller, the camera, pedestrians, both cars, the clock, the weather and the tour. The runtime draws what it says.
+**What happens in the walk is EdinburghRT's own `walk/simulation.ts`**, as in the browser: the traveller, the camera, pedestrians, both cars, the clock, the weather and the tour. It runs in QuickJS, and nothing stands in for a module of it. `scenes/edinburgh/walk.ts` says what a finger or a script asks for, by the walk's own words (`do=tour@0,mood:3@5`), and `src/play/state.rs` has the walk's state as structs of the same names. ThreeRT makes that file from the state itself ([one simulation](https://github.com/meshy-dev/ThreeRT/blob/main/docs/SIMULATION.md)). A recorded visit of 3,690 frames gives the same 189 numbers here as in Node, on a PlayStation 3 and on a PS Vita.
 
 **The HUD is EdinburghRT's too** (`walk/hud.tsx`): sticks, buttons and the name of the stop, as components of PocketJS. `scenes/edinburgh/game.ts` compiles it with ThreeRT's `cli/src/hud.ts` into `hud.js`, a script in the realm of `walk.js` that shares the game's modules with it. PocketJS lays the tree out at 640×360 with two pixels to a logical one; `src/ui` makes triangles of its draw list over one atlas of 1024×512 texels, sends the 4 KB tiles of it that changed, and draws them last in the view's pass. **What the HUD painted takes a finger until it lifts**, and the scene gets the others: PocketJS's `hitTest` says which. This program knows no stick and no button.
 
-The survey of the street has 4.3 million triangles, of which 2.5 million can be seen from where a camera can go. **What shows is decided on the build machine**: for every cell of 2 × 2 m, `sight` draws the street around 16 eyes on the host's GPU, picks a level of detail for each piece so that no picture shows more than 26,000 triangles of the street, and keeps the list of triangles that cover a pixel. The device reads the lists of the cells around the camera and draws them; it does no visibility tests of its own. Paving nearer than 7 m has one level in every cell, and two more up to 16 m: a camera that turns around a person crosses 12 to 20 cells, and each stone that changes its level at a crossing jumps. Slabs begin at their finest level, because the next one closes the joints between them; setts begin at their third, which is still one piece for each stone. The first levels take their light from the top of the same stone in the full survey. Wet ground has a list of its own for the mirror image, taken from eyes below the street. Triangles under the paving are left out there: one of the slabs below the setts would hide the whole street from an eye that a standing camera has mirrored.
-
-Levels of detail follow what the thing is (`scenes/edinburgh/lods.py`): stones of a wall become the rectangle of their front and then join along their course, the sides of stones and setts end 2 to 4 cm behind the face, twigs become triangles that come to a point, letters keep their shape until they go, and everything else goes through meshoptimizer with the baked light as an attribute. A stone keeps its own light in every level that draws it alone; where stones join, a corner takes the mean light of the wall around it.
+**The street is [prepared once](https://github.com/meshy-dev/ThreeRT/blob/main/docs/PREPARE.md) for every device**: its levels of detail, its light and how much of the scene can be seen. None of it is made here. `tools/edinburgh.sh` takes this device's share: 300 MB of geometry on the card, and 42,000, 40,000 and 9,000 triangles for a picture of dry ground, of wet, and of the mirror image. ThreeRT's `console/still/look` draws each place on the build machine and keeps the triangles that cover a pixel, so the device reads lists and does no visibility tests of its own. Of 180 MB of geometry about half fits in memory. The rest comes and goes in portions of 128 KiB as the camera moves (`src/play/city.rs`).
 
 **The walk holds 30 fps on the panel along its whole tour**, with 13 to 25 ms of rendering for the view on average over 4 s and 30 ms at most; with rain from its first second, 29.5 fps for four seconds beside the cathedral and 30 after that. What keeps it there:
 
 - The arithmetic of a pixel is the limit. Each street material has programs for what is there: lamps lit or none, wet ground or dry, shade of people and cars or none, beams of headlights or none. A wall by day takes 40 instructions of the 55 with lamps, wet paving 102 to 131.
-- The mortar between stones is one sheet that goes on below them. `sight` finds the triangles that have other paving over them, and they are drawn after everything else; before that, each pixel of the ground was shaded twice.
 - Linux keeps 6 MB free while a program runs, not the 16 MB of Raspberry Pi OS (`tools/play.sh`). With 16, the script's pages went to compressed swap and single ticks took 100 to 370 ms.
 - When a picture takes too long, people and cars get coarser and rain thinner, and then more goes (see *Statistics and adaptive quality*). A frame that comes a refresh late is followed by one that comes earlier.
 
 The cars' coat mirrors the street at every pixel, so their normals matter more than their shape. `scenes/edinburgh/cars.py` fits the normals of 13,500 triangles to the original 829,000 by least squares, and of the two levels after it, which have the same coat and glass.
+
+## Why this hand port still exists
+
+A hand port is an exception that is there to be taken down, piece by piece, until there is none ([the rule](https://github.com/meshy-dev/ThreeRT/blob/main/AGENTS.md#a-hand-port-is-there-to-be-taken-down)). The street has gone that way, and so have the walk's rules, its camera and its HUD. This is what is left. `src/still` with `vc4rt still` is what takes its place.
+
+| Piece | Why it is still by hand | The capability that ThreeRT lacks | Goes when it is there | How to check |
+| --- | --- | --- | --- | --- |
+| **The ground, and the light on whoever stands on it**: `src/play/ground.rs`, `Field` in `light.rs`; `district`, `paths` and `light.bin` of the port's cook | The walk needs a step of the kerb to some centimetres, and the prepared file knows the floor in squares of 3 m | `prepare` keeps the ground that a game can stand on, as finely as it says, and the players answer `inside` and `elevation` from it | These, and three files | The recording with this ground: every number of the state as in the browser, to 1 cm |
+| **People**: `src/play/people.rs`, `cloth.py`, `actors.bin`, `rig*.bin`, their half of `models.ts` | `prepare` takes only what never moves | Skinned meshes in the prepared file, with levels and poses, and players that blend them and light them from the air | All of these | Stills of the sixteen people near and far, side by side |
+| **Cars and umbrellas**: `src/play/cars.rs`, `cars.mjs`, `cars.py`, their half of `models.ts` | As above | The same for rigid meshes: objects that the scene names, with levels, moved by a matrix from the script | All of these | Both cars from eight sides, day and night |
+| **Rain, wet ground, shade and headlights**: `src/play/weather.rs`, the mirror pass in `world.rs` | The app for prepared scenes has a day and no weather | Wetness, a plane that mirrors, falling drops, and the shade of what moves, as things that a scene can say, with a pass for the mirror in each player | All of these, and the mirror's triangle budget | Stills of the four wet moments of the tour. The slowest of them at the same frame rate |
+| **Materials and textures of the street**: `materials.ts`, `cook.py`, `NAMES` in `city.rs` | They mix the light of hour, lamps and weather, with programs for what is there | The rows before this one, and textures in the prepared file | `materials.ts`, `cook.py`, `paint.rs`: the app of `console/still` has its own | The tour at 30 fps, and at most a tenth more time for the view |
+| **Frames and threads**: `src/play/{stage,world,mod}.rs` | The player of prepared scenes draws one pass and has no thread for the game | The two passes above, and the game a tick ahead in `src/still` | `src/play` | The tour: no frame late, as now |
+| **Fingers and HUD**: `scenes/edinburgh/walk.ts`, `pocket.host.json` | `vc4rt still` has no HUD | `ui.components` for a prepared scene, which `src/ui` has already | `game.ts`, `walk.ts`, `state.ts` | Every button of the HUD on the panel |
 
 ## Statistics and adaptive quality
 

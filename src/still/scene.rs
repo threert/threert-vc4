@@ -133,7 +133,9 @@ impl Scene {
         let order = |d: &threert_still::Draw| d.near.sqrt() + length(sub(self.boxes[d.block as usize].0, cam.eye)) + if d.buried { 1e6 } else { 0.0 };
         self.choice.draws.sort_by(|a, b| order(a).total_cmp(&order(b)));
         let mut streams = vec![0u32; self.materials.len()];
-        pass.config(gpu::OPAQUE | gpu::FRONT | gpu::BACK);
+        // Both sides of a sheet are there, a millimetre apart, so backs stay out. The picture's first row is its top one, and what
+        // faces the camera runs the other way round.
+        pass.config(gpu::OPAQUE | gpu::BACK);
         for d in &self.choice.draws {
             let block = &self.still.blocks[d.block as usize];
             let Some(vertices) = place.vertices(block.part) else { continue };

@@ -10,6 +10,8 @@ mod over;
 pub mod paint;
 mod people;
 mod stage;
+#[rustfmt::skip]
+mod state;
 mod stats;
 mod weather;
 mod world;
@@ -22,7 +24,7 @@ use crate::{
 };
 use crate::ui::Down;
 use threert_still::Meter;
-use game::{button, Game, Input, State};
+use game::{Game, Input, State};
 use ground::Ground;
 use std::{io, sync::Arc, time::Instant};
 use world::{Frame, Options, World};
@@ -33,7 +35,9 @@ const MEMORY: usize = 196 << 20;
 const STREET: usize = 84 << 20;
 
 /// What to press when, for pictures without a panel: `name@from-to`, in seconds.
-/// `touch:x:y` is a finger on the HUD, in 0..1 of the picture.
+/// `walk`, `back`, `left`, `right` and `run` are held; `touch:x:y` is a finger on
+/// the HUD, in 0..1 of the picture. Any other name is an action of the walk
+/// (`walk/actions.ts`), asked for once at `from`: `tour`, `mood:3`.
 struct Script(Vec<(String, f32, f32)>);
 impl Script {
     fn new(text: &str) -> Self {
@@ -56,32 +60,18 @@ impl Script {
             if t < *from || since >= *to {
                 continue;
             }
-            input.buttons |= match name.as_str() {
-                "tour" => button::TOUR,
-                "night" => button::NIGHT,
-                "weather" => button::WEATHER,
-                "headlights" => button::WEATHER | button::RUN,
-                "lamps" => button::LAMPS,
-                "arcade" => button::LAMPS | button::RUN,
-                "next" => button::NEXT,
-                "run" => button::RUN,
-                "view" => button::VIEW,
-                "car" => button::VIEW | button::RUN,
-                _ => 0,
-            };
             match name.as_str() {
-                "walk" | "run" => input.sticks[1] = -1.0,
+                "walk" => input.sticks[1] = -1.0,
+                "run" => (input.sticks[1], input.run) = (-1.0, true),
                 "back" => input.sticks[1] = 1.0,
                 "left" => input.sticks[2] = -1.0,
                 "right" => input.sticks[2] = 1.0,
-                _ => {}
-            }
-            if let Some(n) = name.strip_prefix("stop") {
-                input.jump = n.parse().unwrap_or(1);
-            }
-            if let Some((x, y)) = name.strip_prefix("touch:").and_then(|at| at.split_once(':')) {
-                // Numbers that no finger on a panel has.
-                down.push((1 << 20 | n as u32, [x, y].map(|v| v.parse().unwrap_or(0.5))));
+                _ => match name.strip_prefix("touch:").and_then(|at| at.split_once(':')) {
+                    // Numbers that no finger on a panel has.
+                    Some((x, y)) => down.push((1 << 20 | n as u32, [x, y].map(|v| v.parse().unwrap_or(0.5)))),
+                    None if since < *from => input.ask(name),
+                    None => {}
+                },
             }
         }
         (input, down)
@@ -183,7 +173,7 @@ fn stills(dir: &str, s: &Setup) -> io::Result<()> {
     for (n, &at) in shots.iter().enumerate() {
         while t < at + TICK * 0.5 {
             let (input, down) = s.script.input(t - TICK * 0.5, t + TICK * 0.5);
-            let step = game.tick(TICK, Input { jump: input.jump.max((t == 0.0) as u32), ..input }, &down)?;
+            let step = game.tick(TICK, input, &down)?;
             state = step.state;
             if let Some(change) = step.hud {
                 world.hud.update(&heap.map, change);
@@ -322,7 +312,7 @@ fn rehearse(dir: &str, s: &Setup) -> io::Result<()> {
             o.load = [l[1], l[2]];
         }
         let (input, down) = s.script.input(if n == 0 { -1.0 } else { t - dt }, t);
-        let step = game.tick(dt, Input { jump: input.jump.max((n == 0) as u32), ..input }, &down)?;
+        let step = game.tick(dt, input, &down)?;
         if let Some(change) = step.hud {
             world.hud.update(&heap.map, change);
             soft.forget(world.hud.texture()[0]);

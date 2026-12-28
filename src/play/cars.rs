@@ -83,11 +83,11 @@ impl Rigid {
     }
     pub fn prepare(&mut self, eye: Vec3, state: &State, field: &Field, air: &Air) {
         self.cars.clear();
-        for n in 0..2 {
-            let car = state.car(n);
-            let d = sub(car.at, eye);
-            if car.at[2] >= 70.0 && d[0] * d[0] + d[1] * d[1] < 4900.0 {
-                self.cars.push((n, Seen { car, axes: axes(car.turn), light: field.on(car.at, 1.0, air), walls: field.walls(car.at, air) }));
+        for (n, &car) in state.cars.iter().enumerate() {
+            let at = car.at();
+            let d = sub(at, eye);
+            if at[2] >= 70.0 && d[0] * d[0] + d[1] * d[1] < 4900.0 {
+                self.cars.push((n, Seen { car, axes: axes(car.turn()), light: field.on(at, 1.0, air), walls: field.walls(at, air) }));
             }
         }
     }
@@ -100,15 +100,16 @@ impl Rigid {
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&self, pass: &mut Pass, arena: &mut Arena, paint: &mut Paint, cam: &Camera, air: &Air, height: f32, mirror: bool, glass: bool, beams: bool) -> io::Result<()> {
         for (n, seen) in &self.cars {
-            let (car, d) = (&seen.car, sub(seen.car.at, cam.eye));
+            let (car, at) = (&seen.car, seen.car.at());
+            let d = sub(at, cam.eye);
             let distance = length(d);
-            if mirror && distance > 22.0 || !cam.sees([car.at[0], car.at[1], car.at[2] + 0.8], 2.95) {
+            if mirror && distance > 22.0 || !cam.sees([at[0], at[1], at[2] + 0.8], 2.95) {
                 continue;
             }
             let pixels = cam.pixels(distance, height);
             let level = [76.0, 33.0].iter().filter(|&&s| pixels < s).count();
             let clear = air.clear(distance);
-            paint.lit(&seen.light, air, cam, car.at, super::people::upright(0.0), 1.0);
+            paint.lit(&seen.light, air, cam, at, super::people::upright(0.0), 1.0);
             let (s, env) = (&paint.slots, &mut paint.env);
             s.clip.put(env, cam.place(seen.axes, d));
             s.frame.put(env, std::array::from_fn(|k| seen.axes[k % 3][k / 3]));
@@ -153,11 +154,11 @@ impl Rigid {
     }
     /// Where the front lenses are, the way they shine, and the car they are on.
     pub fn lenses(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
-        self.cars.iter().flat_map(|(_, s)| [-0.71, 0.71].map(|side| (add(s.car.at, add(add(scale(s.axes[0], 2.17), scale(s.axes[1], side)), scale(s.axes[2], 0.64))), s.axes[0])))
+        self.cars.iter().flat_map(|(_, s)| [-0.71, 0.71].map(|side| (add(s.car.at(), add(add(scale(s.axes[0], 2.17), scale(s.axes[1], side)), scale(s.axes[2], 0.64))), s.axes[0])))
     }
     /// Cars on the ground: place and yaw.
     pub fn places(&self) -> impl Iterator<Item = (Vec3, f32)> + '_ {
-        self.cars.iter().map(|(_, s)| (s.car.at, s.car.turn[0]))
+        self.cars.iter().map(|(_, s)| (s.car.at(), s.car.yaw))
     }
 }
 

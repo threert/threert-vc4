@@ -2,5 +2,5 @@
 /out
 /node_modules
 scenes/edinburgh/__pycache__/
-sight/target/
 .pocket/
+scenes/edinburgh/game
