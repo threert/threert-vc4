@@ -1,11 +1,17 @@
-#![allow(dead_code)]
 mod bench;
 mod bundle;
+#[allow(dead_code)]
 mod cl;
+mod etc1;
 mod gpu;
 mod kms;
 mod mem;
+mod play;
+mod soft;
 mod texture;
+mod three;
+mod touch;
+mod ui;
 mod v3d;
 
 use cl::Cl;
@@ -38,17 +44,8 @@ fn probe() -> io::Result<()> {
     let mem = mem::DevMem::open()?;
     let v3d = v3d::V3d::open(&mem)?;
     println!("ident {:x?}", v3d.ident());
-    let mut size = 200 << 20;
-    let mut heap = loop {
-        match mem::Firmware::new(&mem, size) {
-            Ok(heap) => break heap,
-            Err(error) => {
-                println!("{} MiB: {error}", size >> 20);
-                size -= 10 << 20;
-            }
-        }
-    };
-    println!("firmware heap: {} MiB at {:#x}", size >> 20, heap.phys());
+    let mut heap = mem::Heap::new(200 << 20)?;
+    println!("GPU memory: {:x?}", heap.pieces());
     let data: Vec<u8> = (0..16 << 20).map(|n: u32| (n * 7 + (n >> 9)) as u8).collect();
     let start = Instant::now();
     let block = heap.upload(&data, 4096)?;
@@ -57,7 +54,7 @@ fn probe() -> io::Result<()> {
     let same = (0..1 << 18).all(|n| heap.map.read(block.offset + n * 4) == u32::from_le_bytes(data[n * 4..n * 4 + 4].try_into().unwrap()));
     println!("CPU read {:.0} MB/s, same {same}", 1.05 / start.elapsed().as_secs_f32());
 
-    let mut panel = kms::Panel::open(&mem, 2)?;
+    let mut panel = kms::Panel::open(2)?;
     println!("panel {:?} pitch {} pages {:x?}", panel.size, panel.pitch, panel.pages.iter().map(|p| p.bus).collect::<Vec<_>>());
     for (n, rgba) in [0xff20_40ffu32, 0xffff_8020, 0xff40_c040, 0xff30_3030].into_iter().enumerate() {
         let cl = clear_list(panel.pages[n % 2].bus, panel.size, rgba);
@@ -76,11 +73,36 @@ fn probe() -> io::Result<()> {
     Ok(())
 }
 
+/// `tex <format> <file.raw>...`: writes `<file.tex>` beside each raw file.
+fn pack(args: &[String]) -> io::Result<()> {
+    use texture::Format::*;
+    let (format, files) = args.split_first().ok_or_else(|| io::Error::other("no format"))?;
+    let format = match format.as_str() {
+        "rgba8" => Rgba8888,
+        "rgb565" => Rgb565,
+        "l8" => Luminance,
+        "la8" => LuminanceAlpha,
+        "etc1" => Etc1,
+        other => return Err(io::Error::other(format!("no format {other}"))),
+    };
+    for path in files {
+        let made = texture::Texture::from_raw(format, &std::fs::read(path)?);
+        let path = path.replace(".raw", ".tex");
+        std::fs::write(&path, made.to_file())?;
+        println!("{path}: {:?} {:?} {} levels, {:.2} MB", made.format, made.size, made.levels, made.data.len() as f32 / 1e6);
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         None | Some("probe") => probe(),
         Some("bench") => bench::run(&args[1..]),
+        Some("walk") => play::run(&args[1..]),
+        Some("three") => three::run(&args[1..]),
+        Some("record") => three::record(&args[1..]),
+        Some("tex") => pack(&args[1..]),
         Some(other) => Err(io::Error::other(format!("no command {other}"))),
     };
     if let Err(error) = result {

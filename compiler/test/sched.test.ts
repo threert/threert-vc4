@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Graph, type Node } from "../src/hir.ts";
 import { bits, encode, float, show } from "../src/isa.ts";
+import { word as value } from "../src/once.ts";
 import { fragment, vertex } from "../src/lir.ts";
 import { compile, type Options } from "../src/sched.ts";
 import { simulate } from "../src/sim.ts";
@@ -12,7 +13,7 @@ function run(g: Graph, color: Node, inputs: Record<string, (l: number) => number
   const made = compile(program, { trials: 60, ...options });
   if (print) console.log(made.code.map((i, n) => `${n}: ${show(i)}`).join("\n"));
   made.code.forEach(encode);
-  const word = (key: string) => (key.startsWith("const:") ? Number(key.slice(6)) : key.startsWith("tex") ? 0 : bits(uniforms[key]!));
+  const word = (key: string) => (key.startsWith("tex") ? 0 : value(key, (name) => uniforms[name]!));
   const out = simulate(made.code, {
     uniforms: made.uniforms.map(word),
     varyings: made.varyings.map((key) => ({ vp: lanes.map((l) => (inputs[key]!(l) - 0.25) * 2), c: 0.25 })),
@@ -47,6 +48,20 @@ test("a lit, textured pixel", () => {
       got.forEach((c, i) => expect(Math.abs(c - want[i]!)).toBeLessThanOrEqual(1));
     }
     console.log(`threaded ${threaded}: ${made.length} instructions, estimate ${made.estimate}, ${made.uniforms.length} uniforms`);
+  }
+});
+
+test("requests with a level bias take three of a FIFO's slots", () => {
+  for (const threaded of [false, true]) {
+    const g = new Graph();
+    const [u, v] = [g.varying("u"), g.varying("v")];
+    // Nine slots in a phase of eight: the simulator stops at an overflow.
+    const texels = ["a", "b", "c", "d"].map((key, n) => g.tex(key, u, g.mul(v, g.f(1 / (n + 1))), n === 1 ? g.f(1) : undefined));
+    const first = g.unpack(texels[1]!, "8a"), late = g.tex("e", first, v);
+    const sum = [...texels, late].map((t) => g.unpack(t, "8b")).reduce((a, b) => g.add(a, b));
+    const { out, made } = run(g, g.pack8([g.mul(sum, g.f(0.2)), first, first]), { u: (x) => x / 16, v: (x) => x / 32 }, {}, { threaded });
+    for (const x of lanes) expect(Math.abs((out.color![x]! & 255) - byte((x / 32) * (1 + 1 / 2 + 1 / 3 + 1 / 4 + 1) * 0.2))).toBeLessThanOrEqual(2);
+    console.log(`biased, threaded ${threaded}: ${made.length} instructions`);
   }
 });
 
@@ -104,11 +119,45 @@ test("a vertex program writes its rows in order", () => {
   const made = compile(vertex(g, { rows, attributes: ["px", "py", "pz"] }), { trials: 100 });
   const mat: Record<string, number> = { m00: 1, m01: 2, m02: 3, m10: 0.5, m11: 1, m12: 0, m30: 0, m31: 1, m32: 1, m33: 4, "vpm:read": 0, "vpm:write": 0 };
   const pos = (l: number) => [l, l * 2, l * 3];
-  const out = simulate(made.code, { uniforms: made.uniforms.map((k) => (k.startsWith("const:") ? Number(k.slice(6)) : bits(mat[k]!))), vpm: [0, 1, 2].map((c) => lanes.map((l) => bits(pos(l)[c]!))) });
+  const out = simulate(made.code, { uniforms: made.uniforms.map((k) => value(k, (name) => mat[name]!)), vpm: [0, 1, 2].map((c) => lanes.map((l) => bits(pos(l)[c]!))) });
   for (const l of lanes) {
     const [x, y, z] = pos(l) as [number, number, number];
     const W = y + z + 4;
     [x + 2 * y + 3 * z, 0.5 * x + y, W, 1 / W].forEach((want, r) => expect(float(out.vpm[r]![l]!)).toBeCloseTo(want, 4));
   }
   console.log(`vertex: ${made.length} instructions`);
+});
+
+test("a blended pixel mixes each sample with the tile", () => {
+  for (const [share, samples, threaded] of [[true, 4, false], [true, 4, true], [false, 4, true], [true, 1, false]] as const) {
+    const g = new Graph();
+    const texel = g.tex("map", g.varying("u"), g.varying("v")), alpha = g.mul(g.unpack(texel, "8b"), g.uniform("opacity"));
+    const color = g.pack8(["8a", "8b", "8c"].map((part) => g.mul(g.unpack(texel, part), alpha)));
+    const rest = g.sub(g.f(1), alpha);
+    const program = fragment(g, { color, depth: g.leaf("z"), blend: { samples, keep: share ? g.pack8([rest, rest, rest, rest]) : undefined } });
+    const made = compile(program, { trials: 80, threaded });
+    made.code.forEach(encode);
+    const tile = [...Array(samples).keys()].map((n) => lanes.map((l) => (20 * n + l) * 0x010101));
+    const [u, v] = [(l: number) => l / 16, (l: number) => 1 - l / 20];
+    const out = simulate(made.code, {
+      uniforms: made.uniforms.map((key) => (key.startsWith("tex") ? 0 : value(key, () => 0.75))),
+      varyings: made.varyings.map((key) => ({ vp: lanes.map((l) => (key === "u" ? u(l) : v(l)) * 2), c: 0 })), w: lanes.map(() => 0.5), z: lanes, threaded, tile,
+      texture: (_, __, c) => Uint32Array.from(lanes, (l) => (byte(float(c.s[l]!)) | (byte(float(c.t![l]!)) << 8) | (128 << 16)) >>> 0),
+    });
+    expect(out.samples.length).toBe(samples);
+    out.samples.forEach((row, n) => lanes.forEach((l) => [u(l), v(l), 128 / 255].forEach((c, i) => {
+      const a = v(l) * 0.75, there = (20 * n + l) / 255;
+      const got = (row[l]! >>> (8 * i)) & 255, want = byte(c * a + there * (share ? 1 - a : 1));
+      if (Math.abs(got - want) > 2) throw new Error(`sample ${n} lane ${l} channel ${i}: ${got}, not ${want}`);
+    })));
+    console.log(`blend ${share ? "alpha" : "add"} ${samples} samples, threaded ${threaded}: ${made.length} instructions`);
+  }
+});
+
+test("what depends on uniforms alone is one uniform", () => {
+  const g = new Graph(), x = g.varying("x"), [a, b] = [g.uniform("a"), g.uniform("b")];
+  const f = g.add(g.mul(g.mul(x, a), g.f(2)), g.sfu("recip", g.add(g.mul(a, b), g.f(1))));
+  const { made, out } = run(g, g.pack8([g.mul(f, b), g.f(0), g.f(0), g.f(0)]), { x: (l) => l / 16 }, { a: 0.5, b: 0.25 }, {});
+  expect(made.uniforms.filter((key) => !key.startsWith("const:")).length).toBeLessThanOrEqual(3);
+  for (const l of lanes) expect(Math.abs((out.color![l]! & 255) - byte((l / 16 + 1 / 1.125) * 0.25))).toBeLessThanOrEqual(1);
 });

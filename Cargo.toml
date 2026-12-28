@@ -11,8 +11,19 @@ path = "src/main.rs"
 [dependencies]
 libc = "0.2"
 drm = "0.14"
+rquickjs = { version = "0.14", features = ["classes"] }
+anyhow = "1"
+log = "0.4"
+# The HUD (src/ui): PocketJS lays out and draws a tree of components.
+pocket-drivers = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }
+pocket-mod = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }
+pocket-render = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }
+pocket-spec = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }
+pocket-ui-surface = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }
+# Statistics, the judgement and the quality controller, as in every ThreeRT client.
+stats = { package = "threert-stats", git = "https://github.com/meshy-dev/ThreeRT", rev = "dc22abbcdbfb201b02296eaadd5eec7e6fd738e4" }
 
 [profile.release]
-debug = 1
+strip = "debuginfo"
 panic = "unwind"
 opt-level = 3

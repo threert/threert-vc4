@@ -1,21 +1,17 @@
 //! One frame's memory and lists: binning, shader records, uniform streams and
 //! the render list that plays the tile lists back.
 use crate::{
-    bundle::{Bundle, Material, Program, CONST, VALUE},
+    bundle::{Bundle, Material, Program, CONST, STEP, VALUE},
     cl::{self, Cl},
-    mem::{Block, Firmware, Mapping},
+    mem::{Block, Heap, Mapping},
 };
 use std::io;
 
 pub const FRONT: u32 = 1;
 pub const BACK: u32 = 1 << 1;
-/// Triangles whose screen order is clockwise face the viewer.
-pub const CLOCKWISE: u32 = 1 << 2;
-pub const DEPTH_OFFSET: u32 = 1 << 3;
 /// Depth passes when nearer or equal.
 pub const LESS_EQUAL: u32 = 3 << 12;
 pub const ALWAYS: u32 = 7 << 12;
-pub const EQUAL: u32 = 2 << 12;
 pub const Z_WRITE: u32 = 1 << 15;
 pub const EARLY_Z: u32 = 1 << 16;
 pub const EARLY_Z_WRITE: u32 = 1 << 17;
@@ -43,56 +39,77 @@ impl Env {
     }
 }
 
-/// Memory carved front to back once per frame.
+/// Memory carved front to back once per frame. The CPU writes a cached copy;
+/// `flush` sends what is new to the GPU's memory in one run.
 pub struct Arena {
     block: Block,
+    copy: Vec<u8>,
     used: usize,
+    sent: usize,
+    steps: Vec<f32>,
 }
 impl Arena {
-    pub fn new(heap: &mut Firmware, size: usize) -> io::Result<Self> {
-        Ok(Self { block: heap.alloc(size, 4096)?, used: 0 })
+    pub fn new(heap: &mut Heap, size: usize) -> io::Result<Self> {
+        Ok(Self { block: heap.alloc(size, 4096)?, copy: vec![0; size], used: 0, sent: 0, steps: Vec::new() })
     }
     pub fn reset(&mut self) {
         self.used = 0;
+        self.sent = 0;
+    }
+    pub fn flush(&mut self, map: &Mapping) {
+        self.used = self.used.next_multiple_of(16);
+        map.copy(self.block.offset + self.sent, &self.copy[self.sent..self.used]);
+        self.sent = self.used;
     }
     pub fn used(&self) -> usize {
         self.used
     }
-    pub fn take(&mut self, size: usize, align: usize) -> io::Result<Block> {
-        let offset = self.used.next_multiple_of(align);
-        if offset + size > self.block.size {
-            return Err(io::Error::other(format!("frame arena: {size} bytes do not fit in {}", self.block.size)));
+    /// A place in the copy, and the GPU's address of it.
+    fn take(&mut self, size: usize, align: usize) -> io::Result<(usize, u32)> {
+        let at = self.used.next_multiple_of(align);
+        if at + size > self.copy.len() {
+            return Err(io::Error::other(format!("frame arena: {size} bytes do not fit in {}", self.copy.len())));
         }
-        self.used = offset + size;
-        Ok(Block { offset: self.block.offset + offset, bus: self.block.bus + offset as u32, size })
+        self.used = at + size;
+        Ok((at, self.block.bus + at as u32))
     }
-    pub fn upload(&mut self, map: &Mapping, bytes: &[u8]) -> io::Result<Block> {
-        let block = self.take(bytes.len().next_multiple_of(16), 16)?;
-        map.copy(block.offset, bytes);
-        Ok(block)
+    pub fn write(&mut self, bytes: &[u8], align: usize) -> io::Result<u32> {
+        let (at, bus) = self.take(bytes.len(), align)?;
+        self.copy[at..at + bytes.len()].copy_from_slice(bytes);
+        Ok(bus)
     }
     /// Writes a program's uniform stream and returns its address.
-    fn stream(&mut self, map: &Mapping, program: &Program, env: &Env) -> io::Result<u32> {
-        let block = self.take(program.uniforms.len() * 4, 4)?;
-        for (n, &(kind, value)) in program.uniforms.iter().enumerate() {
+    pub fn stream(&mut self, program: &Program, env: &Env) -> io::Result<u32> {
+        let (at, bus) = self.take(program.uniforms.len() * 4, 4)?;
+        self.steps.clear();
+        for step in &program.steps {
+            let made = step.run(|(kind, value)| match kind {
+                CONST => f32::from_bits(value),
+                VALUE => f32::from_bits(env.values[value as usize]),
+                _ => self.steps[value as usize],
+            });
+            self.steps.push(made);
+        }
+        for (to, &(kind, value)) in self.copy[at..].chunks_exact_mut(4).zip(&program.uniforms) {
             let word = match kind {
                 CONST => value,
                 VALUE => env.values[value as usize],
+                STEP => self.steps[value as usize].to_bits(),
                 texture => env.textures[value as usize][texture as usize - 2],
             };
-            map.write(block.offset + n * 4, word);
+            to.copy_from_slice(&word.to_le_bytes());
         }
-        Ok(block.bus)
+        Ok(bus)
     }
 }
 
 /// The binner's memory: a tile state array and room for the tile lists.
 pub struct Tiles {
     state: Block,
-    lists: Block,
+    pub lists: Block,
 }
 impl Tiles {
-    pub fn new(heap: &mut Firmware, size: usize) -> io::Result<Self> {
+    pub fn new(heap: &mut Heap, size: usize) -> io::Result<Self> {
         Ok(Self { state: heap.alloc(48 * 64 * 64, 4096)?, lists: heap.alloc(size, 4096)? })
     }
 }
@@ -102,8 +119,18 @@ pub struct Target {
     pub bus: u32,
     pub size: [u32; 2],
     pub multisample: bool,
+    /// The layout textures are read in; the width is a multiple of 32.
+    pub tiled: bool,
+    /// First and last pixel to draw, across and down; tiles outside keep what
+    /// they have.
+    pub window: [[u32; 2]; 2],
+    /// Pixels from one row to the next, with those outside the picture.
+    pub row: u32,
 }
 impl Target {
+    pub fn new(bus: u32, size: [u32; 2]) -> Self {
+        Self { bus, size, multisample: false, tiled: false, window: size.map(|n| [0, n]), row: size[0] }
+    }
     fn tile(&self) -> u32 {
         if self.multisample { 32 } else { 64 }
     }
@@ -112,17 +139,32 @@ impl Target {
     }
 }
 
-/// Geometry in GPU memory: interleaved vertices and 16-bit triangle indices.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Shape {
+    Points = 0,
+    Lines = 1,
+    LineLoop = 2,
+    LineStrip = 3,
+    #[default]
+    Triangles = 4,
+}
+/// Geometry in GPU memory: interleaved vertices and 16-bit indices, or none for
+/// vertices in their order.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Mesh {
     pub vertices: u32,
+    /// Bytes from one vertex to the next.
+    pub stride: u32,
+    /// Address and stride of the buffers after the first.
+    pub more: [(u32, u32); 4],
     pub indices: u32,
     pub count: u32,
     pub last: u32,
+    pub shape: Shape,
 }
 
 pub struct Pass {
-    target: Target,
+    pub target: Target,
     list: Cl,
     config: u32,
     pub draws: usize,
@@ -147,11 +189,12 @@ impl Pass {
         list.u8(cl::TILE_BINNING_MODE).u32(tiles.lists.bus).u32(tiles.lists.size as u32).u32(tiles.state.bus).u8(tx as u8).u8(ty as u8).u8(flags);
         list.u8(cl::START_TILE_BINNING);
         list.u8(cl::PRIMITIVE_LIST_FORMAT).u8(0x12);
-        list.u8(cl::CLIP_WINDOW).u16(0).u16(0).u16(w as u16).u16(h as u16);
         list.u8(cl::VIEWPORT_OFFSET).u16((w * 8) as u16).u16((h * 8) as u16);
         list.u8(cl::CLIPPER_XY_SCALING).f32(w as f32 * 8.0).f32(-(h as f32) * 8.0);
         list.u8(cl::CLIPPER_Z_SCALING).f32(0.5).f32(0.5);
-        Self { target, list, config: u32::MAX, draws: 0, triangles: 0 }
+        let mut pass = Self { target, list, config: u32::MAX, draws: 0, triangles: 0 };
+        pass.clip(target.window);
+        pass
     }
     /// The uniforms every vertex program reads. Clip space has y up and z in
     /// -w..w, as three's WebGL projection matrices give.
@@ -169,54 +212,94 @@ impl Pass {
             self.list.u8(cl::CONFIGURATION_BITS).u8(config as u8).u8((config >> 8) as u8).u8((config >> 16) as u8);
         }
     }
-    pub fn draw(&mut self, map: &Mapping, arena: &mut Arena, material: &Material, env: &Env, mesh: &Mesh) -> io::Result<()> {
-        let streams = [&material.fs, &material.vs, &material.cs].map(|p| arena.stream(map, p, env));
-        let [fs, vs, cs] = streams;
-        self.bind(map, arena, material, [fs?, vs?, cs?], mesh.vertices)?;
-        self.triangles(mesh);
-        Ok(())
+    pub fn draw(&mut self, arena: &mut Arena, material: &Material, env: &Env, mesh: &Mesh) -> io::Result<()> {
+        let fs = arena.stream(&material.fs, env)?;
+        self.draw_with(arena, material, fs, env, mesh)
     }
-    fn bind(&mut self, map: &Mapping, arena: &mut Arena, m: &Material, [fs, vs, cs]: [u32; 3], vertices: u32) -> io::Result<()> {
-        let (all, clip) = (m.words * 4, m.clip_words * 4);
-        let arrays = if all > clip { 2 } else { 1 };
-        let mut record = Cl::default();
+    /// Draws with a fragment stream written before: draws of one material share it.
+    pub fn draw_with(&mut self, arena: &mut Arena, m: &Material, fs: u32, env: &Env, mesh: &Mesh) -> io::Result<()> {
+        let (vs, cs) = (arena.stream(&m.vs, env)?, arena.stream(&m.cs, env)?);
+        let mut record = [0u8; 36 + 8 * 7];
         // Clipping on; bit 0 marks a program that runs alone on its QPU.
-        record.u16((1 << 2) | !m.fs.threaded as u16).u8(0).u8(m.fs.varyings).u32(m.fs.code).u32(fs);
-        record.u16(0).u8((1 << arrays) - 1).u8(all as u8).u32(m.vs.code).u32(vs);
-        record.u16(0).u8(1).u8(clip as u8).u32(m.cs.code).u32(cs);
-        record.u32(vertices).u8(clip as u8 - 1).u8(all as u8).u8(0).u8(0);
-        if arrays == 2 {
-            record.u32(vertices + clip).u8((all - clip) as u8 - 1).u8(all as u8).u8(clip as u8).u8(0);
+        record[0] = (1 << 2) | (m.sized as u8) << 1 | !m.fs.threaded as u8;
+        record[3] = m.fs.varyings;
+        // The arrays of the vertex program, then those only the coordinate
+        // program reads.
+        let mut arrays: Vec<[u32; 2]> = Vec::with_capacity(8);
+        for (program, at, place) in [(&m.vs, 14, 6), (&m.cs, 26, 7)] {
+            let mut bytes = 0;
+            for array in &program.arrays {
+                let n = arrays.iter().position(|a| a == array).unwrap_or(arrays.len());
+                let entry = 36 + 8 * n;
+                if n == arrays.len() {
+                    assert!(n < 7);
+                    arrays.push(*array);
+                    let [word, count] = *array;
+                    let stream = m.streams.iter().rposition(|&first| first <= word).unwrap_or(0);
+                    let (base, stride) = if stream == 0 { (mesh.vertices, mesh.stride) } else { mesh.more[stream - 1] };
+                    record[entry..entry + 4].copy_from_slice(&(base + (word - m.streams[stream]) * 4).to_le_bytes());
+                    record[entry + 4] = (count * 4 - 1) as u8;
+                    record[entry + 5] = stride as u8;
+                }
+                record[entry + place] = bytes;
+                record[at] |= 1 << n;
+                bytes += (array[1] * 4) as u8;
+            }
+            record[at + 1] = bytes;
         }
-        let record = arena.upload(map, &record.0)?;
-        self.list.u8(cl::GL_SHADER_STATE).u32(record.bus | arrays);
+        let arrays = arrays.len();
+        let mut word = |at: usize, value: u32| record[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        word(4, m.fs.code);
+        word(8, fs);
+        word(16, m.vs.code);
+        word(20, vs);
+        word(28, m.cs.code);
+        word(32, cs);
+        let record = arena.write(&record[..36 + 8 * arrays], 16)?;
+        self.list.u8(cl::GL_SHADER_STATE).u32(record | arrays as u32);
+        self.primitives(mesh);
         Ok(())
     }
-    pub fn triangles(&mut self, mesh: &Mesh) {
-        self.list.u8(cl::INDEXED_PRIMITIVES).u8(4 | (1 << 4)).u32(mesh.count).u32(mesh.indices).u32(mesh.last);
+    /// The mesh again, with the shaders the list has.
+    pub fn primitives(&mut self, mesh: &Mesh) {
+        if mesh.indices != 0 {
+            self.list.u8(cl::INDEXED_PRIMITIVES).u8(mesh.shape as u8 | (1 << 4)).u32(mesh.count).u32(mesh.indices).u32(mesh.last);
+        } else {
+            self.list.u8(cl::ARRAY_PRIMITIVES).u8(mesh.shape as u8).u32(mesh.count).u32(0);
+        }
         self.draws += 1;
-        self.triangles += mesh.count as usize / 3;
+        if mesh.shape == Shape::Triangles {
+            self.triangles += mesh.count as usize / 3;
+        }
+    }
+    /// Keeps what follows inside a part of the window.
+    pub fn clip(&mut self, [[x0, x1], [y0, y1]]: [[u32; 2]; 2]) {
+        self.list.u8(cl::CLIP_WINDOW).u16(x0 as u16).u16(y0 as u16).u16((x1 - x0) as u16).u16((y1 - y0) as u16);
+    }
+    pub fn line_width(&mut self, pixels: f32) {
+        self.list.u8(cl::LINE_WIDTH).f32(pixels);
     }
     /// Ends the lists. The renderer waits for the binner by the hardware's
     /// semaphore, so both can start at once.
     pub fn finish(mut self, map: &Mapping, arena: &mut Arena, tiles: &Tiles, clear: u32) -> io::Result<[List; 2]> {
         self.list.u8(cl::INCREMENT_SEMAPHORE).u8(cl::FLUSH);
         let t = self.target;
-        let [tx, ty] = t.tiles();
+        let tx = t.tiles()[0];
+        let [[x0, x1], [y0, y1]] = t.window.map(|[from, to]| [from / t.tile(), to.div_ceil(t.tile())]);
         let mut r = Cl::default();
         r.u8(cl::CLEAR_COLORS).u32(clear).u32(clear).u32(0x00ff_ffff).u8(0);
-        r.u8(cl::TILE_RENDERING_MODE).u32(t.bus).u16(t.size[0] as u16).u16(t.size[1] as u16).u16(t.multisample as u16 | (1 << 2));
+        r.u8(cl::TILE_RENDERING_MODE).u32(t.bus).u16(t.row as u16).u16(t.size[1] as u16).u16(t.multisample as u16 | (1 << 2) | (t.tiled as u16) << 6);
         r.u8(cl::TILE_COORDINATES).u8(0).u8(0).u8(cl::STORE_TILE_BUFFER_GENERAL).u16(0).u32(0);
         r.u8(cl::WAIT_ON_SEMAPHORE);
-        for y in 0..ty {
-            for x in 0..tx {
+        for y in y0..y1 {
+            for x in x0..x1 {
                 r.u8(cl::TILE_COORDINATES).u8(x as u8).u8(y as u8);
                 r.u8(cl::BRANCH_TO_SUB_LIST).u32(tiles.lists.bus + (y * tx + x) * 32);
-                r.u8(if x + 1 == tx && y + 1 == ty { cl::STORE_MS_TILE_BUFFER_AND_EOF } else { cl::STORE_MS_TILE_BUFFER });
+                r.u8(if x + 1 == x1 && y + 1 == y1 { cl::STORE_MS_TILE_BUFFER_AND_EOF } else { cl::STORE_MS_TILE_BUFFER });
             }
         }
-        let lists = [&self.list, &r].map(|list| arena.upload(map, &list.0).map(|b| List { start: b.bus, end: b.bus + list.len() as u32 }));
-        let [bin, render] = lists;
+        let [bin, render] = [&self.list, &r].map(|list| arena.write(&list.0, 16).map(|start| List { start, end: start + list.len() as u32 }));
+        arena.flush(map);
         Ok([bin?, render?])
     }
 }

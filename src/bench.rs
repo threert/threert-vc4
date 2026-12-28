@@ -1,9 +1,9 @@
 //! What the block does per second: pixels, instructions, texels, triangles.
 use crate::{
     bundle::Bundle,
-    gpu::{self, Arena, Env, List, Mesh, Pass, Target, Tiles},
+    gpu::{self, Arena, Env, List, Mesh, Pass, Tiles},
     kms::Panel,
-    mem::{DevMem, Firmware},
+    mem::{DevMem, Heap},
     texture::{self, Sampler, Texture},
     v3d::{V3d, COUNTERS},
 };
@@ -14,34 +14,100 @@ use std::{
 
 pub struct Rig {
     pub v3d: V3d,
-    pub heap: Firmware,
+    pub heap: Heap,
     pub panel: Panel,
 }
 impl Rig {
     pub fn new(size: usize) -> io::Result<Self> {
         let mem = DevMem::open()?;
         let v3d = V3d::open(&mem)?;
-        let heap = Firmware::new(&mem, size)?;
-        let panel = Panel::open(&mem, 2)?;
+        let heap = Heap::new(size)?;
+        let panel = Panel::open(3)?;
         Ok(Self { v3d, heap, panel })
     }
     /// Runs both lists to the end of the frame: milliseconds to the end of
     /// binning and to the end of the frame.
-    pub fn run(&self, [bin, render]: [List; 2]) -> io::Result<[f32; 2]> {
-        self.v3d.clear_caches();
-        let (flush, frame) = (self.v3d.flushes().wrapping_add(1), self.v3d.frames().wrapping_add(1));
-        let start = Instant::now();
-        self.v3d.run(0, bin.start, bin.end);
-        self.v3d.run(1, render.start, render.end);
-        while self.v3d.flushes() != flush && self.v3d.frames() != frame && start.elapsed() < Duration::from_millis(500) {}
-        let binned = start.elapsed();
-        self.v3d.wait_frame(frame, Duration::from_millis(1500))?;
-        Ok([binned, start.elapsed()].map(|t| t.as_secs_f32() * 1e3))
+    pub fn run(&self, lists: [List; 2]) -> io::Result<[f32; 2]> {
+        alone(&self.v3d, lists)
     }
+}
+pub fn alone(v3d: &V3d, [bin, render]: [List; 2]) -> io::Result<[f32; 2]> {
+    v3d.clear_caches();
+    let (flush, frame) = (v3d.flushes().wrapping_add(1), v3d.frames().wrapping_add(1));
+    let start = Instant::now();
+    v3d.run(0, bin.start, bin.end);
+    v3d.run(1, render.start, render.end);
+    while v3d.flushes() != flush && v3d.frames() != frame && start.elapsed() < Duration::from_millis(500) {}
+    let binned = start.elapsed();
+    v3d.wait_frame(frame, Duration::from_millis(1500))?;
+    Ok([binned, start.elapsed()].map(|t| t.as_secs_f32() * 1e3))
+}
+
+/// How the triangles of `cloud` lie in memory and on the screen.
+#[derive(Clone, Copy)]
+struct Cloud {
+    /// Vertices in the order the triangles use them, or anywhere.
+    ordered: bool,
+    /// Neighbours have vertices in common.
+    shared: bool,
+    /// Pixels along a triangle's side.
+    side: f32,
+    /// Clip x of the middle: 0 is on the screen, 4 is beside it.
+    middle: f32,
+    /// Bits 30 and 31 of the vertices' addresses.
+    alias: u32,
+}
+/// `count` triangles in strips of 32 cells, all over the screen.
+fn cloud(heap: &mut Heap, count: u32, c: Cloud) -> io::Result<Mesh> {
+    let mut random = 2463534242u32;
+    let mut next = move || {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        random
+    };
+    let (mut places, mut indices) = (Vec::<[f32; 2]>::new(), Vec::<u16>::new());
+    let step = [c.side * 2.0 / 720.0, c.side * 2.0 / 1280.0];
+    while indices.len() < count as usize * 3 {
+        let from = [c.middle + next() as f32 / u32::MAX as f32 * 1.8 - 0.9, next() as f32 / u32::MAX as f32 * 1.8 - 0.9];
+        let first = places.len() as u16;
+        let at = |x: u32, y: u32| [from[0] + (x % 8) as f32 * step[0], from[1] - (y + x / 8 * 2) as f32 * step[1]];
+        for x in 0..32 {
+            let cell = [at(x, 0), at(x, 1), at(x % 8 + 1 + x / 8 * 8, 0), at(x % 8 + 1 + x / 8 * 8, 1)];
+            if c.shared {
+                if x % 8 == 0 {
+                    places.extend([cell[0], cell[1]]);
+                }
+                let k = places.len() as u16;
+                places.extend([cell[2], cell[3]]);
+                indices.extend([k - 2, k - 1, k, k, k - 1, k + 1]);
+            } else {
+                let k = places.len() as u16;
+                places.extend([cell[0], cell[1], cell[2], cell[2], cell[1], cell[3]]);
+                indices.extend(k..k + 6);
+            }
+        }
+        assert!(places.len() < 65536, "from {first}");
+    }
+    let mut order: Vec<usize> = (0..places.len()).collect();
+    if !c.ordered {
+        for n in (1..order.len()).rev() {
+            order.swap(n, next() as usize % (n + 1));
+        }
+    }
+    let mut vertices = vec![0u8; places.len() * 20];
+    for (n, p) in places.iter().enumerate() {
+        for (k, value) in [p[0], p[1], 0.0, 0.5, 0.5].iter().enumerate() {
+            vertices[order[n] * 20 + k * 4..][..4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    let indices: Vec<u8> = indices.iter().flat_map(|&n| (order[n as usize] as u16).to_le_bytes()).collect();
+    let bus = heap.upload(&vertices, 4096)?.bus & 0x3fff_ffff | c.alias;
+    Ok(Mesh { vertices: bus, indices: heap.upload(&indices, 16)?.bus, stride: 20, count: indices.len() as u32 / 2, last: places.len() as u32 - 1, ..Default::default() })
 }
 
 /// A grid of `n` by `m` cells over the whole screen: x, y, z, u, v.
-fn grid(heap: &mut Firmware, n: u32, m: u32) -> io::Result<Mesh> {
+fn grid(heap: &mut Heap, n: u32, m: u32) -> io::Result<Mesh> {
     let mut vertices = Vec::new();
     for y in 0..=m {
         for x in 0..=n {
@@ -60,7 +126,21 @@ fn grid(heap: &mut Firmware, n: u32, m: u32) -> io::Result<Mesh> {
             }
         }
     }
-    Ok(Mesh { vertices: heap.upload(&vertices, 16)?.bus, indices: heap.upload(&indices, 16)?.bus, count: n * m * 6, last: (n + 1) * (m + 1) - 1 })
+    Ok(Mesh { vertices: heap.upload(&vertices, 16)?.bus, indices: heap.upload(&indices, 16)?.bus, stride: 20, count: n * m * 6, last: (n + 1) * (m + 1) - 1, ..Default::default() })
+}
+
+/// The picture as it lies on the panel, `row` pixels to a line, turned upright,
+/// as rgb.
+pub fn upright(pixels: &[u8], row: usize, [w, h]: [u32; 2], turn: f32) -> ([u32; 2], Vec<u8>) {
+    let (w, h) = (w as usize, h as usize);
+    let texel = |x: usize, y: usize| &pixels[(y * row + x) * 4..][..3];
+    if turn == 0.0 {
+        return ([w as u32, h as u32], (0..w * h).flat_map(|n| texel(n % w, n / w)).copied().collect());
+    }
+    // With a turn of 1 the picture's top is at the panel's right edge.
+    let place = |x: usize, y: usize| if turn > 0.0 { (w - 1 - y, x) } else { (y, h - 1 - x) };
+    let made = (0..w * h).flat_map(|n| { let (x, y) = place(n % h, n / h); texel(x, y) }).copied().collect();
+    ([h as u32, w as u32], made)
 }
 
 pub fn write_ppm(path: &str, size: [u32; 2], pitch: u32, pixels: &[u8]) -> io::Result<()> {
@@ -110,7 +190,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let fine = grid(&mut rig.heap, 180, 320)?;
     let mut page = 0;
     let mut one = |rig: &mut Rig, env: &mut Env, name: &str, mesh: &Mesh, layers: usize, config: u32, scale: f32, shot: bool| -> io::Result<f32> {
-        let target = Target { bus: rig.panel.pages[page].bus, size: rig.panel.size, multisample: false };
+        let target = rig.panel.target(page);
         let mut best = [f32::MAX; 2];
         let mut counters = [0; 16];
         let mut triangles = 0;
@@ -121,7 +201,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
             env.set(&bundle, "texScale", scale);
             pass.config(config);
             for _ in 0..layers {
-                pass.draw(&rig.heap.map, &mut arena, &bundle.materials[bundle.material(name)], env, mesh)?;
+                pass.draw(&mut arena, &bundle.materials[bundle.material(name)], env, mesh)?;
             }
             triangles = pass.triangles;
             let lists = pass.finish(&rig.heap.map, &mut arena, &tiles, 0xff30_2010)?;
@@ -175,6 +255,32 @@ pub fn run(args: &[String]) -> io::Result<()> {
         one(&mut rig, &mut env, "ramp", &fine, 2, gpu::FRONT | gpu::BACK | gpu::OPAQUE, 1.0, false)?;
         one(&mut rig, &mut env, "ramp", &fine, 2, gpu::OPAQUE, 1.0, false)?;
         one(&mut rig, &mut env, "ramp", &quad, 4, gpu::FRONT | gpu::BACK | (gpu::OPAQUE & !gpu::LESS_EQUAL) | (1 << 12), 1.0, false)?;
+    }
+    // What a triangle costs the binner, by where it is and how it lies in memory.
+    if want("bin") {
+        let base = Cloud { ordered: true, shared: true, side: 4.0, middle: 0.0, alias: 0xc000_0000 };
+        for (name, c) in [
+            ("4 pixels", base),
+            ("beside the screen", Cloud { middle: 4.0, ..base }),
+            ("1 pixel", Cloud { side: 1.0, ..base }),
+            ("16 pixels", Cloud { side: 16.0, ..base }),
+            ("vertices anywhere", Cloud { ordered: false, ..base }),
+            ("vertices anywhere, beside", Cloud { ordered: false, middle: 4.0, ..base }),
+            ("no vertex shared", Cloud { shared: false, ..base }),
+            ("no vertex shared, beside", Cloud { shared: false, middle: 4.0, ..base }),
+            ("alias 4", Cloud { alias: 0x4000_0000, ..base }),
+            ("alias 4, anywhere", Cloud { alias: 0x4000_0000, ordered: false, ..base }),
+            ("alias 8", Cloud { alias: 0x8000_0000, ..base }),
+            ("alias 0", Cloud { alias: 0, ..base }),
+        ] {
+            println!("-- {name}");
+            let mesh = cloud(&mut rig.heap, 10_000, c)?;
+            one(&mut rig, &mut env, "ramp", &mesh, 4, plain, 1.0, false)?;
+        }
+        println!("-- 4 pixels, facing away");
+        let mesh = cloud(&mut rig.heap, 10_000, base)?;
+        one(&mut rig, &mut env, "ramp", &mesh, 4, gpu::OPAQUE | gpu::FRONT, 1.0, false)?;
+        one(&mut rig, &mut env, "ramp", &mesh, 4, gpu::OPAQUE | gpu::BACK, 1.0, false)?;
     }
     println!("heap used {:.1} MB", rig.heap.used() as f32 / 1e6);
     Ok(())

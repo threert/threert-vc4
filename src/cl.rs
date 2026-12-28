@@ -37,6 +37,7 @@ pub const PRIMITIVE_LIST_FORMAT: u8 = 56;
 pub const GL_SHADER_STATE: u8 = 64;
 pub const NV_SHADER_STATE: u8 = 65;
 pub const CONFIGURATION_BITS: u8 = 96;
+pub const LINE_WIDTH: u8 = 99;
 pub const DEPTH_OFFSET: u8 = 101;
 pub const CLIP_WINDOW: u8 = 102;
 pub const VIEWPORT_OFFSET: u8 = 103;

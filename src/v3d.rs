@@ -27,8 +27,6 @@ const PCS: usize = 0x130;
 const BFC: usize = 0x134;
 const RFC: usize = 0x138;
 const BPCS: usize = 0x304;
-const BPOA: usize = 0x308;
-const BPOS: usize = 0x30c;
 const VPMBASE: usize = 0x504;
 const PCTRC: usize = 0x670;
 const PCTRE: usize = 0x674;
@@ -97,11 +95,6 @@ impl V3d {
         self.regs.write(L2CACTL, 1 << 2);
         self.regs.write(SLCACTL, 0x0f0f_0f0f);
     }
-    /// Memory the binner takes when a frame's tile lists outgrow the initial block.
-    pub fn overspill(&self, bus: u32, size: u32) {
-        self.regs.write(BPOA, bus);
-        self.regs.write(BPOS, size);
-    }
     /// Starts control list executor `thread` (0 bins, 1 renders).
     pub fn run(&self, thread: usize, start: u32, end: u32) {
         // Every store before this one reaches memory first.
@@ -117,6 +110,21 @@ impl V3d {
     }
     pub fn flushes(&self) -> u8 {
         self.regs.read(BFC) as u8
+    }
+    /// Bytes left of the binner's current block.
+    pub fn pool_left(&self) -> u32 {
+        self.regs.read(BPCS)
+    }
+    /// Waits until the flush counter reaches `flushes`: the end of a tile list.
+    pub fn wait_flush(&self, flushes: u8, timeout: Duration) -> io::Result<()> {
+        let start = Instant::now();
+        while self.flushes() != flushes {
+            if start.elapsed() > timeout {
+                return Err(io::Error::other(format!("no end of binning\n{}", self.state())));
+            }
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        Ok(())
     }
     /// Waits until the frame counter reaches `frames`; the state of the block on
     /// a timeout. A frame is milliseconds, so the wait sleeps.

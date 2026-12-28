@@ -5,6 +5,7 @@ import { bits, encode, float } from "../src/isa.ts";
 import { compileMaterial } from "../src/material.ts";
 import { constant, material, type Layout } from "../src/tsl.ts";
 import { simulate } from "../src/sim.ts";
+import { word as value } from "../src/once.ts";
 
 const { uv, vec2, vec3, vec4, float: f, uniform, Fn, If, mix, smoothstep, select, sin, cos, pow, texture, varying, attribute, normalWorld, positionWorld, Discard, dot, max, normalize, reflect, exp, fract } = TSL as any;
 const lanes = [...Array(16).keys()];
@@ -13,14 +14,15 @@ const U = (l: number) => 0.03 + l / 17, V = (l: number) => 0.9 - l / 23;
 
 /** The colour a fragment expression of `uv()` gives in each lane. */
 function run(color: any, threaded?: boolean) {
-  const m = material({ name: "test", layout, clipWords: 3, color });
+  const m = material({ name: "test", layout, color });
   const made = compileMaterial(m, { trials: 60, threaded });
   made.fs.code.forEach(encode);
   const word = (key: string): number => {
-    if (key.startsWith("const:")) return Number(key.slice(6));
     if (key.startsWith("tex")) return 0;
-    const [name, part] = key.split(".") as [string, string | undefined];
-    return bits(constant(m.link.uniforms.get(name).value)[part ? "xyzw".indexOf(part) : 0]!);
+    return value(key, (uniform) => {
+      const [name, part] = uniform.split(".") as [string, string | undefined];
+      return constant(m.link.uniforms.get(name).value)[part ? "xyzw".indexOf(part) : 0]!;
+    });
   };
   const out = simulate(made.fs.code, {
     uniforms: made.fs.uniforms.map(word),
@@ -61,6 +63,20 @@ root.name = "root";
 root.userData.encoding = "sqrt";
 check("a texture read at a colour of another", texture(root, texture(map, uv()).yx).rgb, (u, v) => [v * v, u * u, (64 / 255) ** 2]);
 
+test("four textures at once keep two threads, on both TMUs", () => {
+  const maps = [0, 1, 2, 3].map((n) => { const t = new THREE.Texture(); t.name = `map${n}`; return t; });
+  const at4 = [uv(), uv().yx, uv().mul(0.5), uv().yx.mul(0.25)];
+  const color = maps.map((m, n) => texture(m, at4[n]).xy).reduce((a, b) => a.add(b)).mul(0.5);
+  const { made, at } = run(vec3(color, texture(root, texture(maps[0], uv()).yx).x), true);
+  expect(made.fs.threaded).toBe(true);
+  const signals = made.fs.code.map((i) => i.sig);
+  expect(signals.includes("ldtmu0") && signals.includes("ldtmu1")).toBe(true);
+  for (const l of lanes) {
+    const [u, v] = [U(l), V(l)], want = [(u * 1.5 + v * 1.25) / 2, (v * 1.5 + u * 1.25) / 2, v * v];
+    want.forEach((w, i) => expect(Math.abs(at(l)[i]! - Math.min(w, 1))).toBeLessThan(0.02));
+  }
+});
+
 test("Discard leaves pixels alone", () => {
   const { out } = run(Fn(() => { Discard(x.greaterThan(0.5)); return vec3(x); })());
   expect(out.colorMask).toEqual(lanes.map((l) => U(l) <= 0.5));
@@ -68,14 +84,17 @@ test("Discard leaves pixels alone", () => {
 
 test("a vertex stage computes what the fragment reads", () => {
   const wave = varying(attribute("position").y.mul(2), "wave");
-  const m = material({ name: "vertex", layout, clipWords: 3, color: vec3(max(normalWorld.y, 0), wave, positionWorld.x) });
+  const m = material({ name: "vertex", layout, color: vec3(max(normalWorld.y, 0), wave, positionWorld.x) });
   const made = compileMaterial(m, { trials: 60 });
   const at = (l: number) => [l, l * 0.5, 2, [0.6, 0.8, 0] as const] as const;
   const pack = (a: number, b: number) => ((Math.round(a * 32767) & 65535) | ((Math.round(b * 32767) & 65535) << 16)) >>> 0;
-  const vpm = [(l: number) => bits(at(l)[0]), (l: number) => bits(at(l)[1]), () => bits(2), () => pack(0.6, 0.8), () => pack(0, 0), () => 0, () => 0].map((get) => lanes.map(get));
+  const vpm = [(l: number) => bits(at(l)[0]), (l: number) => bits(at(l)[1]), () => bits(2), () => pack(0.6, 0.8), () => pack(0, 0)].map((get) => lanes.map(get));
   // World turns x into y; clip scales.
-  const matrix: Record<string, number> = { "world.01": -1, "world.10": 1, "world.22": 1, "world.03": 7, "clip.00": 0.5, "clip.11": 0.5, "clip.22": 0.1, "clip.33": 4, viewX: 100, viewY: -200, viewZ: 0.5, viewZ0: 0.5 };
-  const word = (key: string) => (key.startsWith("const:") ? Number(key.slice(6)) : key.startsWith("vpm") ? 0 : bits(matrix[key] ?? 0));
+  const matrix: Record<string, number> = { "normal.01": -1, "normal.10": 1, "normal.22": 1, "world.01": -1, "world.10": 1, "world.22": 1, "world.03": 7, "clip.00": 0.5, "clip.11": 0.5, "clip.22": 0.1, "clip.33": 4, viewX: 100, viewY: -200, viewZ: 0.5, viewZ0: 0.5 };
+  const word = (key: string) => (key.startsWith("vpm") ? 0 : value(key, (name) => matrix[name] ?? 0));
+  // Only what is read is fetched: no texture coordinates here.
+  expect(made.vs.arrays).toEqual([[0, 5]]);
+  expect(made.cs.arrays).toEqual([[0, 3]]);
   const out = simulate(made.vs.code, { uniforms: made.vs.uniforms.map(word), vpm });
   expect(out.vpm.length).toBe(3 + made.fs.varyings.length);
   for (const l of lanes) {
@@ -88,4 +107,15 @@ test("a vertex stage computes what the fragment reads", () => {
       expect(float(out.vpm[3 + i]![l]!)).toBeCloseTo(want, 3);
     });
   }
+});
+
+test("parts of a word pass through a vertex stage as floats", () => {
+  const halves: Layout = { words: 3, attributes: { position: { word: 0, format: "i16", size: 3 }, tint: { word: 1, part: 2, format: "u8n", size: 2 }, uv: { word: 2, format: "f16", size: 2 } } };
+  const m = material({ name: "halves", layout: halves, color: vec4(uv(), attribute("tint")) });
+  const { vs } = compileMaterial(m, { trials: 60 });
+  // 1.5 and -0.375 as half floats; 51 and 204 of 255.
+  const words = [0, 0 | (51 << 16) | ((204 << 24) >>> 0), 0x3e00 | (0xb600 << 16)].map((w) => w >>> 0);
+  const { vpm } = simulate(vs.code, { uniforms: vs.uniforms.map((key) => (key.startsWith("vpm") ? 0 : value(key, (name) => (name === "clip.33" ? 1 : 0)))), vpm: words.map((w) => lanes.map(() => w)) } as any);
+  const found = vpm!.map((row: ArrayLike<number>) => float(row[3]!));
+  for (const want of [1.5, -0.375, 0.2, 0.8]) expect(found.some((x: number) => Math.abs(x - want) < 1e-3)).toBe(true);
 });

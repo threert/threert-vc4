@@ -4,7 +4,7 @@
 // order of the ready operations is their critical path plus noise; the shortest
 // of all trials is the program. Compilation is offline, so trials are cheap.
 import { type Inst, MUX_A, MUX_B, R, type Sig, SMALL_IMM, UNPACK, W } from "./isa.ts";
-import type { Op, Operand, Program } from "./lir.ts";
+import { FIFO, slotsOf, type Op, type Operand, type Program } from "./lir.ts";
 
 export interface Options {
   /** Two threads per QPU: 16 registers of each file, a switch per texture phase. */
@@ -49,9 +49,15 @@ class Rng {
   }
 }
 
-const isTlb = (op: Op) => op.out === W.z || op.out === W.color || op.out === W.colorMs;
+/** Erratum HW-2806: the result of a depth test that comes as a new thread's data
+ *  arrives is written to another quad. This many instructions, from the depth to
+ *  the one that ends the thread, keep them apart. */
+const Z_GAP = 4;
+const isTlb = (op: Op) => op.out === W.z || op.out === W.color || op.out === W.colorMs || op.sig === "loadc";
 const isTmuWrite = (out: number | undefined) => out !== undefined && out >= W.t0s;
 const isSfu = (out: number | undefined) => out !== undefined && out >= W.recip && out <= W.log;
+/** The TMU of a request or of a load. */
+const unit = (op: Op) => (op.sig === "ldtmu1" || (op.out !== undefined && op.out >= W.t1s) ? 1 : 0);
 const isPeripheral = (op: Op) => isTlb(op) || isTmuWrite(op.out) || isSfu(op.out) || !!op.sig;
 
 class Trial {
@@ -75,12 +81,13 @@ class Trial {
   phase = 0;
   /** The request being written, and the ones whose texels are to load. */
   openRequest?: number;
-  requests: number[] = [];
+  /** What each TMU's receive FIFO will give, in order. */
+  requests: number[][] = [[], []];
   uniforms: string[] = [];
   varyings: string[] = [];
   switches: number[] = [];
   stalls = 0;
-  lastTexture: number[] = [];
+  lastTexture: number[][] = [[], []];
 
   constructor(readonly p: Program, readonly info: Info, readonly o: Required<Options>, readonly rng: Rng, readonly noise: number) {
     const size = o.threaded ? 16 : 32;
@@ -147,6 +154,7 @@ class Trial {
       if (before < 0) return false;
       const b = this.p.ops[id]!;
       if (b.out === W.vpmSetup && b.note === "read" ? this.t < before + 4 : this.t <= before && !(isTlb(b) && false)) return false;
+      if (b.out === W.noswap && this.t < before + 3) return false;
       if (op.sig && !o.threaded && b.out !== undefined && this.t < before + 1) return false;
     }
     for (const s of op.src) {
@@ -160,11 +168,12 @@ class Trial {
       if (at < 0 || at >= this.t || this.flagsOwner !== op.flags) return false;
     }
     if (op.request !== undefined) {
-      if (op.sig ? this.requests[0] !== op.request : this.openRequest !== undefined && this.openRequest !== op.request) return false;
+      if (op.sig ? this.requests[unit(op)]![0] !== op.request : this.openRequest !== undefined && this.openRequest !== op.request) return false;
     }
     if (op.sf && this.flagsOwner !== undefined && this.flagsLeft > 0) return false;
+    if (op.sf && this.info.flagsAhead[op.id]!.some((id) => this.issued[id]! < 0)) return false;
     if (isTlb(op) && this.t < 2) return false;
-    if (op.out === W.z && this.left > this.info.tlbOps + 2) return false;
+    if (op.out === W.z && this.left > this.info.tail + Z_GAP * 2) return false;
     return true;
   }
 
@@ -249,7 +258,11 @@ class Trial {
   place(slot: Slot, op: Op): Slot | undefined {
     if (op.sf && slot.ops.some((x) => x.sf || x.flags !== undefined)) { if (slot.ops.some((x) => x.sf)) return; }
     // Peripherals: one access per instruction.
-    if (isPeripheral(op) && slot.peripheral > 0) return;
+    if (isPeripheral(op) && slot.peripheral > 0) {
+      // A sample of the tile can be read while another one is written.
+      const other = slot.ops.find(isPeripheral)!;
+      if (slot.peripheral > 1 || !((op.sig === "loadc" && other.out === W.colorMs) || (op.out === W.colorMs && other.sig === "loadc"))) return;
+    }
     if (op.sf && this.flagsOwner !== undefined && this.flagsLeft > slot.ops.filter((x) => x.flags === this.flagsOwner).length) return;
     // The flags come from the ADD ALU when it works.
     if (op.r4) {
@@ -262,7 +275,7 @@ class Trial {
     }
     if (op.sig) {
       if (slot.inst.sig || slot.inst.imm !== undefined) return;
-      if (!this.o.threaded) {
+      if (!this.o.threaded && op.sig !== "loadc") {
         const asked = Math.max(...op.after.map((id) => this.issued[id]!));
         if (this.t < asked + 2) return;
       }
@@ -273,8 +286,11 @@ class Trial {
       next.dsts.push([op.dst!, { file: "r4", n: 4, ready: this.t + 1 }]);
       return next;
     }
-    const limit = this.o.threaded ? 2 : 4;
-    if ((op.out === W.t0t || op.out === W.t1t) && this.requests.length >= limit) return;
+    if (op.out === W.t0t || op.out === W.t1t) {
+      const waiting = this.requests[unit(op)]!, alone = this.o.threaded ? 1 : 2;
+      const slots = [...waiting, op.request!].reduce((sum, r) => sum + this.info.slots.get(r)!, 0);
+      if (waiting.length >= FIFO.requests * alone || slots > FIFO.slots * alone) return;
+    }
     if (op.r4) {
       const next = this.encode(slot, op, undefined);
       if (next) next.dsts.push([op.dst!, { file: "r4", n: 4, ready: this.t + 3 }]);
@@ -322,10 +338,14 @@ class Trial {
       if (side === "add" && i.sf && !op.sf) continue; // The ADD ALU would take over the flags.
       const muxes: number[] = [];
       let ok = true;
-      for (const s of op.src) {
-        const mux = this.operand(next, s);
-        if (mux === undefined) { ok = false; break; }
-        muxes.push(mux);
+      // Registers have one port each. Constants take the one that is left.
+      for (const constant of [false, true]) {
+        for (const [n, s] of op.src.entries()) {
+          if ((s.k === "c") !== constant || !ok) continue;
+          const mux = this.operand(next, s);
+          if (mux === undefined) ok = false;
+          else muxes[n] = mux;
+        }
       }
       if (!ok) continue;
       // Destination.
@@ -424,6 +444,7 @@ class Trial {
       case "r5": return 5;
       case "x": return portA(R.x) ? ((slot.aPlain = true), MUX_A) : undefined;
       case "y": return portB(R.y) ? MUX_B : undefined;
+      case "rev": return portB(R.rev) ? MUX_B : undefined;
       case "vpm": return either(R.vpm);
     }
   }
@@ -445,13 +466,13 @@ class Trial {
       this.done[op.id] = 1;
       this.issued[op.id] = t;
       this.left--;
-      if (op.src.some((s) => s.k === "vary")) this.r5Reader = op.id;
+      if (op.src.some((s) => s.k === "vary") && op.note !== "unread") this.r5Reader = op.id;
       if (op.sf) { this.flagsOwner = op.id; this.flagsLeft = this.info.flagUsers[op.id]!; }
       if (op.flags !== undefined) this.flagsLeft--;
-      if (op.out === W.t0s || op.out === W.t1s) { this.requests.push(op.request!); this.openRequest = undefined; this.lastTexture.push(t); } else if (op.out === W.t0t || op.out === W.t1t) this.openRequest = op.request;
+      if (op.out === W.t0s || op.out === W.t1s) { this.requests[unit(op)]!.push(op.request!); this.openRequest = undefined; this.lastTexture[unit(op)]!.push(t); } else if (op.out === W.t0t || op.out === W.t1t) this.openRequest = op.request;
       if (op.sig === "ldtmu0" || op.sig === "ldtmu1") {
-        this.requests.shift();
-        const asked = this.lastTexture.shift()!;
+        this.requests[unit(op)]!.shift();
+        const asked = this.lastTexture[unit(op)]!.shift()!;
         if (!this.o.threaded) this.stalls += Math.max(0, this.o.textureLatency - (t + this.stalls - asked));
       }
     }
@@ -513,6 +534,8 @@ class Trial {
     const reads = [last.raddrA, last.imm === undefined ? last.raddrB : undefined].some((r) => r === 14 || r === R.unif || r === R.vary || r === R.vpm);
     const vpm = [last.add, last.mul].some((x) => x && x.dst >= W.vpm && x.dst <= W.vpmAddr);
     if (last.sig || last.imm !== undefined || registers || reads || vpm) this.nop();
+    const z = this.slots.findLastIndex((slot) => slot.ops.some((op) => op.out === W.z));
+    if (z >= 0) while (this.slots.length - 1 - z < Z_GAP) this.nop();
     this.slots.at(-1)!.inst.sig = "thrend";
     this.nop();
     this.nop();
@@ -525,7 +548,13 @@ interface Info {
   /** Read unpacked by an operation that packs in the MUL ALU: both use the pack
    *  field for r4, so the value has to stay there. */
   r4only: boolean[];
-  unpacked: boolean[]; packedA: boolean[]; partners: number[][]; flagUsers: number[]; tlbOps: number;
+  unpacked: boolean[]; packedA: boolean[]; partners: number[][]; flagUsers: number[];
+  /** Of an operation that sets the flags: the others that what waits for them
+   *  waits for as well. There is one set of flags, so those have to go first. */
+  flagsAhead: number[][];
+  /** Operations from the depth test on. */
+  tail: number;
+  slots: Map<number, number>;
 }
 function analyze(p: Program, latency: number): Info {
   const uses = Array(p.regs).fill(0), defs = Array(p.regs).fill(0), lastPhase = Array(p.regs).fill(0);
@@ -546,10 +575,13 @@ function analyze(p: Program, latency: number): Info {
     if (op.flags !== undefined) { flagUsers[op.flags]++; followers[op.flags]!.push(op); }
     for (const id of op.after) followers[id]!.push(op);
   }
+  const late = new Set(p.ops.filter((op) => op.out === W.z));
+  for (const op of late) for (const next of [...followers[op.id]!, ...(op.dst !== undefined ? users[op.dst]! : [])]) late.add(next);
+  const tail = Math.max(late.size, p.ops.filter(isTlb).length);
   const height = Array(p.ops.length).fill(0);
   for (let n = p.ops.length - 1; n >= 0; n--) {
     const op = p.ops[n]!;
-    const cost = op.r4 && !op.sig ? 3 : op.out === W.t0s ? latency : 1;
+    const cost = op.r4 && !op.sig ? 3 : op.out === W.t0s || op.out === W.t1s ? latency : 1;
     let h = 0;
     if (op.dst !== undefined) for (const u of users[op.dst]!) h = Math.max(h, height[u.id]);
     for (const f of followers[op.id]!) h = Math.max(h, height[f.id]);
@@ -560,7 +592,31 @@ function analyze(p: Program, latency: number): Info {
     if (!def || !list.length) return 99;
     return Math.max(...list.map((u) => Math.abs(height[def.id]! - height[u.id]!))) + (list.length - 1);
   });
-  return { uses, defs, height, near, lastPhase, unpacked, r4only, packedA, partners, flagUsers, tlbOps: p.ops.filter(isTlb).length };
+  return { uses, defs, height, near, lastPhase, unpacked, r4only, packedA, partners, flagUsers, tail, flagsAhead: ahead(p), slots: slotsOf(p.ops) };
+}
+function ahead(p: Program): number[][] {
+  const setters = p.ops.filter((op) => op.sf).map((op) => op.id), size = (setters.length + 31) >> 5;
+  const writers: number[][] = Array.from({ length: p.regs }, () => []);
+  // Bits of the setters that each operation comes after.
+  const behind = p.ops.map(() => new Uint32Array(size));
+  const place = new Map(setters.map((id, n) => [id, n]));
+  const join = (into: Uint32Array, id: number): void => {
+    behind[id]!.forEach((b, n) => { into[n]! |= b; });
+    const n = place.get(id);
+    if (n !== undefined) into[n >> 5]! |= 1 << (n & 31);
+  };
+  for (const op of p.ops) {
+    const own = behind[op.id]!;
+    for (const id of op.after) join(own, id);
+    if (op.flags !== undefined) join(own, op.flags);
+    for (const s of op.src) if (s.k === "v") for (const id of writers[s.v]!) join(own, id);
+    if (op.dst !== undefined) writers[op.dst]!.push(op.id);
+  }
+  const out: number[][] = p.ops.map(() => []);
+  for (const op of p.ops) if (op.flags !== undefined) setters.forEach((id, n) => { if (id !== op.flags && behind[op.id]![n >> 5]! >>> (n & 31) & 1 && !out[op.flags!]!.includes(id)) out[op.flags!]!.push(id); });
+  // Two that wait for each other cannot be helped here.
+  for (const id of setters) out[id] = out[id]!.filter((other) => !out[other]!.includes(id));
+  return out;
 }
 
 export function compile(p: Program, options: Options = {}): Compiled {

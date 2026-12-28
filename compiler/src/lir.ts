@@ -1,6 +1,6 @@
 // Operations of the two ALUs over virtual registers, from the graph.
 import { type AddOp, type Cond, type MulOp, type Sig, SMALL_IMM, type Unpack, W } from "./isa.ts";
-import { Graph, isAdd, isMul, type Node } from "./hir.ts";
+import { Graph, hoist, isAdd, isMul, type Node } from "./hir.ts";
 
 export type Operand =
   | { k: "v"; v: number; un?: Unpack }
@@ -8,7 +8,7 @@ export type Operand =
   | { k: "u"; key: string }
   | { k: "vary"; key: string }
   | { k: "r5" }
-  | { k: "x" } | { k: "y" } | { k: "vpm" };
+  | { k: "x" } | { k: "y" } | { k: "rev" } | { k: "vpm" };
 
 export interface Op {
   id: number;
@@ -57,9 +57,16 @@ export interface FragmentOutputs {
   depth?: Node;
   /** The pixel stays when `cond` holds for the flags of `test`. */
   keep?: { test: Node; cond: Cond };
-  /** dst colour is read with `tile` nodes. */
+  /** Mixes `color` with the tile buffer, sample by sample: what is there times
+   *  `keep` (four equal bytes; all of it if absent) plus the colour. */
+  blend?: { keep?: Node; samples: 1 | 4 };
+  /** Varyings that come before all others, read or not. */
+  own?: string[];
 }
 export interface VertexOutputs { rows: Node[]; attributes: string[] }
+
+/** `x op x = x`. A part of a register reads as a float only in a float operation. */
+const copy = (src: Operand): { add: AddOp; mul?: MulOp } => (src.k === "v" && src.un ? { add: "fmax" } : { add: "or", mul: "v8min" });
 
 class Builder {
   ops: Op[] = [];
@@ -67,7 +74,8 @@ class Builder {
   start = new Map<number, { file: "a" | "b"; n: number }>();
   private value = new Map<Node, Operand>();
   private uses = new Map<Node, number>();
-  private lastVary?: { read: number; use: number };
+  /** The last of the varyings that come first. */
+  private first: number[] = [];
   textures = 0;
   constructor(readonly g: Graph, readonly kind: "fragment" | "vertex", readonly split = false) {}
 
@@ -106,6 +114,15 @@ class Builder {
       return { k: "v", v: dst };
     });
   }
+  /** Reads the varyings the rasteriser puts before a point's or a line's. */
+  own(keys: string[]): void {
+    for (const key of keys) {
+      const n = this.g.varying(key);
+      if (this.uses.has(n)) this.read(n);
+      else this.op({ mul: "v8min", src: [{ k: "vary", key }, { k: "vary", key }], out: W.nop, after: this.first, note: "unread" });
+      this.first = [this.ops.findLast((op) => op.src.some((s) => s.k === "vary"))!.id];
+    }
+  }
   op(o: Omit<Op, "id" | "after" | "phase"> & { after?: number[] }): Op {
     o = { ...o, src: this.legal(o.src, !!o.config) };
     const made: Op = { phase: 0, ...o, id: this.ops.length, after: o.after ?? [] };
@@ -113,7 +130,7 @@ class Builder {
     return made;
   }
   mov(src: Operand, dst: number, rest: Partial<Op> = {}): Op {
-    return this.op({ add: "or", mul: "v8min", src: [src, src], dst, ...rest });
+    return this.op({ ...copy(src), src: [src, src], dst, ...rest });
   }
   /** A value the ALUs can read. */
   read(n: Node): Operand {
@@ -130,13 +147,13 @@ class Builder {
       return this.op({ ...(isAdd(n.op) ? { add: n.op as AddOp } : { mul: n.op as MulOp }), src, out, ...rest });
     }
     const src = this.read(n);
-    return this.op({ add: "or", mul: "v8min", src: [src, src], out, ...rest });
+    return this.op({ ...copy(src), src: [src, src], out, ...rest });
   }
   private lower(n: Node): Operand {
     switch (n.op) {
       case "const": return { k: "c", word: n.word! };
       case "uniform": return { k: "u", key: n.key! };
-      case "x": case "y": {
+      case "x": case "y": case "rev": {
         const dst = this.reg();
         this.mov({ k: n.op }, dst);
         return { k: "v", v: dst };
@@ -149,7 +166,7 @@ class Builder {
       case "varying": {
         const w = this.read(this.g.leaf("w"));
         const part = this.reg(), dst = this.reg();
-        const read = this.op({ mul: "fmul", src: [{ k: "vary", key: n.key! }, w], dst: part });
+        const read = this.op({ mul: "fmul", src: [{ k: "vary", key: n.key! }, w], dst: part, after: this.first });
         this.op({ add: "fadd", src: [{ k: "v", v: part }, { k: "r5" }], dst, after: [read.id] });
         return { k: "v", v: dst };
       }
@@ -184,7 +201,7 @@ class Builder {
       case "pack8": {
         const dst = this.reg();
         [...n.part!].forEach((part, index) => {
-          const pack = { mul: true, code: 4 + "abcd".indexOf(part) };
+          const pack = { mul: true, code: part === "*" ? 3 : 4 + "abcd".indexOf(part) };
           const c = n.args[index]!;
           // The MUL ALU saturates as it packs, so a clamp before it is not needed.
           const bare = this.unclamped(c);
@@ -253,7 +270,7 @@ class Builder {
       return this.op({ add: test.op as AddOp, src, out: W.nop, sf: true }).id;
     }
     const src = this.read(test);
-    return this.op({ add: "or", mul: "v8min", src: [src, src], out: W.nop, sf: true }).id;
+    return this.op({ ...copy(src), src: [src, src], out: W.nop, sf: true }).id;
   }
 }
 
@@ -269,7 +286,7 @@ function orderR4(ops: Op[]): boolean {
       if (op.after.some((id) => below.has(ops[id]!)) || (op.flags !== undefined && below.has(ops[op.flags]!)) || op.src.some((s) => s.k === "v" && [...below].some((b) => b.dst === s.v))) below.add(op);
     }
     for (const op of ops) {
-      if (!op.r4 || op === load) continue;
+      if (!op.r4 || op === load || op.sig === "loadc") continue;
       if (below.has(op)) return false;
       if (op.sig && op.id > load.id) return false;
       load.after.push(op.id);
@@ -319,6 +336,7 @@ function assignPhases(ops: Op[]): number {
   }
   // Loads happen right after their request's phase, and results written in
   // parts stay together.
+  spreadRequests(ops, ops.filter(load), early, last);
   for (const op of ops) if (load(op)) op.phase = early.get(op)!;
   for (let changed = true; changed; ) {
     changed = false;
@@ -327,26 +345,117 @@ function assignPhases(ops: Op[]): number {
   return last + 1;
 }
 
-export function fragment(g: Graph, out: FragmentOutputs): Program { return build(g, out, false) ?? build(g, out, true)!; }
+/** What a TMU's FIFO holds for one thread: requests, and slots for the s, t and
+ *  b they write. More than that stops the block for good. One program alone on
+ *  its QPU has twice as much. */
+export const FIFO = { requests: 2, slots: 4 };
+/** Slots each request takes. */
+export const slotsOf = (ops: Op[]): Map<number, number> => {
+  const slots = new Map<number, number>();
+  for (const op of ops) if (op.request !== undefined && !op.sig) slots.set(op.request, (slots.get(op.request) ?? 0) + 1);
+  return slots;
+};
+/** The TMU for each request of a phase, by its slots: one after the other from
+ *  `first` on, or as evenly as it goes. Undefined when a FIFO would overflow. */
+function units(slots: number[], first: number): number[] | undefined {
+  const load = (way: number[]) => [0, 1].map((u) => {
+    const mine = slots.filter((_, n) => way[n] === u);
+    return mine.length > FIFO.requests ? Infinity : mine.reduce((a, b) => a + b, 0);
+  });
+  const worst = (way: number[]) => Math.max(...load(way));
+  const turns = slots.map((_, n) => (n + first) % 2);
+  if (worst(turns) <= FIFO.slots) return turns;
+  if (slots.length > FIFO.requests * 2) return;
+  const ways = Array.from({ length: 1 << slots.length }, (_, bits) => slots.map((_, n) => (bits >> n) & 1)).sort((a, b) => worst(a) - worst(b));
+  return worst(ways[0]!) <= FIFO.slots ? ways[0] : undefined;
+}
+/** Requests that do not fit into a phase's FIFOs wait for the next one, if the
+ *  users of their texels let them. `early` has the phase of each load. */
+function spreadRequests(ops: Op[], loads: Op[], early: Map<Op, number>, last: number): void {
+  const slots = slotsOf(ops);
+  for (let phase = 1; phase <= last; phase++) {
+    for (;;) {
+      const here = loads.filter((op) => early.get(op) === phase);
+      const need = here.map((op) => slots.get(op.request!)!);
+      if (units(need, phase - 1)) break;
+      const free = here.filter((op) => op.phase > phase);
+      const enough = free.filter((op) => units(need.filter((_, n) => here[n] !== op), phase - 1));
+      const next = enough[0] ?? free[0];
+      if (!next) break;
+      early.set(next, phase + 1);
+    }
+  }
+}
+/** Each of a slice's two TMUs has a FIFO and a cache of its own: the requests of
+ *  a phase take turns. */
+function shareUnits(ops: Op[]): void {
+  const slots = slotsOf(ops), phases = new Map<number, number[]>(), second = new Set<number>();
+  for (const op of ops) if (op.out === W.t0s) phases.set(op.phase, [...(phases.get(op.phase) ?? []), op.request!]);
+  for (const [phase, requests] of phases) {
+    const way = units(requests.map((r) => slots.get(r)!), phase) ?? requests.map((_, n) => (n + phase) % 2);
+    requests.forEach((r, n) => way[n] && second.add(r));
+  }
+  for (const op of ops) {
+    if (op.request === undefined || !second.has(op.request)) continue;
+    if (op.sig) op.sig = "ldtmu1";
+    else op.out = op.out! + W.t1s - W.t0s;
+  }
+}
+
+export function fragment(g: Graph, all: FragmentOutputs): Program {
+  const list = [all.color, all.depth, all.keep?.test, all.blend?.keep];
+  const once = hoist(g, list.filter((n): n is Node => !!n));
+  const [color, depth, test, keep] = list.map((n) => (n ? once.shift() : undefined));
+  const out: FragmentOutputs = { own: all.own, color, depth, keep: all.keep && { ...all.keep, test: test! }, blend: all.blend && { ...all.blend, keep } };
+  return build(g, out, false) ?? build(g, out, true)!;
+}
 function build(g: Graph, out: FragmentOutputs, split: boolean): Program | undefined {
   const b = new Builder(g, "fragment", split);
-  const roots = [out.color, out.depth, out.keep?.test].filter((n): n is Node => !!n);
+  const roots = [out.color, out.depth, out.keep?.test, out.blend?.keep].filter((n): n is Node => !!n);
   b.count(roots);
+  b.own(out.own ?? []);
   const color = out.color ? b.read(out.color) : undefined;
+  const share = out.blend?.keep ? b.read(out.blend.keep) : undefined;
   const depth = out.depth ? b.read(out.depth) : undefined;
   const keep = out.keep ? { flags: b.flags(out.keep.test), cond: out.keep.cond } : {};
   const after: number[] = [];
   if (depth) after.push(b.mov(depth, undefined as never, { out: W.z, dst: undefined, ...keep }).id);
-  b.op({ add: "or", mul: "v8min", src: [color ?? { k: "c", word: 0 }, color ?? { k: "c", word: 0 }], out: W.color, ...keep, after });
+  const source: Operand = color ?? { k: "c", word: 0 };
+  if (out.blend) {
+    // Samples are read in a fixed order and written in the same one. The first
+    // read locks the pixel, so everything else is done before it.
+    const made = b.ops.filter((op) => op.dst !== undefined && [source, share].some((s) => s?.k === "v" && s.v === op.dst)).map((op) => op.id);
+    let read = [...after, ...made], written = after;
+    for (let n = 0; n < out.blend.samples; n++) {
+      const tile = b.reg();
+      read = [b.op({ src: [], dst: tile, sig: "loadc", r4: true, after: read }).id];
+      let there: Operand = { k: "v", v: tile };
+      if (share) {
+        const left = b.reg();
+        b.op({ mul: "v8muld", src: [there, share], dst: left });
+        there = { k: "v", v: left };
+      }
+      written = [b.op({ add: "v8adds", mul: "v8adds", src: [there, source], out: W.colorMs, ...keep, after: written }).id];
+    }
+  } else b.op({ add: "or", mul: "v8min", src: [source, source], out: W.color, ...keep, after });
+  if (b.textures > 1) {
+    // Two of a slice's QPUs would exchange the TMUs, and both caches hold every
+    // texture. This keeps each texture in one.
+    const one: Operand = { k: "c", word: 1 };
+    const fixed = b.op({ add: "or", mul: "v8min", src: [one, one], out: W.noswap, note: "noswap" });
+    for (const op of b.ops) if (op.out !== undefined && op.out >= W.t0s) op.after.push(fixed.id);
+  }
   if (!orderR4(b.ops)) return;
   const ops = sorted(b.ops);
   const phases = assignPhases(ops);
+  shareUnits(ops);
   return { ops, regs: b.regs, start: b.start, phases, kind: "fragment", textures: b.textures };
 }
 
 export function vertex(g: Graph, out: VertexOutputs): Program {
   const b = new Builder(g, "vertex");
-  b.count(out.rows);
+  const rows = hoist(g, out.rows);
+  b.count(rows);
   // The attributes come from the VPM in their order in memory.
   const setup = b.op({ add: "or", mul: "v8min", src: [{ k: "u", key: "vpm:read" }, { k: "u", key: "vpm:read" }], out: W.vpmSetup, port: "a", note: "read" });
   let last = setup.id;
@@ -357,6 +466,6 @@ export function vertex(g: Graph, out: VertexOutputs): Program {
     (b as unknown as { value: Map<Node, Operand> }).value.set(node, { k: "v", v: dst });
   }
   let at = b.op({ add: "or", mul: "v8min", src: [{ k: "u", key: "vpm:write" }, { k: "u", key: "vpm:write" }], out: W.vpmSetup, port: "b", note: "write" }).id;
-  for (const row of out.rows) at = b.write(row, W.vpm, { after: [at] }).id;
+  for (const row of rows) at = b.write(row, W.vpm, { after: [at] }).id;
   return { ops: b.ops, regs: b.regs, start: b.start, phases: 1, kind: "vertex", textures: 0 };
 }

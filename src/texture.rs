@@ -9,8 +9,12 @@ pub enum Format {
     Rgb565,
     /// One byte per texel; reads as (l, l, l, 1).
     Luminance,
+    /// Two bytes per texel; reads as (l, l, l, a).
+    LuminanceAlpha,
     /// 64-bit blocks of 4x4 texels.
     Etc1,
+    /// Plain rows a power of two apart, without smaller levels.
+    Raster8888,
 }
 impl Format {
     pub fn code(self) -> u32 {
@@ -18,14 +22,19 @@ impl Format {
             Format::Rgba8888 => 0,
             Format::Rgb565 => 4,
             Format::Luminance => 5,
+            Format::LuminanceAlpha => 7,
             Format::Etc1 => 8,
+            Format::Raster8888 => 16,
         }
+    }
+    pub fn from_code(code: u32) -> Option<Self> {
+        [Format::Rgba8888, Format::Rgb565, Format::Luminance, Format::LuminanceAlpha, Format::Etc1, Format::Raster8888].into_iter().find(|f| f.code() == code)
     }
     /// Bytes of one element (a texel, or an ETC1 block) and the elements of a micro-tile.
     fn element(self) -> (usize, [usize; 2]) {
         match self {
-            Format::Rgba8888 => (4, [4, 4]),
-            Format::Rgb565 => (2, [8, 4]),
+            Format::Rgba8888 | Format::Raster8888 => (4, [4, 4]),
+            Format::Rgb565 | Format::LuminanceAlpha => (2, [8, 4]),
             Format::Luminance => (1, [8, 8]),
             Format::Etc1 => (8, [2, 4]),
         }
@@ -45,27 +54,52 @@ fn t_format(x: usize, y: usize, stride: usize) -> usize {
     4096 * (ty * tiles + tx) + 1024 * sub + 64 * (y % 4 * 4 + x % 4)
 }
 
+/// Micro-tiles across and down a level, and whether they are in raster order:
+/// so they are with up to four of them either way.
+fn micro_tiles(format: Format, size: [usize; 2]) -> ([usize; 2], bool) {
+    let (_, unit) = format.element();
+    let n = [0, 1].map(|k| format.elements(size[k]).div_ceil(unit[k]));
+    if n[0] <= 4 || n[1] <= 4 { (n, true) } else { (n.map(|n| n.next_multiple_of(8)), false) }
+}
+/// Bytes of one level.
+pub fn bytes(format: Format, size: [usize; 2]) -> usize {
+    if format == Format::Raster8888 {
+        return size[0].next_power_of_two() * size[1] * 4;
+    }
+    let ([w, h], _) = micro_tiles(format, size);
+    w * h * 64
+}
+/// Where element (x, y) of a level is.
+pub fn place(format: Format, size: [usize; 2], x: usize, y: usize) -> usize {
+    let (bytes, [uw, uh]) = format.element();
+    if format == Format::Raster8888 {
+        return (y * size[0].next_power_of_two() + x) * bytes;
+    }
+    let ([across, _], raster) = micro_tiles(format, size);
+    let (ux, uy) = (x / uw, y / uh);
+    (if raster { (uy * across + ux) * 64 } else { t_format(ux, uy, across) }) + (y % uh * uw + x % uw) * bytes
+}
 /// One level's elements, row by row, in the hardware's layout.
 fn tile(format: Format, size: [usize; 2], data: &[u8]) -> Vec<u8> {
-    let (bytes, [uw, uh]) = format.element();
-    let [w, h] = size.map(|n| format.elements(n));
-    assert_eq!(data.len(), w * h * bytes);
-    let [mut tw, mut th] = [w.div_ceil(uw), h.div_ceil(uh)];
-    // Up to four micro-tiles either way, the unit expects raster order.
-    let small = tw <= 4 || th <= 4;
-    if !small {
-        [tw, th] = [tw.next_multiple_of(8), th.next_multiple_of(8)];
-    }
-    let mut out = vec![0; tw * th * 64];
-    for y in 0..h {
-        for x in 0..w {
-            let (ux, uy) = (x / uw, y / uh);
-            let at = if small { (uy * tw + ux) * 64 } else { t_format(ux, uy, tw) } + (y % uh * uw + x % uw) * bytes;
-            let from = (y * w + x) * bytes;
-            out[at..at + bytes].copy_from_slice(&data[from..from + bytes]);
-        }
+    let (one, [w, h]) = (format.element().0, size.map(|n| format.elements(n)));
+    assert_eq!(data.len(), w * h * one);
+    let mut out = vec![0; bytes(format, size)];
+    for (n, element) in data.chunks_exact(one).enumerate() {
+        let at = place(format, size, n % w, n / w);
+        out[at..at + one].copy_from_slice(element);
     }
     out
+}
+/// The way back.
+pub fn untile(format: Format, size: [usize; 2], tiled: &[u8]) -> Vec<u8> {
+    let (one, [w, h]) = (format.element().0, size.map(|n| format.elements(n)));
+    (0..w * h)
+        .flat_map(|n| {
+            let at = place(format, size, n % w, n / w);
+            &tiled[at..at + one]
+        })
+        .copied()
+        .collect()
 }
 
 pub struct Texture {
@@ -100,6 +134,63 @@ impl Texture {
         config(self.format, self.size, self.levels, bus + self.base as u32, sampler)
     }
 }
+/// A `.tex` file: magic, format, width, height, levels, offset of level 0, then
+/// the bytes as the hardware reads them.
+const MAGIC: u32 = 0x4234_5854;
+pub const HEAD: usize = 24;
+impl Texture {
+    pub fn to_file(&self) -> Vec<u8> {
+        let head = [MAGIC, self.format.code(), self.size[0], self.size[1], self.levels, self.base as u32];
+        head.iter().flat_map(|w| w.to_le_bytes()).chain(self.data.iter().copied()).collect()
+    }
+    /// The texture without its data, which is the bytes from `HEAD` on.
+    pub fn head(bytes: &[u8]) -> Option<Self> {
+        let head: [u32; 6] = std::array::from_fn(|n| bytes.get(n * 4..n * 4 + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())));
+        (head[0] == MAGIC).then_some(())?;
+        Some(Self { format: Format::from_code(head[1])?, size: [head[2], head[3]], levels: head[4], base: head[5] as usize, data: Vec::new() })
+    }
+    pub fn from_file(bytes: &[u8]) -> Option<Self> {
+        let (head, data) = bytes.split_at_checked(24)?;
+        let head: [u32; 6] = std::array::from_fn(|n| u32::from_le_bytes(head[n * 4..n * 4 + 4].try_into().unwrap()));
+        (head[0] == MAGIC).then_some(())?;
+        Some(Self { format: Format::from_code(head[1])?, size: [head[2], head[3]], levels: head[4], base: head[5] as usize, data: data.to_vec() })
+    }
+    /// From the raw levels `cook.py` writes: width, height, count, rgba8888.
+    pub fn from_raw(format: Format, raw: &[u8]) -> Self {
+        let word = |n: usize| u32::from_le_bytes(raw[n * 4..n * 4 + 4].try_into().unwrap());
+        let (size, count) = ([word(0), word(1)], word(2) as usize);
+        let mut at = 12;
+        let levels: Vec<Vec<u8>> = (0..count)
+            .map(|n| {
+                let [w, h] = size.map(|s| s as usize >> n);
+                let rgba = &raw[at..at + w * h * 4];
+                at += w * h * 4;
+                encode(format, [w, h], rgba)
+            })
+            .collect();
+        Self::new(format, size, &levels)
+    }
+}
+/// One level of rgba8888 in `format`'s elements.
+pub fn encode(format: Format, size: [usize; 2], rgba: &[u8]) -> Vec<u8> {
+    let texels = || rgba.chunks_exact(4).enumerate();
+    match format {
+        Format::Rgba8888 | Format::Raster8888 => rgba.to_vec(),
+        Format::Luminance => texels().map(|(_, p)| p[0]).collect(),
+        Format::LuminanceAlpha => texels().flat_map(|(_, p)| [p[0], p[1]]).collect(),
+        Format::Rgb565 => texels()
+            .flat_map(|(n, p)| {
+                // Ordered dither, so slopes do not step.
+                const BAYER: [f32; 16] = [0., 8., 2., 10., 12., 4., 14., 6., 3., 11., 1., 9., 15., 7., 13., 5.];
+                let d = (BAYER[n / size[0] % 4 * 4 + n % size[0] % 4] + 0.5) / 16.0;
+                let q = |v: u8, max: f32| (v as f32 / 255.0 * max + d).floor().min(max) as u16;
+                (q(p[0], 31.0) << 11 | q(p[1], 63.0) << 5 | q(p[2], 31.0)).to_le_bytes()
+            })
+            .collect(),
+        Format::Etc1 => crate::etc1::level(size, rgba),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Sampler {
     /// 0 repeat, 1 clamp, 2 mirror.
@@ -113,18 +204,22 @@ impl Default for Sampler {
         Self { wrap: [0; 2], nearest: false, bilinear: false }
     }
 }
+/// Bit of a texture's second word: a block's four rows come top first. Without
+/// it V3D reads them from the bottom up, for pictures with that origin.
+pub const ETC_FLIP: u32 = 1 << 19;
 pub fn config(format: Format, size: [u32; 2], levels: u32, level0: u32, s: Sampler) -> [u32; 3] {
     assert_eq!(level0 % 4096, 0);
     let min = match (levels > 1, s.nearest, s.bilinear) {
         (false, nearest, _) => nearest as u32,
         (true, true, _) => 2,
-        // Bilinear of the nearest level (3), or of two (5).
-        (true, false, bilinear) => if bilinear { 3 } else { 5 },
+        // Bilinear of the nearest level (4), or of two (5).
+        (true, false, bilinear) => if bilinear { 4 } else { 5 },
     };
     let code = format.code();
+    let flip = if format == Format::Etc1 { ETC_FLIP } else { 0 };
     [
         level0 | (code & 15) << 4 | (levels - 1),
-        (code >> 4) << 31 | (size[1] & 2047) << 20 | (size[0] & 2047) << 8 | (s.nearest as u32) << 7 | min << 4 | s.wrap[1] << 2 | s.wrap[0],
+        (code >> 4) << 31 | (size[1] & 2047) << 20 | (size[0] & 2047) << 8 | flip | (s.nearest as u32) << 7 | min << 4 | s.wrap[1] << 2 | s.wrap[0],
         0,
     ]
 }
