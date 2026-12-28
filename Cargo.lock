@@ -458,6 +458,11 @@ version = "0.1.0"
 source = "git+https://github.com/meshy-dev/ThreeRT?rev=dc22abbcdbfb201b02296eaadd5eec7e6fd738e4#dc22abbcdbfb201b02296eaadd5eec7e6fd738e4"
 
 [[package]]
+name = "threert-still"
+version = "0.1.0"
+source = "git+https://github.com/meshy-dev/ThreeRT?rev=306e156467ed3e252390b3021aa6bdaaa3f2f96b#306e156467ed3e252390b3021aa6bdaaa3f2f96b"
+
+[[package]]
 name = "threert-vc4"
 version = "0.1.0"
 dependencies = [
@@ -472,6 +477,7 @@ dependencies = [
  "pocket-ui-surface",
  "rquickjs",
  "threert-stats",
+ "threert-still",
 ]
 
 [[package]]

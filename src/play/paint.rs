@@ -15,7 +15,7 @@ use std::io;
 #[derive(Clone, Copy)]
 pub struct Slot<const N: usize>([Option<usize>; N]);
 impl<const N: usize> Slot<N> {
-    fn new(bundle: &Bundle, name: &str) -> Self {
+    pub fn new(bundle: &Bundle, name: &str) -> Self {
         let part = |n: usize| match N {
             1 => name.to_string(),
             9 => format!("{name}.{}{}", n / 3, n % 3),

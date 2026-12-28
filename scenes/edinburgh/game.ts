@@ -2,7 +2,7 @@
 //   walk.js   walk/play.ts and the modules behind it, through the entry its Vita
 //             build uses, and the light of walk/daylight.ts
 //   hud.js    walk/hud.tsx, its HUD, with the letters and styles in hud.pak
-//   bun scenes/edinburgh/game.ts <EdinburghRT checkout>
+//   bun scenes/edinburgh/game.ts <port>
 // THREERT is a checkout of ThreeRT with its packages installed, beside this
 // repository by default: its cli/src/hud.ts compiles a HUD, here as for every host.
 //
@@ -41,6 +41,8 @@ import * as T from "three/webgpu";
 import { seasons, site } from ${JSON.stringify(`${root}/walk/daylight.ts`)};
 import { game as walk } from ${JSON.stringify(`${root}/vita/aot/game.ts`)};
 import { session } from ${JSON.stringify(`${root}/walk/session.ts`)};
+import { motor } from ${JSON.stringify(`${root}/walk/traffic.ts`)};
+import { ultraRed, pearlWhite } from ${JSON.stringify(`${root}/walk/vehicle.ts`)};
 import { host, game } from "edinburgh:host";
 session.walk = walk;
 session.leave = host.leave;
@@ -65,9 +67,25 @@ function sky(s) {
   light[15] = scene.fog.density;
   for (let n = 0; n < 3; n++) light[16 + n] = light[n] * OVERHEAD[n] + light[3 + n] * AROUND[n];
 }
+/** A picture that somebody sets up: the camera, where the traveller stands, x of
+ * both cars in their lanes, and the hour. The street is empty but for them. */
+let photo;
+globalThis.photo = text => { photo = JSON.parse(text); walk.sky.key("Space"); };
+function arrange(s) {
+  const { eye, yaw, pitch, fov = 49, hero, head = 0, cars, steer = [0, 0] } = photo;
+  s.set([...eye, yaw, pitch, fov, hero[0], hero[1], host.elevation(hero[0], hero[1]), hero[2], 0, 0, photo.pose ?? 0, 0, head, 0]);
+  [ultraRed, pearlWhite].forEach((spec, n) => {
+    const p = motor({ elevation: host.elevation }, spec, cars[n]).advance(0, { x: 1e6, y: 0 });
+    s.set([p.x, p.y, p.z, p.yaw, p.pitch, p.roll, 0, photo.brakes ? 1 : 0], 32 + 8 * n);
+    s[144 + n] = steer[n];
+  });
+  s.fill(0, 48, 144);
+}
 globalThis.tick = (dt, buttons, lx, ly, rx, ry, jump) => {
   const { move, look } = session;
+  if (photo) Object.assign(walk.sky.state, photo.sky);
   game.tick(dt, buttons, lx || move.x, ly || move.y, rx || look.x, ry || look.y, jump);
+  if (photo) arrange(game.state);
   sky(game.state);
   host.emit(game.state, light);
 };

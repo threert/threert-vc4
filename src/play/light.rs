@@ -6,6 +6,7 @@ use super::{
     game::State,
 };
 use std::{f32::consts::PI, io};
+use threert_still::{Meter, Metering};
 
 /// Full scale of the street's emission: `GLOW` in cook.py.
 const LAMP: Vec3 = [1.0 / PI, 0.691 / PI, 0.417 / PI];
@@ -29,16 +30,27 @@ pub struct Air {
     /// Power of the arcade's lamps and of the street's.
     pub lamps: [f32; 2],
 }
+/// The walk's picture adapts to its own light, as walk/picture.ts of EdinburghRT
+/// asks of every renderer.
+const LIKE: Metering = Metering { grey: 0.103, least: 0.75, most: 3.16, brighten: 0.42, dim: 0.16 };
+/// Fits the display curve of materials.ts to the desktop's filmic one at its 1.065.
+const FILM: f32 = 0.959;
+/// `late`: pictures from the one that is measured to the next one. The light
+/// behind a grey is what materials.ts shows as that.
+pub fn meter(late: usize) -> Meter {
+    Meter::new(LIKE, late, |grey| {
+        let v = grey * grey;
+        let b = 0.3178 * v;
+        (b + (b * b + 4.0 * (1.0 - v) * 0.0217 * v).sqrt()) / (2.0 * (1.0 - v)) / FILM
+    })
+}
 fn mix(a: Vec3, b: Vec3, t: f32) -> Vec3 {
     std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t)
 }
 impl Air {
     pub fn new(state: &State, exposure: f32) -> Self {
         let l = &state.light;
-        // The picture adapts by about half of the change in light. 0.7575 fits
-        // the display curve of materials.ts to the filmic one.
-        let level = (l[17] + 0.35 * l[10] / PI).max(0.02);
-        let e = 0.7575 * exposure * (1.5 / level).powf(0.5).clamp(0.4, 3.4);
+        let e = FILM * exposure;
         let lit = |at: usize, by: f32| [l[at] * by * e, l[at + 1] * by * e, l[at + 2] * by * e];
         let late = ((state.hour() - 13.24) / 3.27).clamp(0.0, 1.0);
         let [street, arcade] = state.lamps();

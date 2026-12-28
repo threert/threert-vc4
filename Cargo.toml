@@ -2,6 +2,8 @@
 name = "threert-vc4"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/threert/threert-vc4"
 description = "Three.js TSL on VideoCore IV without OpenGL ES: own QPU code, control lists and KMS output"
 
 [[bin]]
@@ -14,6 +16,8 @@ drm = "0.14"
 rquickjs = { version = "0.14", features = ["classes"] }
 anyhow = "1"
 log = "0.4"
+# What of a prepared scene to draw, and to have in memory.
+threert-still = { git = "https://github.com/meshy-dev/ThreeRT", rev = "306e156467ed3e252390b3021aa6bdaaa3f2f96b" }
 # The HUD (src/ui): PocketJS lays out and draws a tree of components.
 pocket-drivers = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }
 pocket-mod = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }

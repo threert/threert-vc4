@@ -46,6 +46,26 @@ impl Area {
         let [i, j] = [(x - self.origin[0]) * self.scale, (y - self.origin[1]) * self.scale].map(|v| (v + 0.5).floor());
         if i < 0.0 || j < 0.0 || i >= self.size[0] as f32 || j >= self.size[1] as f32 { 0.0 } else { self.paving[j as usize * self.size[0] + i as usize] }
     }
+    /// The corners of the scene's triangles without those that lie under the
+    /// paving, all of them or two thirds, like the sides of a kerb. An eye below
+    /// the ground, where the mirror puts it, would see little else.
+    pub fn above(&self, scene: &Scene) -> Vec<u32> {
+        let mut corners = scene.corners.clone();
+        for (f, face) in corners.chunks_exact_mut(3).enumerate() {
+            let at = [0, 1, 2].map(|k| scene.corner(f as u32, k));
+            let ground = at.map(|p| self.paved(p[0], p[1]));
+            let most = ground.into_iter().fold(0.0, f32::max);
+            if most == 0.0 {
+                continue;
+            }
+            let over = [0, 1, 2].map(|k| at[k][2] - if ground[k] > 0.0 { ground[k] } else { most });
+            let (low, high) = over.into_iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v), h.max(v)));
+            if high < -0.05 || -low > 2.0 * high.max(0.05) {
+                face.fill(face[0]);
+            }
+        }
+        corners
+    }
     /// The plane the street lies in around (x, y): slopes and height.
     fn plane(&self, x: f32, y: f32, floor: f32) -> Vec3 {
         let slope = |a: f32, b: f32| {
@@ -150,9 +170,8 @@ mod kept {
 /// Which triangles of the finest level show from anywhere a camera goes, in the
 /// view or in the mirror: `seen.bin` has the sum of each one's corners in
 /// millimetres and the signs of its normal, by which `cook.py` knows it.
-pub fn seen(dir: &str, scene: &Scene, gpu: &Gpu, size: f32, every: usize) {
+pub fn seen(dir: &str, scene: &Scene, area: &Area, gpus: &[Gpu; 2], size: f32, every: usize) {
     const EYES: usize = 4;
-    let area = Area::load(&format!("{dir}/area.bin"));
     let parts = [WATER, WET].map(|end| scene.parts(&scene.pieces.iter().map(|p| if p.material < end || end == WATER && p.material == LAND { 0 } else { LEVELS }).collect::<Vec<_>>()));
     let corners = |f: usize| [0, 1, 2].map(|k| scene.corner(f as u32, k));
     let normal = |[a, b, c]: [Vec3; 3]| crate::cross(sub(b, a), sub(c, a));
@@ -160,7 +179,7 @@ pub fn seen(dir: &str, scene: &Scene, gpu: &Gpu, size: f32, every: usize) {
     for (n, (_, pixels)) in area.cells(size).iter().step_by(every).enumerate() {
         for (k, &at) in area.spread(pixels, EYES).iter().enumerate() {
             let stand = area.stand(at, HEIGHTS[(n * EYES + k) % HEIGHTS.len()]);
-            for (eye, parts) in [stand.eye, stand.mirrored(stand.eye)].into_iter().zip(&parts) {
+            for ((eye, parts), gpu) in [stand.eye, stand.mirrored(stand.eye)].into_iter().zip(&parts).zip(gpus) {
                 seen.iter_mut().zip(gpu.look(&[eye], parts)).for_each(|(seen, count)| *seen |= count > 0);
             }
         }
@@ -180,11 +199,13 @@ pub fn seen(dir: &str, scene: &Scene, gpu: &Gpu, size: f32, every: usize) {
 }
 
 /// Stands in every cell of `size` metres and keeps what shows in `shown.bin`.
-pub fn bake(dir: &str, scene: &Scene, gpu: &Gpu, size: f32, (near, every): (Option<[f32; 3]>, usize), check: usize, o: &Options) {
+/// With `again` it looks into the mirror alone, and keeps the rest.
+#[allow(clippy::too_many_arguments)]
+pub fn bake(dir: &str, scene: &Scene, area: &Area, gpus: &[Gpu; 2], size: f32, (near, every): (Option<[f32; 3]>, usize), check: usize, again: bool, o: &Options) {
     let start = std::time::Instant::now();
-    let area = Area::load(&format!("{dir}/area.bin"));
     let cells = area.cells(size);
-    let path = format!("{dir}/shown.bin");
+    let (whole, path) = (format!("{dir}/shown.bin"), format!("{dir}/{}.bin", if again { "again" } else { "shown" }));
+    let before: HashMap<[usize; 2], Cell> = if again { kept::all(&whole, scene).into_iter().map(|c| (c.at, c)).collect() } else { HashMap::new() };
     let done: HashSet<[usize; 2]> = kept::all(&path, scene).iter().map(|c| c.at).collect();
     let mut file = fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
     let focal = 360.0 / (LENS.0.to_radians() * 0.5).tan();
@@ -203,7 +224,10 @@ pub fn bake(dir: &str, scene: &Scene, gpu: &Gpu, size: f32, (near, every): (Opti
         // Dry ground at leisure; wet and dry ground within less; the mirror.
         let shown: [Shown; KINDS] = std::array::from_fn(|k| {
             let kind = (k == 2) as usize;
-            let (shown, most) = scene.see(gpu, &look(&stands, k == 2), &frames, focal, kind, [false..false, false..true, false..false][k].clone(), [o.budget[0], o.budget[1], o.mirror][k], o);
+            if let Some(c) = before.get(at).filter(|_| k < 2) {
+                return c.shown[k].clone();
+            }
+            let (shown, most) = scene.see(&gpus[kind], &look(&stands, k == 2), &frames, focal, kind, [false..false, false..true, false..false][k].clone(), [o.budget[0], o.budget[1], o.mirror][k], o);
             sums[k] += shown.iter().map(|s| s.2.len()).sum::<usize>();
             sums[k + KINDS] += most;
             worst[k] = worst[k].max(most);
@@ -215,7 +239,7 @@ pub fn bake(dir: &str, scene: &Scene, gpu: &Gpu, size: f32, (near, every): (Opti
             // What eyes elsewhere in the cell would miss.
             let others: Vec<Stand> = (0..check).map(|_| area.stand(pixels[random.below(pixels.len())], HEIGHTS[random.below(HEIGHTS.len())])).collect();
             for k in 0..KINDS {
-                holes[k] += scene.missed(gpu, &look(&others, k == 2), &shown[k]) as f64;
+                holes[k] += scene.missed(&gpus[(k == 2) as usize], &look(&others, k == 2), &shown[k]) as f64;
             }
         }
         kept::add(&mut file, scene, &Cell { at: *at, center, rise: scene.rise(center, &shown[0]), shown });
@@ -234,6 +258,9 @@ pub fn bake(dir: &str, scene: &Scene, gpu: &Gpu, size: f32, (near, every): (Opti
                 start.elapsed().as_secs_f32()
             );
         }
+    }
+    if again && near.is_none() && every == 1 {
+        fs::rename(path, whole).unwrap();
     }
 }
 

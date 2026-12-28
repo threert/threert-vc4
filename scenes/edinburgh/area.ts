@@ -1,7 +1,7 @@
 // Where the camera of EdinburghRT's walk can be, for `sight cell=...`: the
 // ground's height at every sixteenth of a metre that the traveller's camera can
 // reach from the start, and the height of the paving everywhere.
-//   bun scenes/edinburgh/area.ts <EdinburghRT checkout>
+//   bun scenes/edinburgh/area.ts <port>
 import { resolve } from "node:path";
 
 const root = resolve(process.argv[2]!);

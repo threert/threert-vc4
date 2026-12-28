@@ -2,6 +2,7 @@
 name = "sight"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Runs on the host: finds the triangles a walk can see and the detail each needs"
 
 [dependencies]

@@ -1,6 +1,6 @@
 // What the walk can do with less of, as the game declares it for every device
 // alike (walk/quality.json), for `src/play/stats.rs`: out/edinburgh/quality.json.
-//   bun scenes/edinburgh/quality.ts <EdinburghRT checkout>
+//   bun scenes/edinburgh/quality.ts <port>
 import { resolve } from "node:path";
 
 // The street and its textures are decided here, on the build machine: cook.py

@@ -1,7 +1,7 @@
 // The surface of both Model Y as EdinburghRT's Vita cook gathers it, and other
 // levels of what reflects most and least: out/edinburgh/cars.raw for
 // cars.py.
-//   node scenes/edinburgh/cars.mjs <EdinburghRT checkout>
+//   node scenes/edinburgh/cars.mjs <port>
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 

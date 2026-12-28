@@ -3,7 +3,7 @@ surface with their normals, and many of those lie on the rounded edge of a panel
 the reflection in the coat then bends over the whole panel. Here every vertex gets
 the normal that makes the reduced surface look like the original one, by least
 squares over points all over it. Number plates come forward, out of the bumper.
-    python scenes/edinburgh/cars.py <EdinburghRT checkout>
+    python scenes/edinburgh/cars.py <port>
 """
 import struct
 import sys

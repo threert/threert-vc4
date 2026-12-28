@@ -4,7 +4,8 @@
 //! cell, at the detail that spends the triangles where the pixels are. With
 //! `pack=1` it writes `city.bin` from that: `area.rs`. With `seen=1` it writes
 //! `seen.bin`: the triangles that show from anywhere. `cook.py scene` leaves out
-//! the others when it runs again.
+//! the others when it runs again. With `again=1` it looks into the mirror once
+//! more and keeps the rest of `shown.bin`.
 mod area;
 mod gpu;
 use gpu::{Gpu, Part};
@@ -350,7 +351,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let dir = args.next().expect("sight <directory> [name=value ...]");
     let mut o = Options { price: [15.0, 60.0], off: [3.5, 6.0], speck: [1.0, 5.0], seen: 3, eyes: 8, budget: [40_000, 20_500], mirror: 7_500, draw: 300, block: 1 << 13 };
-    let (mut cell, mut near, mut every, mut check, mut pack, mut seen) = (2.0, None, 1, 0, false, false);
+    let (mut cell, mut near, mut every, mut check, mut pack, mut seen, mut again) = (2.0, None, 1, 0, false, false, false);
     for arg in args {
         let (name, value) = arg.split_once('=').expect("name=value");
         let n: f32 = value.split(',').next().unwrap().parse().expect("a number");
@@ -373,6 +374,7 @@ fn main() {
             "check" => check = n as usize,
             "pack" => pack = n > 0.0,
             "seen" => seen = n > 0.0,
+            "again" => again = n > 0.0,
             "block" => o.block = n as usize,
             _ => panic!("no option {name}"),
         }
@@ -384,12 +386,14 @@ fn main() {
         area::pack(&dir, &scene, &bytes[rows], cell, &o);
         return println!("{:.0} s", start.elapsed().as_secs_f32());
     }
-    let gpu = Gpu::new(&scene.positions, &scene.corners);
+    let area = area::Area::load(&format!("{dir}/area.bin"));
+    // For the view and for the mirror.
+    let gpus = [&scene.corners, &area.above(&scene)].map(|corners| Gpu::new(&scene.positions, corners));
     if seen {
-        area::seen(&dir, &scene, &gpu, cell, every);
+        area::seen(&dir, &scene, &area, &gpus, cell, every);
         return println!("{:.0} s", start.elapsed().as_secs_f32());
     }
-    area::bake(&dir, &scene, &gpu, cell, (near, every), check, &o);
+    area::bake(&dir, &scene, &area, &gpus, cell, (near, every), check, again, &o);
 }
 
 struct Block {

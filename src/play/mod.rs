@@ -1,13 +1,13 @@
 //! EdinburghRT's walk "After the Rain" on bare V3D.
-mod camera;
+pub mod camera;
 mod cars;
-mod city;
+pub mod city;
 mod data;
 mod game;
 mod ground;
 mod light;
 mod over;
-mod paint;
+pub mod paint;
 mod people;
 mod stage;
 mod stats;
@@ -21,6 +21,7 @@ use crate::{
     soft::{Soft, Work},
 };
 use crate::ui::Down;
+use threert_still::Meter;
 use game::{button, Game, Input, State};
 use ground::Ground;
 use std::{io, sync::Arc, time::Instant};
@@ -98,15 +99,19 @@ struct Setup {
     rehearse: bool,
     frames: usize,
     controls: bool,
+    /// The guided walk again and again.
+    again: bool,
     /// Prints what V3D counts while it draws each still's view.
     counters: bool,
     /// From, to, and pictures a second of a film.
     film: Option<[f32; 3]>,
     out: String,
+    /// A file that says how a still is set up.
+    photo: Option<String>,
     o: Options,
 }
 fn setup(args: &[String]) -> io::Result<Setup> {
-    let mut s = Setup { script: Script::new(""), at: Vec::new(), soft: false, seconds: f32::INFINITY, trial: stats::Trial { state: Some("walk-quality.json".into()), ..Default::default() }, rehearse: false, frames: 2, controls: true, counters: false, film: None, out: "out/walk".into(), o: Options::default() };
+    let mut s = Setup { script: Script::new(""), at: Vec::new(), soft: false, seconds: f32::INFINITY, trial: stats::Trial { state: Some("walk-quality.json".into()), ..Default::default() }, rehearse: false, frames: 2, controls: true, again: false, counters: false, film: None, out: "out/walk".into(), photo: None, o: Options::default() };
     for arg in args {
         let (key, value) = arg.split_once('=').unwrap_or((arg, "1"));
         let all: Vec<f32> = value.split(',').filter_map(|v| v.parse().ok()).collect();
@@ -116,6 +121,7 @@ fn setup(args: &[String]) -> io::Result<Setup> {
             "at" => s.at = all,
             "film" => s.film = Some([n, all.get(1).copied().unwrap_or(n + 1.0), all.get(2).copied().unwrap_or(30.0)]),
             "out" => s.out = value.to_string(),
+            "photo" => s.photo = Some(value.to_string()),
             "mirror" => s.o.mirror = n > 0.0,
             "msaa" => s.o.multisample = n > 0.0,
             "turn" => s.o.turn = n,
@@ -136,6 +142,7 @@ fn setup(args: &[String]) -> io::Result<Setup> {
             "rehearse" => s.rehearse = n > 0.0,
             "frames" => s.frames = n as usize,
             "controls" => s.controls = n > 0.0,
+            "again" => s.again = n > 0.0,
             "counters" => s.counters = n > 0.0,
             name => s.o.set.push((name.to_string(), n)),
         }
@@ -159,6 +166,9 @@ fn stills(dir: &str, s: &Setup) -> io::Result<()> {
     };
     let ground = Arc::new(Ground::load(dir)?);
     let mut game = Game::new(dir, ground.clone(), s.controls)?;
+    if let Some(path) = &s.photo {
+        game.photo(&std::fs::read_to_string(path)?)?;
+    }
     let mut world = World::load(dir, &mut heap, ground, STREET, s.o.turn)?;
     let mut frame = Frame::new(&mut heap)?;
     let size = if s.o.turn != 0.0 { [720, 1280] } else { [1280, 720] };
@@ -191,6 +201,31 @@ fn stills(dir: &str, s: &Setup) -> io::Result<()> {
         };
         let target = Target { multisample: s.o.multisample, ..target };
         let start = Instant::now();
+        // A still that follows on nothing finds its light first.
+        let looks = if dt == 0.0 { 3 } else { 0 };
+        if looks > 0 {
+            world.meter.cut();
+        }
+        for pass in 0..looks {
+            let built = world.build(&heap.map, &mut frame, target, &state, dt, None, &s.o)?;
+            let wide = size[0] as usize;
+            let greys: Vec<u8> = match &mut machine {
+                Machine::Soft(soft) => {
+                    for list in &built.lists {
+                        soft.run(&heap.map, *list);
+                    }
+                    let pixels = &heap.map.bytes()[page..];
+                    Meter::places([wide, size[1] as usize], pass).map(|[x, y]| Meter::grey(std::array::from_fn(|k| pixels[(y * wide + x) * 4 + k]))).collect()
+                }
+                Machine::Block(v3d, panel) => {
+                    for lists in &built.lists {
+                        crate::bench::alone(v3d, *lists)?;
+                    }
+                    panel.greys(n % 2, pass)
+                }
+            };
+            world.meter.meter(0.0, greys.into_iter());
+        }
         let built = world.build(&heap.map, &mut frame, target, &state, dt, None, &s.o)?;
         let made = start.elapsed();
         let path = if s.film.is_some() { format!("{}-{n:05}.ppm", s.out) } else { format!("{}-{}.ppm", s.out, n + 1) };
@@ -354,7 +389,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
         return rehearse(&dir, &s);
     }
     if s.at.is_empty() && s.film.is_none() {
-        let show = stage::Show { seconds: s.seconds, frames: s.frames, controls: s.controls, script: s.script, trial: s.trial };
+        let show = stage::Show { seconds: s.seconds, frames: s.frames, controls: s.controls, script: s.script, again: s.again, trial: s.trial };
         return stage::run(&dir, &show, &s.o);
     }
     stills(&dir, &s)

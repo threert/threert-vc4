@@ -20,6 +20,11 @@ export interface Node {
 export class Graph {
   readonly nodes: Node[] = [];
   private seen = new Map<string, Node>();
+  /** `native` is for hardware that unpacks vertices, rounds, and knows a pixel's
+   *  centre: attributes are `name.component`, x and y are the centre's. */
+  constructor(readonly native = false) {}
+  /** Values that were vectors where the graph came from. */
+  readonly vectors: Node[][] = [];
 
   make(op: string, args: Node[], rest: Partial<Node> = {}): Node {
     const key = `${op}|${args.map((a) => a.id).join(",")}|${rest.word ?? ""}|${rest.key ?? ""}|${rest.part ?? ""}|${rest.cond ?? ""}`;
@@ -95,12 +100,14 @@ export class Graph {
   floor(a: Node): Node {
     const x = this.value(a);
     if (x !== undefined) return this.f(Math.floor(x));
+    if (this.native) return this.make("floor", [a]);
     const t = this.itof(this.ftoi(a));
     return this.select(this.sub(a, t), "ns", this.sub(t, this.f(1)), t);
   }
   fract(a: Node): Node {
     const x = this.value(a);
     if (x !== undefined) return this.f(x - Math.floor(x));
+    if (this.native) return this.make("fract", [a]);
     const d = this.sub(a, this.itof(this.ftoi(a)));
     return this.select(d, "ns", this.add(d, this.f(1)), d);
   }

@@ -3,9 +3,9 @@
 //! renderer on the one before that. A fourth looks at what they took and says
 //! what to change: `stats.rs`.
 use super::{
-    city::Scene,
-    game::Ahead,
+    game::{button, Ahead},
     ground::Ground,
+    light::meter,
     stats::{serve, Board, Counts, Device, Note, Reply, Shown, Took, Trial, Watch},
     world::{Frame, Options, World},
     Script, MEMORY, STREET,
@@ -24,12 +24,15 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use threert_still::Place;
 
 /// Seconds that one line of the report covers.
 const PART: f32 = 4.0;
 const LIMIT: Duration = Duration::from_millis(1500);
 /// Without a picture for so long, the program ends.
 const STUCK: Duration = Duration::from_secs(10);
+/// Seconds without a finger after which a walk that goes on by itself returns.
+const AGAIN: f32 = 20.0;
 /// So many fingers at once show and hide the statistics.
 const FINGERS: usize = 4;
 
@@ -39,7 +42,7 @@ struct Work {
     /// Refreshes of the panel from the picture before it.
     pace: u32,
     lists: Vec<[List; 2]>,
-    scene: Arc<Scene>,
+    scene: Arc<Place>,
 }
 #[derive(Default)]
 struct Part {
@@ -81,6 +84,9 @@ pub struct Show {
     pub frames: usize,
     pub controls: bool,
     pub script: Script,
+    /// Starts the guided walk by itself, and again whenever none runs and no
+    /// finger has touched the panel for a while.
+    pub again: bool,
     pub trial: Trial,
 }
 
@@ -90,6 +96,8 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
     let ground = Arc::new(Ground::load(dir)?);
     let game = Ahead::new(dir, ground.clone(), show.controls);
     let mut world = World::load(dir, &mut rig.heap, ground, STREET, o.turn)?;
+    // A frame's picture is there when its slot is free again.
+    world.meter = meter(show.frames);
     let mut frames: Vec<Frame> = (0..show.frames).map(|_| Frame::new(&mut rig.heap)).collect::<io::Result<_>>()?;
     let mut fingers = touch::Fingers::open(o.turn);
     let mut o = o.clone();
@@ -108,14 +116,14 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
     std::thread::scope(|scope| {
         let (to_bin, bins) = channel::<Vec<List>>();
         let (to_render, renders) = channel::<Work>();
-        let (free, freed) = channel::<(usize, Took)>();
+        let (free, freed) = channel::<(usize, Took, Vec<u8>)>();
         let (binned, from_bin) = channel::<(f32, u32)>();
         let (alive, pulse) = channel::<()>();
         let (note, notes) = channel::<Note>();
         let (reply, replies) = channel::<Reply>();
         let watcher = scope.spawn(move || serve(watch, board, map, picture, notes, reply));
         for slot in 0..frames.len() {
-            let _ = free.send((slot, Took::default()));
+            let _ = free.send((slot, Took::default(), Vec::new()));
         }
         let binner = scope.spawn(move || -> io::Result<()> {
             for lists in bins {
@@ -143,7 +151,7 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
             }
         });
         let renderer = scope.spawn(move || -> io::Result<()> {
-            for work in renders {
+            for (frame, work) in renders.iter().enumerate() {
                 let mut took = Took::default();
                 for (n, list) in work.lists.iter().enumerate() {
                     let start = Instant::now();
@@ -156,10 +164,11 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                 }
                 (took.bin, took.room) = from_bin.recv().unwrap_or_default();
                 drop(work.scene);
+                let greys = panel.greys(work.page, frame);
                 panel.flip_after(work.page, work.pace)?;
                 took.shown = panel.shown();
                 let _ = alive.send(());
-                if free.send((work.slot, took)).is_err() {
+                if free.send((work.slot, took, greys)).is_err() {
                     break;
                 }
             }
@@ -169,13 +178,14 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
             let (mut clock, mut count, mut part, mut from) = (0.0f32, 0, Part::default(), 0.0f32);
             let mut leave = false;
             let (mut lag, mut lent) = (0.0f32, 0);
+            let (mut untouched, mut touring) = (f32::MAX, false);
             // What the frame in each slot was built with, and the panel to show.
             let mut built_with = vec![(Counts::default(), 0.0f32, 0.0f32, 0.0f32); show.frames];
             let mut shown: Option<Shown> = None;
             let mut touches = 0;
             while start.elapsed().as_secs_f32() < show.seconds && !touch::stopped() && !leave {
                 let waiting = Instant::now();
-                let Ok((slot, mut took)) = freed.recv() else { break };
+                let Ok((slot, mut took, greys)) = freed.recv() else { break };
                 let waited = waiting.elapsed().as_secs_f32() * 1e3;
                 for Reply { orders, shown: new } in replies.try_iter() {
                     orders.into_iter().for_each(|(hand, n)| hand(&mut o, n));
@@ -200,25 +210,35 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                     fingers.update();
                     down = fingers.down();
                 }
-                let (input, more) = show.script.input(since, clock);
+                let (mut input, more) = show.script.input(since, clock);
                 down.extend(more);
+                untouched = if down.is_empty() { untouched + dt } else { 0.0 };
+                if show.again && !touring && untouched > AGAIN {
+                    input.buttons |= button::TOUR;
+                }
                 if down.len() >= FINGERS && touches < FINGERS {
                     let _ = note.send(Note::Toggle);
                 }
                 touches = down.len();
                 let (step, spent) = game.next(dt, input, down, o.load[1])?;
                 leave = step.leave;
+                let starts = !touring && step.state.touring();
+                touring = step.state.touring();
                 if let Some(change) = step.hud {
                     world.hud.update(map, change);
                 }
                 let page = count % targets.len();
                 let building = Instant::now();
+                world.meter.meter(dt, greys.into_iter());
                 let target = Target { multisample: o.multisample, ..targets[page] };
                 let built = world.build(map, &mut frames[slot], target, &step.state, dt, shown.as_ref(), &o)?;
                 // The frame that left this slot is the one that was timed.
                 let with = (built.counts, spent, building.elapsed().as_secs_f32() * 1e3, waited);
                 let (counts, game_took, build_took, wait_took) = std::mem::replace(&mut built_with[slot], with);
                 (took.game, took.build, took.wait) = (game_took, build_took, wait_took);
+                if show.again && starts {
+                    world.home = Some(world.here);
+                }
                 part.triangles += counts.triangles;
                 count += 1;
                 if counts.count > 0 {
