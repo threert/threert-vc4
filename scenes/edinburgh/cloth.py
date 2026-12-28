@@ -2,7 +2,7 @@
 compressed ones EdinburghRT's Vita cook made (`edrt-cloth.bin`) and writes raw
 levels for `vc4rt tex`.
 
-    uv run --with numpy python scenes/edinburgh/cloth.py <EdinburghRT checkout>
+    uv run --with numpy python scenes/edinburgh/cloth.py <port>
 """
 
 import struct

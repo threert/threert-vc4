@@ -1,15 +1,15 @@
 // The street's materials for the PlayStation Vita: the ones of materials.ts and
-// models.ts as Cg, compiled by the Vita of an EdinburghRT checkout.
-//   bun scenes/edinburgh/vita.ts <EdinburghRT checkout> [material...] [--show]
+// models.ts as Cg, compiled by the Vita of the port (README.md).
+//   bun scenes/edinburgh/vita.ts <port> [material...] [--show]
 // See vita/cg.ts there for how its compiler starts. Without names of materials it
-// writes all of them to out/vita/edrt-materials.bin of the checkout.
+// writes all of them to out/vita/edrt-materials.bin of the port.
 import { mkdirSync } from "node:fs";
 import { bundleCg, compileCg, type CgMaterial } from "../../compiler/src/cg.ts";
 import { materials } from "./materials.ts";
 
 const args = process.argv.slice(2), show = args.includes("--show");
 const [root, ...only] = args.filter((a) => !a.startsWith("--"));
-if (!root) throw new Error("An EdinburghRT checkout, please.");
+if (!root) throw new Error("The port, please: console/ports/edinburgh of ThreeRT.");
 const out = `${root}/out/vita`;
 
 const made: CgMaterial[] = [];

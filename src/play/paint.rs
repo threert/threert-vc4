@@ -4,7 +4,7 @@ use super::{
     light::{Air, Lit},
 };
 use crate::{
-    bundle::Bundle,
+    bundle::{Bundle, Material},
     gpu::{Arena, Env, Mesh, Pass, Target},
     mem::Heap,
     texture::{Sampler, Texture},
@@ -57,8 +57,13 @@ pub struct Paint {
     pub env: Env,
     pub slots: Slots,
     weights: [Option<usize>; 4],
-    /// Slot of the traveller's and the crowd's cloth.
+    /// Slots of the traveller's and the crowd's cloth, and of the statistics.
     cloth: Option<usize>,
+    panel: Option<usize>,
+    /// What draws in place of each material into a picture with one sample to a
+    /// pixel: a program that blends reads as many as there are.
+    one: Vec<usize>,
+    single: bool,
     /// Indices of a run of quads: 0 1 2, 2 1 3 and so on.
     quads: u32,
 }
@@ -84,8 +89,10 @@ impl Paint {
         }
         let quads: Vec<u8> = (0..QUADS as u16).flat_map(|n| [0, 1, 2, 2, 1, 3].map(|k| n * 4 + k)).flat_map(u16::to_le_bytes).collect();
         let quads = heap.upload(&quads, 16)?.bus;
+        let named = |name: String| bundle.materials.iter().position(|m| m.name == name);
+        let one = bundle.materials.iter().enumerate().map(|(n, m)| named(format!("{}.one", m.name)).unwrap_or(n)).collect();
         let weights = std::array::from_fn(|n| bundle.name(&format!("weight.{n}")));
-        Ok(Self { slots: Slots::new(&bundle), weights, cloth: bundle.name("cloth"), env, quads, bundle })
+        Ok(Self { slots: Slots::new(&bundle), weights, cloth: bundle.name("cloth"), panel: bundle.name("panel"), one, single: false, env, quads, bundle })
     }
     /// Loads one more texture that only a draw's own configuration names.
     pub fn picture(&mut self, dir: &str, name: &str, heap: &mut Heap) -> io::Result<[u32; 3]> {
@@ -104,6 +111,7 @@ impl Paint {
     }
     /// What the programs know of the picture they draw into.
     pub fn target(&mut self, target: &Target) {
+        self.single = !target.multisample;
         self.set("depthA", 0.5 + 0.5 * Camera::DEPTH[0]);
         self.set("depthB", 0.5 * Camera::DEPTH[1]);
         self.set("screen.invX", 1.0 / target.size[0] as f32);
@@ -139,7 +147,18 @@ impl Paint {
             self.env.textures[n] = cloth;
         }
     }
+    pub fn show(&mut self, panel: [u32; 3]) {
+        if let Some(n) = self.panel {
+            self.env.textures[n] = panel;
+        }
+    }
+    /// The program of this name for the picture's samples.
+    pub fn material(&self, name: &str) -> &Material {
+        let n = self.bundle.material(name);
+        &self.bundle.materials[if self.single { self.one[n] } else { n }]
+    }
     pub fn draw(&mut self, pass: &mut Pass, arena: &mut Arena, material: usize, mesh: &Mesh) -> io::Result<()> {
+        let material = if self.single { self.one[material] } else { material };
         pass.draw(arena, &self.bundle.materials[material], &self.env, mesh)
     }
     /// Sprites, four corners each.

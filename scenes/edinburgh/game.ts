@@ -2,7 +2,7 @@
 //   walk.js   walk/play.ts and the modules behind it, through the entry its Vita
 //             build uses, and the light of walk/daylight.ts
 //   hud.js    walk/hud.tsx, its HUD, with the letters and styles in hud.pak
-//   bun scenes/edinburgh/game.ts <EdinburghRT checkout>
+//   bun scenes/edinburgh/game.ts <port>
 // THREERT is a checkout of ThreeRT with its packages installed, beside this
 // repository by default: its cli/src/hud.ts compiles a HUD, here as for every host.
 //

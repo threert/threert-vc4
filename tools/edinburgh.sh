@@ -1,11 +1,12 @@
 #!/bin/sh
-# tools/edinburgh.sh <EdinburghRT checkout>: makes everything the walk reads in
-# out/edinburgh. The checkout needs the output of its own Vita cook (out/vita).
+# tools/edinburgh.sh <port>: makes everything the walk reads in
+# out/edinburgh. The port is console/ports/edinburgh of ThreeRT, with the game linked
+# into it and the output of its Vita cook (out/vita).
 # Takes about 40 minutes on an M-series Mac; most of it is `sight`, which goes on
 # where it stopped.
 set -e
 cd "$(dirname "$0")/.."
-root=${1:?an EdinburghRT checkout}
+root=${1:?console/ports/edinburgh of a ThreeRT checkout}
 python() { uv run -q --with numpy --with scipy --with pillow --with meshoptimizer --with resvg-py python "$@"; }
 rt=target/release/vc4rt
 out=out/edinburgh
@@ -14,8 +15,10 @@ cargo build --release
 mkdir -p $out
 for name in rig1 rig2 rig3 rig4 actors light district paths; do cp "$root/out/vita/edrt-$name.bin" $out/$name.bin; done
 
-# The game's script, where a camera can be, and the programs.
+# The game's script, what it can do with less of, where a camera can be, and the
+# programs.
 bun scenes/edinburgh/game.ts "$root"
+bun scenes/edinburgh/quality.ts "$root"
 bun scenes/edinburgh/area.ts "$root"
 # A longer search for a schedule saves 2 to 4 instructions of a hundred.
 TRIALS=3000 bun scenes/edinburgh/materials.ts

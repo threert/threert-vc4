@@ -3,7 +3,7 @@ materials.ts and models.ts read, which are the CardputerZero's as well.
 
 The Vita keeps its own pieces, levels of detail and visibility, so every batch has
 its vertices and indices in the order they had. The files it adds to `out/vita` of
-the checkout:
+the port:
 
     edrt-street.bin   the header of edrt-city.bin, with vertices of 20 bytes
     edrt-stones*.bin  the batches
@@ -12,7 +12,7 @@ the checkout:
     edrt-cars.bin     cars and umbrellas, from rigid.bin of cars.py
 
     uv run --with numpy --with scipy --with pillow --with meshoptimizer --with resvg-py \\
-        python scenes/edinburgh/vita.py <EdinburghRT checkout> [scene] [maps]
+        python scenes/edinburgh/vita.py <port> [scene] [maps]
 """
 
 import struct

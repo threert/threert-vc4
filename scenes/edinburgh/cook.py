@@ -1,13 +1,13 @@
 """The EdinburghRT street for the CardputerZero.
 
-Reads the survey that EdinburghRT's Vita cook made (`out/vita` of that
-checkout: batches and light transport) and writes `out/edinburgh/pieces.bin`,
+Reads the survey that the Vita's cook made (`out/vita` of the port, see
+README.md: batches and light transport) and writes `out/edinburgh/pieces.bin`,
 from which `sight` makes `city.bin`, plus each texture's levels as raw RGBA for
 `vc4rt etc1`. Light goes back from the Vita's display curve to linear values,
 stored as square roots. Vertices gain the direction of the lamps' light and an
 emission.
 
-    uv run --with numpy --with scipy --with pillow --with meshoptimizer python cook.py <EdinburghRT checkout>
+    uv run --with numpy --with scipy --with pillow --with meshoptimizer python cook.py <port>
 """
 
 import json
