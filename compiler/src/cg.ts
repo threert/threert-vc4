@@ -617,9 +617,10 @@ const PICTURES: Record<string, number> = { mirror: 9, soft: 10, over: 11 };
  *  called `over` is the one of all shadows around the eye, from above, and a node's program that draws a `shadow` into that counts
  *  `offset` from the ground below it: so far that is below the node's own origin. One
  *  called `mirror` is the picture of what the view's plane mirrors, and a program that is `mirrored` draws into that: it
- *  leaves out what is below the plane. `soft` is that picture as something rough mirrors it. */
-export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" | "node" | "shadow" = "part", mirrored = false): RsxMaterial {
-  const still = place === "part" || place === "sky";
+ *  leaves out what is below the plane. `soft` is that picture as something rough mirrors it. A `sheet` is all of a picture, made
+ *  from one other: the renderer has the vertices for that. */
+export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" | "node" | "shadow" | "sheet" = "part", mirrored = false): RsxMaterial {
+  const still = place === "part" || place === "sky" || place === "sheet";
   const { slots, pixels, attributes, strides, blend, depth, shape, moved, ...write } = stages(m, 8, true, !still ? /^(node[0-3]|poses)\./ : undefined);
   const stride = strides.pop()!, posed = strides[0] ?? 0;
   if (shape !== "triangles" || (posed && (still || strides.some((s) => s !== posed)))) throw new Error(`${m.name}: the PS3 draws triangles, of vertices in one row, or of a node with poses that are all alike`);
@@ -650,10 +651,11 @@ export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" |
     // The sky has no place that could be below it.
     ...(mirrored ? [place === "sky" ? "above = 1;" : `above = over_mirror(${way});`] : []),
   ]);
-  const inputs = [...slots.map(input), ...(pixels ? ["float4 pixel : WPOS"] : []), ...all.map((s) => `uniform sampler2D s_${identifier(s)} : TEXUNIT${PICTURES[s] ?? samplers.indexOf(s)}`)];
+  if (place === "sheet" && (slots.length || all.length !== 1)) throw new Error(`${m.name}: more than one picture`);
+  const inputs = [...slots.map(input), ...(pixels ? ["float4 pixel : WPOS"] : []), ...all.map((s) => `uniform sampler2D s_${identifier(s)} : TEXUNIT${place === "sheet" ? 0 : PICTURES[s] ?? samplers.indexOf(s)}`)];
   return {
     name: m.name, stride, posed, samplers, blend, depth, cost: { vertex: vs.cost, fragment: fs.cost },
-    vertex: `#define VERTEX\n#include "engine.cg"\n${mirrored ? '#include "mirror.cg"\n' : ""}${v.declared()}${vertex}`, fragment: `${f.declared()}${program("half4", inputs, " : COLOR", fs.lines)}`,
+    vertex: place === "sheet" ? "" : `#define VERTEX\n#include "engine.cg"\n${mirrored ? '#include "mirror.cg"\n' : ""}${v.declared()}${vertex}`, fragment: `${f.declared()}${program("half4", inputs, " : COLOR", fs.lines)}`,
     attributes: attributes.map(({ name, stream, offset, format, size, register }) => ({ name, register, key: posed && stream < strides.length ? stream + 1 : 0, offset, format, size })), params: [...params],
   };
 }
