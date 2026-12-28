@@ -161,7 +161,7 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
                 let building = Instant::now();
                 script.frame(dt, pad)?;
                 let page = count % targets.len();
-                let built = scene.build(map, &mut frames[slot], targets[page], &script.app.borrow(), dt, s.turn)?;
+                let built = scene.build(map, &mut frames[slot], Target { multisample: s.smooth, ..targets[page] }, &script.app.borrow(), dt, s.turn)?;
                 let took = [building.elapsed().as_secs_f32() * 1e3, bin, mirror, view];
                 for (k, ms) in took.into_iter().enumerate() {
                     sum[k] += ms;

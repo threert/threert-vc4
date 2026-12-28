@@ -92,6 +92,8 @@ pub struct Scene {
     map: Option<usize>,
     /// By the scene's materials: the program of each, and its map.
     materials: Vec<Dress>,
+    /// What draws in place of each program into a picture with one sample to a pixel.
+    one: Vec<usize>,
     still: Arc<Still>,
     stream: Stream,
     blocks: [Arc<Vec<crate::mem::Block>>; 2],
@@ -148,6 +150,8 @@ impl Scene {
         let (vertices, indices) = sky[12..].split_at((count * stride) as usize);
         let sky = ([program("sky")?, program("sky.m")?], Mesh { vertices: heap.upload(vertices, 16)?.bus, indices: heap.upload(indices, 16)?.bus, stride, count: corners, last: count - 1, ..Default::default() });
 
+        let one = bundle.materials.iter().enumerate().map(|(n, m)| program(&format!("{}.one", m.name)).unwrap_or(n)).collect();
+
         // The view alone, and with what the ground mirrors.
         let sets = &VIEWS[..if still.views.len() > VIEWS[1][1] { 2 } else { 1 }];
         let mut env = Env::new(&bundle);
@@ -183,7 +187,7 @@ impl Scene {
         node.iter().chain([&poses]).for_each(|slot| slot.put(&mut env, [0.0; 4]));
         Ok(Self {
             env, bodies, dressed, models, node, poses, moving: Vec::new(), unit: Slot::new(&bundle, "unit"), offset: Slot::new(&bundle, "offset"), clip: Slot::new(&bundle, "clip"), map: bundle.name("map"),
-            bundle, materials, still, stream, blocks, boxes, sky, mirror, over, above: Above::default(), before: None, choice: Choice::default(),
+            bundle, one, materials, still, stream, blocks, boxes, sky, mirror, over, above: Above::default(), before: None, choice: Choice::default(),
         })
     }
     /// The picture that the script asked for, `dt` seconds after the last one.
@@ -349,6 +353,7 @@ impl Scene {
         let mut more = [(0, 0); 4];
         more.iter_mut().zip(buffers).for_each(|(to, from)| *to = from);
         let it = Mesh { vertices, stride, more, indices: self.models + m.indices, count: m.count, last: mesh.count - 1, ..Default::default() };
+        let program = if pass.target.multisample { program } else { self.one[program] };
         pass.draw(arena, &self.bundle.materials[program], &self.env, &it)
     }
     /// Places made so far, bytes read for them, and pictures that had to do with the place beside theirs.

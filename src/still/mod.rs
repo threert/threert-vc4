@@ -32,6 +32,8 @@ struct Setup {
     /// Bytes for the GPU in all, and what of it holds vertices.
     memory: [usize; 2],
     seconds: f32,
+    /// Four samples to a pixel of the view.
+    smooth: bool,
     /// Refreshes of the panel to a frame.
     pace: u32,
     out: String,
@@ -48,7 +50,7 @@ fn button(name: &str) -> Option<u32> {
     names.iter().find(|(n, _)| *n == name).map(|(_, bit)| *bit)
 }
 fn setup(args: &[String]) -> io::Result<Setup> {
-    let mut s = Setup { at: Vec::new(), press: Vec::new(), soft: false, turn: 0.0, memory: [196 << 20, 96 << 20], seconds: f32::INFINITY, pace: 2, out: "still".into() };
+    let mut s = Setup { at: Vec::new(), press: Vec::new(), soft: false, turn: 0.0, memory: [196 << 20, 96 << 20], seconds: f32::INFINITY, smooth: true, pace: 2, out: "still".into() };
     for arg in args {
         let bad = || io::Error::other(format!("what is {arg}?"));
         let (key, value) = arg.split_once('=').ok_or_else(bad)?;
@@ -68,6 +70,7 @@ fn setup(args: &[String]) -> io::Result<Setup> {
             "turn" => s.turn = n.ok_or_else(bad)?,
             "memory" => s.memory[1] = (n.ok_or_else(bad)? as usize) << 20,
             "seconds" => s.seconds = n.ok_or_else(bad)?,
+            "smooth" => s.smooth = n.ok_or_else(bad)? > 0.0,
             "pace" => s.pace = n.ok_or_else(bad)? as u32,
             "out" => s.out = value.to_string(),
             _ => return Err(bad()),
@@ -106,6 +109,7 @@ fn stills(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
             t += TICK;
         }
         let target = rig.as_ref().map_or_else(|| Target::new(BUS_ALIAS + page as u32, size), |(_, panel)| panel.target(n % 2));
+        let target = Target { multisample: s.smooth, ..target };
         // The eye gets used to what it sees before the picture is taken.
         for look in 0..LOOKS {
             let built = scene.build(&heap.map, &mut frame, target, &script.app.borrow(), 0.0, s.turn)?;
@@ -160,7 +164,7 @@ fn stills(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
 }
 
 pub fn run(args: &[String]) -> io::Result<()> {
-    let (dir, rest) = args.split_first().ok_or_else(|| io::Error::other("still <dir> [at=1,20] [press=right@2-2.5] [soft=1] [turn=1] [memory=96] [seconds=60] [pace=2] [out=still]"))?;
+    let (dir, rest) = args.split_first().ok_or_else(|| io::Error::other("still <dir> [at=1,20] [press=right@2-2.5] [soft=1] [turn=1] [memory=96] [seconds=60] [smooth=0] [pace=2] [out=still]"))?;
     let (s, mut stack) = (setup(rest)?, 0u64);
     if s.at.is_empty() {
         return live::run(dir, &s, &mut stack);
