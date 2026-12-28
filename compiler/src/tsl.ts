@@ -883,7 +883,7 @@ export function material(m: Nodes): Material & { link: Link } {
       const clip = (m.clip ? t.trace(m.clip) : t.clip(t.position())) as [Node, Node, Node, Node];
       const varyings: Record<string, Node> = {};
       for (const v of link.varyings.values()) v.compute(t).forEach((n, i) => { varyings[`${v.key}.${i}`] = n; });
-      return { clip, varyings, perspective: m.perspective && !m.clip, pointSize: m.pointSize === undefined ? undefined : t.one(m.pointSize) };
+      return { clip, varyings, perspective: m.perspective && !m.clip, pointSize: m.pointSize === undefined ? undefined : t.one(m.pointSize), position: t.moved };
     },
   };
 }

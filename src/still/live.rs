@@ -53,8 +53,8 @@ struct Work {
     page: usize,
     built: Built,
 }
-/// Milliseconds of binning and of rendering.
-type Took = [f32; 2];
+/// Milliseconds of binning, and of rendering the mirror and the view.
+type Took = [f32; 3];
 
 pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
     touch::catch_signals();
@@ -72,7 +72,7 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
     script.frame(0.0, Pad::default())?;
 
     std::thread::scope(|scope| {
-        let (to_bin, bins) = channel::<List>();
+        let (to_bin, bins) = channel::<Vec<List>>();
         let (to_render, renders) = channel::<Work>();
         let (free, freed) = channel::<(usize, Took)>();
         let (binned, from_bin) = channel::<f32>();
@@ -81,11 +81,14 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
             let _ = free.send((slot, Took::default()));
         }
         let binner = scope.spawn(move || -> io::Result<()> {
-            for list in bins {
+            for lists in bins {
                 v3d.clear_caches();
-                let (start, next) = (Instant::now(), v3d.flushes().wrapping_add(1));
-                v3d.run(0, list.start, list.end);
-                v3d.wait_flush(next, LIMIT)?;
+                let start = Instant::now();
+                for list in lists {
+                    let next = v3d.flushes().wrapping_add(1);
+                    v3d.run(0, list.start, list.end);
+                    v3d.wait_flush(next, LIMIT)?;
+                }
                 let _ = binned.send(start.elapsed().as_secs_f32() * 1e3);
             }
             Ok(())
@@ -103,13 +106,18 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
         });
         let renderer = scope.spawn(move || -> io::Result<()> {
             for work in renders {
-                let start = Instant::now();
-                v3d.clear_caches();
-                let next = v3d.frames().wrapping_add(1);
-                let [_, list] = work.built.lists;
-                v3d.run(1, list.start, list.end);
-                v3d.wait_frame(next, LIMIT)?;
-                let took = [from_bin.recv().unwrap_or_default(), start.elapsed().as_secs_f32() * 1e3];
+                let mut took = Took::default();
+                let view = work.built.lists.len() - 1;
+                for (n, [_, list]) in work.built.lists.iter().enumerate() {
+                    let start = Instant::now();
+                    // The view reads the mirror's picture, that is in memory now.
+                    v3d.clear_caches();
+                    let next = v3d.frames().wrapping_add(1);
+                    v3d.run(1, list.start, list.end);
+                    v3d.wait_frame(next, LIMIT)?;
+                    took[if n == view { 2 } else { 1 }] = start.elapsed().as_secs_f32() * 1e3;
+                }
+                took[0] = from_bin.recv().unwrap_or_default();
                 // Its place may go now.
                 drop(work.built);
                 panel.flip_after(work.page, pace)?;
@@ -124,9 +132,9 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
         let mut make = || -> io::Result<()> {
             let (mut clock, mut count) = (0.0f32, 0usize);
             // Of the report: when it began, its frames, their milliseconds, the most of them, and their triangles.
-            let (mut from, mut some, mut sum, mut most, mut triangles) = (0.0f32, 0usize, [0.0f32; 3], [0.0f32; 3], 0usize);
+            let (mut from, mut some, mut sum, mut most, mut triangles) = (0.0f32, 0usize, [0.0f32; 4], [0.0f32; 4], 0usize);
             while start.elapsed().as_secs_f32() < s.seconds && !touch::stopped() && !script.app.borrow().leave {
-                let Ok((slot, [bin, render])) = freed.recv() else { break };
+                let Ok((slot, [bin, mirror, view])) = freed.recv() else { break };
                 // Even steps of time for even steps on the panel.
                 let now = start.elapsed().as_secs_f32();
                 let even = pace > 0 && (now - clock - step).abs() < 2.5 * step;
@@ -141,7 +149,7 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
                 script.frame(dt, pad)?;
                 let page = count % targets.len();
                 let built = scene.build(map, &mut frames[slot], targets[page], &script.app.borrow(), dt, s.turn)?;
-                let took = [building.elapsed().as_secs_f32() * 1e3, bin, render];
+                let took = [building.elapsed().as_secs_f32() * 1e3, bin, mirror, view];
                 for (k, ms) in took.into_iter().enumerate() {
                     sum[k] += ms;
                     most[k] = most[k].max(ms);
@@ -149,10 +157,10 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
                 (count, some, triangles) = (count + 1, some + 1, triangles + built.triangles);
                 if now - from > PART {
                     let mean = sum.map(|ms| ms / some as f32);
-                    println!("{from:6.1} s: {:.1} fps; ms mean (most): build {:.1} ({:.1}), bin {:.1} ({:.1}), view {:.1} ({:.1}); {} triangles", some as f32 / (now - from), mean[0], most[0], mean[1], most[1], mean[2], most[2], triangles / some);
-                    (from, some, sum, most, triangles) = (now, 0, [0.0; 3], [0.0; 3], 0);
+                    println!("{from:6.1} s: {:.1} fps; ms mean (most): build {:.1} ({:.1}), bin {:.1} ({:.1}), mirror {:.1} ({:.1}), view {:.1} ({:.1}); {} triangles", some as f32 / (now - from), mean[0], most[0], mean[1], most[1], mean[2], most[2], mean[3], most[3], triangles / some);
+                    (from, some, sum, most, triangles) = (now, 0, [0.0; 4], [0.0; 4], 0);
                 }
-                if to_bin.send(built.lists[0]).is_err() || to_render.send(Work { slot, page, built }).is_err() {
+                if to_bin.send(built.lists.iter().map(|[bin, _]| *bin).collect()).is_err() || to_render.send(Work { slot, page, built }).is_err() {
                     break;
                 }
                 script.rest();

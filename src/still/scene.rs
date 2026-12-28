@@ -9,13 +9,15 @@ use crate::{
         city::Slots,
         paint::Slot,
     },
-    texture::{Sampler, Texture},
+    texture::{self, Format, Sampler, Texture},
 };
 use std::{collections::HashMap, fs::File, io, sync::Arc};
-use threert_still::{App, Bodies, Choice, Key, Moving, Place, Still, Stream};
+use threert_still::{App, Bodies, Choice, Key, Look, Moving, Place, Shot, Still, Stream};
 
 /// Places in memory: those around the camera, and those of the frames on their way.
 const PLACES: usize = 14;
+/// The picture of what wet ground mirrors, for a panel that lies: smaller than the view, and nobody sees it clearly.
+const MIRROR: [u32; 2] = [640, 384];
 
 /// What a number of the programs is until somebody gives it.
 const NOBODY: u32 = 0x7fc0_dead;
@@ -23,23 +25,59 @@ const NOBODY: u32 = 0x7fc0_dead;
 /// Memory for the lists of one frame while the GPU works on them.
 pub struct Frame {
     pub arena: Arena,
-    tiles: Tiles,
+    /// Of the view and of the mirror.
+    tiles: [Tiles; 2],
 }
 impl Frame {
     pub fn new(heap: &mut Heap) -> io::Result<Self> {
-        Ok(Self { arena: Arena::new(heap, 3 << 19)?, tiles: Tiles::new(heap, 12 << 20)? })
+        Ok(Self { arena: Arena::new(heap, 3 << 19)?, tiles: [Tiles::new(heap, 12 << 20)?, Tiles::new(heap, 4 << 20)?] })
     }
 }
 /// A frame to draw. Whoever waits for the GPU lets go of `place` then.
 pub struct Built {
-    pub lists: [List; 2],
+    /// To bin and to render, for each pass: that of the view is the last.
+    pub lists: Vec<[List; 2]>,
     pub place: Arc<Place>,
     pub draws: usize,
     pub triangles: usize,
+    /// Of those, in the mirror.
+    pub mirrored: usize,
 }
 
-/// A program, and its map.
-type Dress = (usize, Option<[u32; 3]>);
+/// How something is drawn: the programs for the view, for that while nothing mirrors, and for the mirror, and its map.
+struct Dress {
+    programs: [Option<usize>; 3],
+    map: Option<[u32; 3]>,
+}
+impl Dress {
+    fn program(&self, pass: Kind) -> Option<usize> {
+        self.programs[pass as usize]
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// With ground that mirrors, and without.
+    View,
+    Dry,
+    Mirror,
+}
+/// One of a frame's pictures: what it is of, and its camera.
+struct Sight {
+    kind: Kind,
+    shot: Shot,
+    aspect: f32,
+    turn: f32,
+}
+impl Sight {
+    fn of(&self, shot: &Shot) -> Camera {
+        Camera::of(shot, self.aspect, self.turn)
+    }
+    /// The picture's first row is its top one, so what faces the camera runs the other way round. Both sides of a sheet are
+    /// there, a millimetre apart. In a mirror backs count too: at house fronts with nothing behind them.
+    fn sides(&self) -> u32 {
+        if self.kind == Kind::Mirror { gpu::FRONT | gpu::BACK } else { gpu::BACK }
+    }
+}
 
 pub struct Scene {
     bundle: Bundle,
@@ -54,7 +92,9 @@ pub struct Scene {
     stream: Stream,
     blocks: [Arc<Vec<crate::mem::Block>>; 2],
     boxes: Vec<(Vec3, Vec3)>,
-    sky: (usize, Mesh),
+    sky: ([usize; 2], Mesh),
+    /// Where the picture of the mirror goes, and its texture; for a scene where nothing gets wet there is none.
+    mirror: Option<(u32, usize)>,
     /// What moves: its models, how each mesh is drawn, and where they are for the GPU.
     bodies: Bodies,
     dressed: Vec<Dress>,
@@ -75,16 +115,20 @@ impl Scene {
         let bytes = read("bodies.bin")?;
         let (bodies, data) = Bodies::read(&bytes).map_err(io::Error::other)?;
         let models = if data.is_empty() { 0 } else { heap.upload(data, 16)?.bus };
-        // "mapped:wall" is the program `mapped` with the map of `wall`.
         let mut known: HashMap<String, [u32; 3]> = HashMap::new();
-        let mut dress = |name: &str| -> io::Result<Dress> {
-            let (name, key) = name.split_once(':').unwrap_or((name, ""));
-            if !key.is_empty() && !known.contains_key(key) {
-                let texture = Texture::from_file(&read(&format!("{key}.tex"))?).ok_or_else(|| io::Error::other(format!("{key}.tex")))?;
-                let bus = heap.upload(&texture.data, 4096)?.bus;
-                known.insert(key.to_string(), texture.config(bus, Sampler { bilinear: true, ..Default::default() }));
+        let mut map = |key: &str, heap: &mut Heap| -> io::Result<[u32; 3]> {
+            if let Some(map) = known.get(key) {
+                return Ok(*map);
             }
-            Ok((program(name)?, known.get(key).copied()))
+            let texture = Texture::from_file(&read(&format!("{key}.tex"))?).ok_or_else(|| io::Error::other(format!("{key}.tex")))?;
+            let bus = heap.upload(&texture.data, 4096)?.bus;
+            let made = texture.config(bus, Sampler { bilinear: true, ..Default::default() });
+            known.insert(key.to_string(), made);
+            Ok(made)
+        };
+        let mut dress = |name: &str| -> io::Result<Dress> {
+            let look = Look::of(name);
+            Ok(Dress { programs: [Some(program(look.view)?), Some(program(look.dry)?), look.mirrored.map(|name| program(&name)).transpose()?], map: look.map.map(|key| map(key, heap)).transpose()? })
         };
         let materials = still.materials.iter().map(|name| dress(name)).collect::<io::Result<Vec<_>>>()?;
         let dressed = bodies.meshes.iter().map(|m| dress(&m.material)).collect::<io::Result<Vec<_>>>()?;
@@ -92,42 +136,54 @@ impl Scene {
         let word = |n: usize| u32::from_le_bytes(sky[n * 4..n * 4 + 4].try_into().unwrap());
         let (count, stride, corners) = (word(0), word(1), word(2));
         let (vertices, indices) = sky[12..].split_at((count * stride) as usize);
-        let sky = (program("sky")?, Mesh { vertices: heap.upload(vertices, 16)?.bus, indices: heap.upload(indices, 16)?.bus, stride, count: corners, last: count - 1, ..Default::default() });
+        let sky = ([program("sky")?, program("sky.m")?], Mesh { vertices: heap.upload(vertices, 16)?.bus, indices: heap.upload(indices, 16)?.bus, stride, count: corners, last: count - 1, ..Default::default() });
 
-        let sets: [&[usize]; 1] = [&[0]];
+        // The view alone, and with what the ground mirrors.
+        let sets: &[&[usize]] = if still.views.len() > 1 { &[&[0], &[0, 1]] } else { &[&[0]] };
+        let mut env = Env::new(&bundle);
+        env.values.fill(NOBODY);
+        let wet = still.materials.iter().any(|name| Look::of(name).mirrored.is_none());
+        let mirror = if wet && sets.len() > 1 {
+            let bus = heap.alloc((MIRROR[0] * MIRROR[1] * 4) as usize, 4096)?.bus;
+            env.textures[bundle.name("pools").ok_or_else(|| io::Error::other("wet ground without pools"))?] = map("pools", heap)?;
+            Some((bus, bundle.name("mirror").ok_or_else(|| io::Error::other("wet ground without a mirror"))?))
+        } else {
+            None
+        };
         let size = still.portion().next_multiple_of(4096);
         let mut slots = |size: usize, count: usize| (0..count).map(|_| heap.alloc(size, 4096)).collect::<io::Result<Vec<_>>>().map(Arc::new);
-        let indices = (still.place(&sets) * 2).next_multiple_of(4096);
+        let indices = (still.place(sets) * 2).next_multiple_of(4096);
         let blocks = [slots(size, (memory / size).min(still.parts.len()))?, slots(indices, PLACES)?];
         println!("{} of {} portions of {} KB fit; {} KB of triangles for a place", blocks[0].len(), still.parts.len(), size / 1024, indices / 1024);
         let files = (0..still.list_files()).map(|n| File::open(format!("{dir}/scene-lists{n}.bin"))).collect::<io::Result<_>>()?;
         let still = Arc::new(still);
         let counts = [blocks[0].len(), PLACES];
-        let stream = Stream::new(still.clone(), File::open(format!("{dir}/scene0.bin"))?, files, &sets, Slots { map: heap.map.clone(), blocks: blocks.clone() }, counts)?;
+        let stream = Stream::new(still.clone(), File::open(format!("{dir}/scene0.bin"))?, files, sets, Slots { map: heap.map.clone(), blocks: blocks.clone() }, counts)?;
         let boxes = still.bounds().iter().map(|(low, high)| (std::array::from_fn(|k| (low[k] + high[k]) * 0.5), std::array::from_fn(|k| (high[k] - low[k]) * 0.5))).collect();
         println!("{:.1} MB of GPU memory", heap.used() as f32 / 1e6);
-        let mut env = Env::new(&bundle);
-        env.values.fill(NOBODY);
         let node = ["node0", "node1", "node2", "node3"].map(|name| Slot::new(&bundle, name));
         node.iter().for_each(|slot| slot.put(&mut env, [0.0; 4]));
         Ok(Self {
             env, bodies, dressed, models, node, moving: Vec::new(), unit: Slot::new(&bundle, "unit"), offset: Slot::new(&bundle, "offset"), clip: Slot::new(&bundle, "clip"), map: bundle.name("map"),
-            bundle, materials, still, stream, blocks, boxes, sky, before: None, choice: Choice::default(),
+            bundle, materials, still, stream, blocks, boxes, sky, mirror, before: None, choice: Choice::default(),
         })
     }
     /// The picture that the script asked for, `dt` seconds after the last one.
     pub fn build(&mut self, map: &Mapping, frame: &mut Frame, target: Target, app: &App, dt: f32, turn: f32) -> io::Result<Built> {
-        let shot = &app.shot;
+        let shot = app.shot;
         let [w, h] = target.size.map(|n| n as f32);
-        let cam = Camera::of(shot, if turn != 0.0 { h / w } else { w / h }, turn);
-        let moved = self.before.replace(cam.eye).map(|last| sub(cam.eye, last)).filter(|d| dt > 0.0 && length(*d) < 2.0);
-        let around = self.still.around(cam.eye, moved.map_or([0.0; 3], |d| scale(d, 1.0 / dt)));
-        let wanted: Vec<Key> = around.iter().map(|(row, _)| (*row, 0)).collect();
+        let aspect = if turn != 0.0 { h / w } else { w / h };
+        let moved = self.before.replace(shot.eye).map(|last| sub(shot.eye, last)).filter(|d| dt > 0.0 && length(*d) < 2.0);
+        let around = self.still.around(shot.eye, moved.map_or([0.0; 3], |d| scale(d, 1.0 / dt)));
+        let mirrored = shot.mirrored().filter(|_| self.mirror.is_some());
+        let wanted: Vec<Key> = around.iter().map(|(row, _)| (*row, mirrored.is_some() as usize)).collect();
         // The next place will do for a moment, but not for the first picture.
         let place = self.stream.place(&wanted, |(row, _)| {
             let at = around.iter().find(|(n, _)| *n == row).filter(|_| moved.is_some())?.1;
-            Some(length(sub(at, cam.eye))).filter(|d| *d < 1.5 * self.still.square())
+            Some(length(sub(at, shot.eye))).filter(|d| *d < 1.5 * self.still.square())
         })?;
+        // Until it is known what shows in the mirror, there is none.
+        let mirrored = mirrored.filter(|_| place.lists.len() > 1);
 
         for (name, value) in app.params() {
             for (n, v) in value.iter().enumerate() {
@@ -135,44 +191,74 @@ impl Scene {
             }
             self.env.set(&self.bundle, name, value[0]);
         }
-        for (name, value) in ["depthA", "depthB"].into_iter().zip(cam.depths()) {
+        let sight = Sight { kind: if mirrored.is_some() { Kind::View } else { Kind::Dry }, shot, aspect, turn };
+        let camera = sight.of(&shot);
+        for (name, value) in ["depthA", "depthB"].into_iter().zip(camera.depths()) {
+            self.env.set(&self.bundle, name, value);
+        }
+        // The picture may lie on its side.
+        let lower = shot.lowered(camera.tan);
+        let lowered = if turn != 0.0 { [-turn * lower, 0.0] } else { [0.0, lower] };
+        for (name, value) in ["lowered.x", "lowered.y", "screen.invX", "screen.invY"].into_iter().zip(lowered.into_iter().chain(target.size.map(|n| 1.0 / n as f32))) {
             self.env.set(&self.bundle, name, value);
         }
         frame.arena.reset();
-        let mut pass = Pass::new(target, &frame.tiles);
+        let Frame { arena, tiles } = frame;
+        let (mut lists, mut count, mut behind) = (Vec::new(), [0; 2], 0);
+        if let (Some(shot), Some((bus, texture))) = (mirrored, self.mirror) {
+            let size = if turn != 0.0 { [MIRROR[1], MIRROR[0]] } else { MIRROR };
+            self.env.textures[texture] = texture::config(Format::Rgba8888, size, 1, bus, Sampler { wrap: [1, 1], bilinear: true, ..Default::default() });
+            let mut pass = Pass::new(Target { tiled: true, ..Target::new(bus, size) }, &tiles[1]);
+            self.picture(&mut pass, arena, app, &place, &Sight { kind: Kind::Mirror, shot, aspect, turn })?;
+            (count, behind) = ([pass.draws, pass.triangles], pass.triangles);
+            lists.push(pass.finish(map, arena, &tiles[1], 0xff00_0000)?);
+        }
+        let mut pass = Pass::new(target, &tiles[0]);
+        self.picture(&mut pass, arena, app, &place, &sight)?;
+        // A number that nobody gives would be zero, and the picture only a little wrong.
+        let maps = ["map", "pools", "mirror"].map(|name| self.bundle.name(name));
+        let missing: Vec<&str> = self.bundle.names.iter().enumerate().filter(|(n, _)| self.env.values[*n] == NOBODY && !maps.contains(&Some(*n))).map(|(_, name)| name.as_str()).collect();
+        if !missing.is_empty() {
+            return Err(io::Error::other(format!("the programs read {}, and nobody gives it", missing.join(", "))));
+        }
+        let [draws, triangles] = [count[0] + pass.draws, count[1] + pass.triangles];
+        lists.push(pass.finish(map, arena, &tiles[0], 0xff00_0000)?);
+        Ok(Built { lists, place, draws, triangles, mirrored: behind })
+    }
+    /// Everything that shows in the view, or in the mirror.
+    fn picture(&mut self, pass: &mut Pass, arena: &mut Arena, app: &App, place: &Place, sight: &Sight) -> io::Result<()> {
+        let cam = sight.of(&sight.shot);
         pass.view(&self.bundle, &mut self.env);
-        let list = place.lists.first().ok_or_else(|| io::Error::other("a place without a list"))?;
+        let list = place.lists.get((sight.kind == Kind::Mirror) as usize).ok_or_else(|| io::Error::other("a place without a list"))?;
         self.still.pick(list, &cam.planes(), cam.eye, &mut self.choice);
         // Near things first, and what lies under others last: the tiles' depth test spares the rest.
         let order = |d: &threert_still::Draw| d.near.sqrt() + length(sub(self.boxes[d.block as usize].0, cam.eye)) + if d.buried { 1e6 } else { 0.0 };
         self.choice.draws.sort_by(|a, b| order(a).total_cmp(&order(b)));
         let mut streams = vec![0u32; self.materials.len()];
-        // The picture's first row is its top one, so what faces the camera runs the other way round. Both sides of a sheet are
-        // there, a millimetre apart.
-        pass.config(gpu::OPAQUE | gpu::BACK);
+        pass.config(gpu::OPAQUE | sight.sides());
         for d in &self.choice.draws {
             let block = &self.still.blocks[d.block as usize];
             let Some(vertices) = place.vertices(block.part) else { continue };
-            let (material, picture) = &self.materials[block.material as usize];
-            let material = &self.bundle.materials[*material];
+            let dress = &self.materials[block.material as usize];
+            let Some(program) = dress.program(sight.kind) else { continue };
+            let material = &self.bundle.materials[program];
             let stream = &mut streams[block.material as usize];
             if *stream == 0 {
-                if let (Some(n), Some(picture)) = (self.map, picture) {
-                    self.env.textures[n] = *picture;
+                if let (Some(n), Some(map)) = (self.map, dress.map) {
+                    self.env.textures[n] = map;
                 }
-                *stream = frame.arena.stream(&material.fs, &self.env)?;
+                *stream = arena.stream(&material.fs, &self.env)?;
             }
             self.unit.put(&mut self.env, [block.unit]);
             self.offset.put(&mut self.env, sub(block.origin, cam.eye));
             self.clip.put(&mut self.env, cam.matrix(block.origin, block.unit));
             // Each material has vertices of its own size, and all of a block are of one.
             let mesh = Mesh { vertices: self.blocks[0][vertices].bus + block.vertices, stride: block.stride, indices: self.blocks[1][list.slot].bus + d.first * 2, count: d.count, last: block.count - 1, ..Default::default() };
-            pass.draw_with(&mut frame.arena, material, *stream, &self.env, &mesh)?;
+            pass.draw_with(arena, material, *stream, &self.env, &mesh)?;
         }
         // What moves, and once the sky is there, what lies in its shade.
-        self.bodies.choose(app, cam.eye, &cam.planes(), self.still.radians, &mut self.moving);
-        let aspect = if turn != 0.0 { h / w } else { w / h };
-        self.moves(&mut pass, frame, app, aspect, turn, |blend| !blend)?;
+        self.bodies.choose(app, cam.eye, &cam.planes(), self.still.radians, sight.kind == Kind::Mirror, &mut self.moving);
+        self.moves(pass, arena, app, sight, |blend| !blend)?;
         // The dome sits before the far plane, by more than the clipper's rounding.
         let mut clip = cam.matrix(cam.eye, 1.0);
         for k in 0..4 {
@@ -180,35 +266,25 @@ impl Scene {
         }
         self.clip.put(&mut self.env, clip);
         pass.config(gpu::FRONT | gpu::BACK | gpu::LESS_EQUAL | gpu::EARLY_Z);
-        pass.draw(&mut frame.arena, &self.bundle.materials[self.sky.0], &self.env, &self.sky.1)?;
-        self.moves(&mut pass, frame, app, aspect, turn, |blend| blend)?;
-        // A number that nobody gives would be zero, and the picture only a little wrong.
-        let missing: Vec<&str> = self.bundle.names.iter().enumerate().filter(|(n, _)| self.env.values[*n] == NOBODY && self.map != Some(*n)).map(|(_, name)| name.as_str()).collect();
-        if !missing.is_empty() {
-            return Err(io::Error::other(format!("the programs read {}, and nobody gives it", missing.join(", "))));
-        }
-        let (draws, triangles) = (pass.draws, pass.triangles);
-        let lists = pass.finish(map, &mut frame.arena, &frame.tiles, 0xff00_0000)?;
-        Ok(Built { lists, place, draws, triangles })
+        pass.draw(arena, &self.bundle.materials[self.sky.0[(sight.kind == Kind::Mirror) as usize]], &self.env, &self.sky.1)?;
+        self.moves(pass, arena, app, sight, |blend| blend)
     }
     /// The meshes of what moves, those that blend or the others.
-    fn moves(&mut self, pass: &mut Pass, frame: &mut Frame, app: &App, aspect: f32, turn: f32, which: impl Fn(bool) -> bool) -> io::Result<()> {
+    fn moves(&mut self, pass: &mut Pass, arena: &mut Arena, app: &App, sight: &Sight, which: impl Fn(bool) -> bool) -> io::Result<()> {
         for m in &self.moving {
-            let (mesh, node, (program, picture)) = (&self.bodies.meshes[m.mesh], &app.nodes[m.node], &self.dressed[m.mesh]);
-            if !which(mesh.blends) {
-                continue;
-            }
-            pass.config(gpu::BACK | if mesh.blends { gpu::LESS_EQUAL | gpu::EARLY_Z } else { gpu::OPAQUE });
-            let cam = Camera::of(&app.shot.about(node), aspect, turn);
+            let (mesh, node, dress) = (&self.bodies.meshes[m.mesh], &app.nodes[m.node], &self.dressed[m.mesh]);
+            let Some(program) = dress.program(sight.kind).filter(|_| which(mesh.blends)) else { continue };
+            pass.config(sight.sides() | if mesh.blends { gpu::LESS_EQUAL | gpu::EARLY_Z } else { gpu::OPAQUE });
+            let cam = sight.of(&sight.shot.about(node));
             self.unit.put(&mut self.env, [mesh.unit]);
             self.offset.put(&mut self.env, sub(mesh.origin, cam.eye));
             self.clip.put(&mut self.env, cam.matrix(mesh.origin, mesh.unit));
             self.node.iter().zip(node.value).for_each(|(slot, value)| slot.put(&mut self.env, value));
-            if let (Some(n), Some(picture)) = (self.map, picture) {
-                self.env.textures[n] = *picture;
+            if let (Some(n), Some(map)) = (self.map, dress.map) {
+                self.env.textures[n] = map;
             }
             let it = Mesh { vertices: self.models + mesh.vertices, stride: mesh.stride, indices: self.models + m.indices, count: m.count, last: mesh.count - 1, ..Default::default() };
-            pass.draw(&mut frame.arena, &self.bundle.materials[*program], &self.env, &it)?;
+            pass.draw(arena, &self.bundle.materials[program], &self.env, &it)?;
         }
         Ok(())
     }
