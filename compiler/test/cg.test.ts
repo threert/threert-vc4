@@ -111,3 +111,18 @@ test("the PS3 gets the same material with names of its own", () => {
   const colour = run(made.fragment.replace(/^uniform.*\n/gm, ""), { ...inputs, p_sky: [...sky, 0] }, () => [0.5, 0.25, 1, 1], false).result!;
   colour.slice(0, 3).forEach((c, n) => expect(c).toBeCloseTo(sky[n]! * 0.7 * [0.5, 0.25, 1][n]! * 0.5, 5));
 });
+test("a node's material goes by the node's own axes", () => {
+  const unit = uniform(0).setName("unit"), offset = uniform(new THREE.Vector3()).setName("offset"), fromEye = positionLocal.mul(unit).add(offset);
+  const lit = uniform(new THREE.Vector4()).setName("node0"), open = uniform(new THREE.Vector4()).setName("node3");
+  const small: Layout = { words: 3, attributes: { position: { word: 0, format: "i16", size: 3 }, normal: { word: 2, format: "u8n", size: 3 } } };
+  const m = material({ name: "own", layout: small, color: vec3(varying(dot(attribute("normal"), lit.xyz).add(lit.w), "l")).mul(open.w).add(varying(dot(fromEye, fromEye), "far")) });
+  const made = compileRsx(m, "node"), still = compileRsx(m);
+  // The matrix moves the vertex, and where the eye is comes back through it: no program for the light has to know.
+  expect(made.vertex).toContain("clip = project(node_point(part_position(a_position.xyz)));");
+  expect(made.vertex).toContain("float3 offset = O_CENTER - node_own(e_eye.xyz);");
+  // The four values follow a node's three rows and its fade, and are no parameters of the app's.
+  expect(made.vertex).toContain("o[4]");
+  expect(made.params).toEqual([]);
+  expect(still.params.sort()).toEqual(["node0", "node3"]);
+  expect(still.vertex).not.toContain("node_");
+});

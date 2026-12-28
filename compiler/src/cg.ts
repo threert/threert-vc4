@@ -592,8 +592,9 @@ export interface RsxMaterial {
   cost: { vertex: number; fragment: number };
 }
 /** For the RSX. What the renderer knows of a part and of the eye is `unit`, `offset` and `camera`; everything else is a
- *  parameter of the app's. `place` says what the vertices are: those of a still part, or of a sky all around the eye. */
-export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" = "part"): RsxMaterial {
+ *  parameter of the app's. `place` says what the vertices are: those of a still part, of a sky all around the eye, or of a
+ *  node, that has a matrix. Its materials go by its own axes, and find its four values as `node0` to `node3`. */
+export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" | "node" = "part"): RsxMaterial {
   const { slots, pixels, attributes, strides, blend, depth, shape, ...write } = stages(m, 8, true);
   if (shape !== "triangles" || strides.length > 1) throw new Error(`${m.name}: the PS3 draws triangles, of vertices in one row`);
   const params = new Set<string>();
@@ -608,13 +609,14 @@ export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" =
     };
     return { get, declared: () => [...used].map((n) => `uniform float4 ${n};\n`).join("") };
   };
-  const v = named({ unit: "o[0].wwww", offset: "offset", camera: "e_eye" }), f = named({});
+  const values: Record<string, string> = place === "node" ? Object.fromEntries([0, 1, 2, 3].map((k) => [`node${k}`, `o[${4 + k}]`])) : {};
+  const v = named({ unit: "o[0].wwww", offset: "offset", camera: "e_eye", ...values }), f = named(values);
   const vs = write.vertex(v.get), fs = write.fragment(f.get), samplers = [...fs.samplers];
   // The place is worked out in one way in all programs, or the passes would not agree on what is in front.
-  const way = "part_position(a_position.xyz)";
+  const way = place === "node" ? "node_point(part_position(a_position.xyz))" : "part_position(a_position.xyz)";
   const outputs = [...attributes.map((a, n) => `${a.name === "position" ? "float4" : vector("float", a.size)} a_${a.name} : ATTR${n}`), "out float4 clip : POSITION", ...slots.map((s, n) => `out ${input(s, n)}`)];
   const vertex = program("void", outputs, "", [
-    "float3 offset = O_CENTER - e_eye.xyz;", ...vs.lines,
+    `float3 offset = O_CENTER - ${place === "node" ? "node_own(e_eye.xyz)" : "e_eye.xyz"};`, ...vs.lines,
     ...(place === "sky" ? [`clip = project(e_eye.xyz + ${way} * 100);`, "clip.z = clip.w * 0.99999;"] : [`clip = project(${way});`]),
   ]);
   const inputs = [...slots.map(input), ...(pixels ? ["float4 pixel : WPOS"] : []), ...samplers.map((s, n) => `uniform sampler2D s_${identifier(s)} : TEXUNIT${n}`)];
