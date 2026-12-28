@@ -453,6 +453,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "threert-stats"
+version = "0.1.0"
+source = "git+https://github.com/meshy-dev/ThreeRT?rev=dc22abbcdbfb201b02296eaadd5eec7e6fd738e4#dc22abbcdbfb201b02296eaadd5eec7e6fd738e4"
+
+[[package]]
 name = "threert-vc4"
 version = "0.1.0"
 dependencies = [
@@ -466,6 +471,7 @@ dependencies = [
  "pocket-spec",
  "pocket-ui-surface",
  "rquickjs",
+ "threert-stats",
 ]
 
 [[package]]

@@ -7,8 +7,10 @@ use super::{
     game::State,
     ground::Ground,
     light::{Air, Field},
+    over,
     paint::Paint,
     people::People,
+    stats::{Counts, Shown},
     weather::{Weather, EDGE},
 };
 use crate::{
@@ -37,11 +39,18 @@ pub struct Options {
     pub gain: f32,
     /// Of people and cars: 1 is as fine as they should be.
     pub detail: f32,
+    /// Metres to the farthest of the crowd.
+    pub crowd: f32,
+    /// Frames a second.
+    pub rate: u32,
+    /// Layers of nothing over the picture, and milliseconds of nothing for the
+    /// game's thread: a load to try the controller with.
+    pub load: [f32; 2],
     pub set: Vec<(String, f32)>,
 }
 impl Default for Options {
     fn default() -> Self {
-        Self { mirror: true, multisample: true, turn: 1.0, exposure: 1.0, ripple: 0.3, gain: 1.0, detail: 1.0, set: Vec::new() }
+        Self { mirror: true, multisample: true, turn: 1.0, exposure: 1.0, ripple: 0.3, gain: 1.0, detail: 1.0, crowd: f32::MAX, rate: 30, load: [0.0; 2], set: Vec::new() }
     }
 }
 
@@ -68,6 +77,7 @@ pub struct Built {
     pub mirrored: usize,
     /// Triangles of people, cars and the street.
     pub parts: [usize; 3],
+    pub counts: Counts,
 }
 
 /// Lifts the camera over people who walk through it: vita/src/clearance.rs.
@@ -213,7 +223,8 @@ impl World {
         p.set_all("sunDirection", &air.direction);
         p.set("wet", state.wet());
         p.set("flood", (state.wet() * 0.79 - 0.185) / 1.045);
-        p.set("mirrorGain", o.gain);
+        // Without a new mirror image the ground has none.
+        p.set("mirrorGain", if o.mirror { o.gain } else { 0.0 });
         p.set_all("beamLight", &scale([1.0, 1.04, 1.1], 1.1 * e));
         // A film tilted by d turns the reflected ray by 2 d along the view and
         // by its share of the downward look across it.
@@ -265,9 +276,9 @@ impl World {
         self.paint.draw(pass, arena, self.sky[mirror as usize], &self.dome)
     }
     /// The frame that shows `state`, `dt` seconds after the last one, with the
-    /// HUD over it.
+    /// HUD and the panel of statistics over it.
     #[allow(clippy::too_many_arguments)]
-    pub fn build(&mut self, map: &Mapping, frame: &mut Frame, target: Target, state: &State, dt: f32, o: &Options) -> io::Result<Built> {
+    pub fn build(&mut self, map: &Mapping, frame: &mut Frame, target: Target, state: &State, dt: f32, shown: Option<&Shown>, o: &Options) -> io::Result<Built> {
         let [w, h] = target.size.map(|n| n as f32);
         let ty = (state.lens().to_radians() * 0.5).tan();
         let tan = if o.turn != 0.0 { [ty * h / w, ty] } else { [ty * w / h, ty] };
@@ -283,12 +294,17 @@ impl World {
         let scene = self.city.scene(eye, speed, hero, if wet { Mood::Wet } else { Mood::Dry }, dt == 0.0)?;
         let air = Air::new(state, o.exposure);
         self.light(state, &air, &cam, o);
-        self.people.prepare(eye, state, &self.field, &air);
+        self.people.prepare(eye, state, &self.field, &air, o);
         self.rigid.prepare(eye, state, &self.field, &air);
         let beams = state.beams();
 
         frame.arena.reset();
         let mut lists = Vec::new();
+        let mut counts = Counts::default();
+        let mut count = |name, pass: &Pass| {
+            counts.passes[counts.count] = (name, pass.draws, pass.target.size);
+            (counts.count, counts.draws, counts.triangles) = (counts.count + 1, counts.draws + pass.draws, counts.triangles + pass.triangles);
+        };
         let near = self.weather.prepare(&cam, &self.people, &self.rigid, beams, &mut self.paint);
         if near {
             // Texels at the edge stay empty: what lies beyond repeats them.
@@ -297,6 +313,7 @@ impl World {
             pass.clip([[1, EDGE - 1]; 2]);
             pass.view(&self.paint.bundle, &mut self.paint.env);
             self.weather.ground(&mut pass, &mut frame.arena, &mut self.paint, &self.people)?;
+            count("light map", &pass);
             lists.push(pass.finish(map, &mut frame.arena, &frame.tiles[2], 0)?);
         }
         let plane = self.ground.plane(eye[0], eye[1], hero[2]);
@@ -321,6 +338,7 @@ impl World {
             self.street(&mut pass, &mut frame.arena, &scene, &cam, true, true, false, false, false)?;
             self.heavens(&mut pass, &mut frame.arena, &cam, true)?;
             mirrored = pass.triangles;
+            count("mirror image", &pass);
             lists.push(pass.finish(map, &mut frame.arena, &frame.tiles[1], 0xff00_0000)?);
         }
         let mut pass = Pass::new(target, &frame.tiles[0]);
@@ -336,9 +354,17 @@ impl World {
         self.heavens(&mut pass, arena, &cam, false)?;
         self.rigid.draw(&mut pass, arena, &mut self.paint, &cam, &air, height, false, true, beams)?;
         self.weather.sky(&mut pass, arena, &mut self.paint, &cam, &self.field, &air, &self.rigid, state.rain(), state.seconds(), beams, o.detail)?;
-        self.hud.draw(&mut pass, arena, &self.paint.bundle.materials[self.paint.bundle.material("hud")], &self.paint.env)?;
+        if o.load[0] >= 1.0 {
+            over::nothing(&mut pass, arena, &mut self.paint, o.load[0] as usize)?;
+        }
+        self.hud.draw(&mut pass, arena, self.paint.material("hud"), &self.paint.env)?;
+        if let Some(shown) = shown {
+            over::panel(&mut pass, arena, &mut self.paint, shown, o.turn)?;
+        }
+        count("view", &pass);
         let (draws, triangles) = (pass.draws, pass.triangles);
         lists.push(pass.finish(map, arena, &frame.tiles[0], 0xff00_0000)?);
-        Ok(Built { lists, scene, draws, triangles, mirrored, parts })
+        counts.written = frame.arena.used();
+        Ok(Built { lists, scene, draws, triangles, mirrored, parts, counts })
     }
 }

@@ -52,6 +52,34 @@ Levels of detail follow what the thing is (`scenes/edinburgh/lods.py`): stones o
 - The arithmetic of a pixel is the limit. Each street material has programs for what is there: lamps lit or none, wet ground or dry, shade of people and cars or none, beams of headlights or none. A wall by day takes 40 instructions of the 55 with lamps, wet paving 102 to 131.
 - The mortar between stones is one sheet that goes on below them. `sight` finds the triangles that have other paving over them, and they are drawn after everything else; before that, each pixel of the ground was shaded twice.
 - Linux keeps 6 MB free while a program runs, not the 16 MB of Raspberry Pi OS (`tools/play.sh`). With 16, the script's pages went to compressed swap and single ticks took 100 to 370 ms.
-- When a picture takes too long, people and cars get coarser and rain thinner (`src/play/stage.rs`). A frame that comes a refresh late is followed by one that comes earlier.
+- When a picture takes too long, people and cars get coarser and rain thinner, and then more goes (see *Statistics and adaptive quality*). A frame that comes a refresh late is followed by one that comes earlier.
 
 The cars' coat mirrors the street at every pixel, so their normals matter more than their shape. `scenes/edinburgh/cars.py` fits the normals of 13,500 triangles to the original 829,000 by least squares, and of the two levels after it, which have the same coat and glass.
+
+## Statistics and adaptive quality
+
+Four fingers at once show and hide ThreeRT's panel: what a frame costs, what limits it, and what the walk gave up for its frame rate. The record, the judgement, the controller and the panel are the crate `threert-stats`, the same as in ThreeRT's desktop and Android clients (`docs/STATS.md` there). `src/play/stats.rs` brings what only this player knows:
+
+| | |
+|---|---|
+| **Sensors** | the game's tick, the building of lists, binning (CT0) and each pass (CT1), the display's own flip times, temperature, throttling, clock and memory |
+| **Hands** | `detail` of people and cars, `edges` (4 samples or 1), `puddles` (the mirror image), `crowd`, and the frame rate |
+
+What to give up, and in which order, is EdinburghRT's `walk/quality.json`, the file every other device reads. The street and its textures were decided when the walk was cooked, so they are shown and never move. Binning and pixels are two stages: samples do nothing for a binner that is late.
+
+The controller has a thread of its own, and so has the drawing of the panel. A frame waits for neither.
+
+`tools/play.sh` starts the walk with `pace=2`: 30 frames a second are the most the controller tries. It has run in software only so far, not yet on the device.
+
+```bash
+sh tools/play.sh walk stats=1                 # with the panel; adaptive=0 keeps every level
+sh tools/play.sh walk log=out/stats.jsonl     # the record, a line a second
+sh tools/play.sh walk stats=1 load=10:6:0,22:0:0,34:0:28,44:0:0
+                                              # second : layers for the GPU to blend : ms of the game's thread
+```
+
+`rehearse=1` runs all of it without the device, on a clock made of the software block's cycles, 130 cycles a triangle in the binner, and guesses for the processor. It shows whether the loop works. Its numbers are not measurements.
+
+```bash
+EDINBURGH=out/edinburgh target/release/vc4rt walk rehearse=1 stats=1 at=3,13,24,33 do=tour@0 out=out/walk
+```

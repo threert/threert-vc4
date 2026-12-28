@@ -146,6 +146,10 @@ impl Panel {
         }
         self.flip(page)
     }
+    /// When the last flip happened, in µs on the monotonic clock.
+    pub fn shown(&self) -> u64 {
+        self.shown.as_micros() as u64
+    }
     pub fn refresh(&self) -> Duration {
         Duration::from_secs_f32(1.0 / self.mode.vrefresh().max(1) as f32)
     }

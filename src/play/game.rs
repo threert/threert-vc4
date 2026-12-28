@@ -202,7 +202,8 @@ pub struct Ahead {
 }
 #[derive(Default)]
 struct Shared {
-    ask: Option<(f32, Input, Down)>,
+    /// The step, what is pressed and touched, and milliseconds of nothing after it.
+    ask: Option<(f32, Input, Down, f32)>,
     done: Option<io::Result<Step>>,
     over: bool,
     /// Milliseconds the last tick took.
@@ -210,7 +211,7 @@ struct Shared {
 }
 impl Ahead {
     pub fn new(dir: &str, ground: Arc<Ground>, controls: bool) -> Self {
-        let first = (1.0 / 30.0, Input { jump: 1, ..Default::default() }, Down::new());
+        let first = (1.0 / 30.0, Input { jump: 1, ..Default::default() }, Down::new(), 0.0);
         let shared = Arc::new((Mutex::new(Shared { ask: Some(first), ..Default::default() }), Condvar::new()));
         let (theirs, dir) = (shared.clone(), dir.to_string());
         // QuickJS wants more stack than a thread gets by default.
@@ -228,13 +229,17 @@ impl Ahead {
                     if shared.over {
                         return;
                     }
-                    let (dt, input, down) = shared.ask.take().unwrap();
+                    let (dt, input, down, idle) = shared.ask.take().unwrap();
                     drop(shared);
                     let start = std::time::Instant::now();
                     let made = match &mut game {
                         Ok(game) => game.tick(dt, input, &down),
                         Err(error) => Err(io::Error::other(error.to_string())),
                     };
+                    let busy = std::time::Instant::now();
+                    while busy.elapsed().as_secs_f32() * 1e3 < idle {
+                        std::hint::spin_loop();
+                    }
                     let mut shared = lock.lock().unwrap();
                     shared.took = start.elapsed().as_secs_f32() * 1e3;
                     shared.done = Some(made);
@@ -245,14 +250,15 @@ impl Ahead {
         Self { shared, worker: Some(worker) }
     }
     /// What the last input made of the game, and milliseconds it took to make.
-    pub fn next(&self, dt: f32, input: Input, down: Down) -> io::Result<(Step, f32)> {
+    /// `idle` milliseconds of nothing are done with the next.
+    pub fn next(&self, dt: f32, input: Input, down: Down, idle: f32) -> io::Result<(Step, f32)> {
         let (lock, bell) = &*self.shared;
         let mut shared = lock.lock().unwrap();
         while shared.done.is_none() {
             shared = bell.wait(shared).unwrap();
         }
         let step = shared.done.take().unwrap()?;
-        shared.ask = Some((dt, input, down));
+        shared.ask = Some((dt, input, down, idle));
         bell.notify_all();
         Ok((step, shared.took))
     }

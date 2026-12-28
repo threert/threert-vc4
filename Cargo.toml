@@ -20,6 +20,8 @@ pocket-mod = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c
 pocket-render = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }
 pocket-spec = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }
 pocket-ui-surface = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }
+# Statistics, the judgement and the quality controller, as in every ThreeRT client.
+stats = { package = "threert-stats", git = "https://github.com/meshy-dev/ThreeRT", rev = "dc22abbcdbfb201b02296eaadd5eec7e6fd738e4" }
 
 [profile.release]
 strip = "debuginfo"
