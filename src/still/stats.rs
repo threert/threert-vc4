@@ -73,7 +73,7 @@ pub struct Took {
     pub wait: f32,
     pub bin: f32,
     /// The passes in their order; the view is the last of `Counts::passes`.
-    pub each: [f32; 3],
+    pub each: [f32; 5],
     /// When the frame before it came to the display, in µs on the display's clock.
     pub shown: u64,
 }
@@ -92,7 +92,7 @@ pub struct Counts {
     /// Bytes written for the GPU.
     pub written: usize,
     /// Name, draws and size of each pass.
-    pub passes: [(&'static str, usize, [u32; 2]); 3],
+    pub passes: [(&'static str, usize, [u32; 2]); 5],
     pub count: usize,
 }
 
@@ -349,7 +349,7 @@ mod tests {
         fn play(&mut self, seconds: f32, bin: fn(f32) -> f32, game: f32) {
             let until = self.t + seconds;
             while self.t < until {
-                let took = Took { game, build: 6.0, bin: bin(self.levels.coarser), each: [0.4, 14.0, 0.0], shown: (self.t * 1e6) as u64 + 1, ..Default::default() };
+                let took = Took { game, build: 6.0, bin: bin(self.levels.coarser), each: [0.4, 14.0, 0.0, 0.0, 0.0], shown: (self.t * 1e6) as u64 + 1, ..Default::default() };
                 let counts = Counts { draws: 200, triangles: 60_000, count: 2, ..Default::default() };
                 self.t += (took.bin.max(game) * 0.06).ceil().max(60.0 / self.levels.rate as f32) / 60.0;
                 let orders = self.watch.frame((self.t * 1e6) as u64, &took, &counts, [1280, 720]).unwrap();

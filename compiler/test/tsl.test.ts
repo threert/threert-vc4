@@ -119,3 +119,19 @@ test("parts of a word pass through a vertex stage as floats", () => {
   const found = vpm!.map((row: ArrayLike<number>) => float(row[3]!));
   for (const want of [1.5, -0.375, 0.2, 0.8]) expect(found.some((x: number) => Math.abs(x - want) < 1e-3)).toBe(true);
 });
+
+test("channels of 8 bits go through one instruction together, where the source says that they fit", () => {
+  const texel = (name: string, at: any) => { const map = new THREE.Texture(); map.name = name; return texture(map, at).rgb; };
+  const seen = texel("seen", uv()), other = texel("other", uv().yx), own = vec3(x, y, x.mul(y)), much = x.mul(3), shade = y.mul(0.5);
+  const mixed = (fit: (n: any) => any) => fit(fit(own).mul(fit(f(1).sub(f(1).sub(other).mul(fit(shade)))))).add(fit(mix(seen, other, fit(much))).mul(fit(shade)));
+  const want = (u: number, v: number) => {
+    const t = Math.min(1, u * 3), s = v * 0.5, a = [u, v, 64 / 255], b = [v, u, 64 / 255], o = [u, v, u * v];
+    return o.map((c, k) => c * (1 - (1 - b[k]!) * s) + (a[k]! + (b[k]! - a[k]!) * t) * s);
+  };
+  const [packed, plain] = [mixed((n) => n.clamp(0, 1)), mixed((n) => n)].map((color) => run(color));
+  for (const l of lanes) want(U(l), V(l)).forEach((w, k) => expect(Math.abs(packed!.at(l)[k]! - Math.min(1, w))).toBeLessThan(0.013));
+  console.log(`together ${packed!.made.fs.length} instructions, apart ${plain!.made.fs.length}`);
+  expect(packed!.made.fs.length).toBeLessThan(plain!.made.fs.length - 6);
+  // Nobody says that this is no more than 1.
+  expect(run(own.mul(2).mul(seen)).made.fs.code.some((i: any) => i.mul?.op === "v8muld")).toBe(false);
+});

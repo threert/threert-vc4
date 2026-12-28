@@ -608,7 +608,7 @@ export interface RsxMaterial {
 /** What ThreeRT's console/ps3 gives every program by itself: a pixel of the picture, and how far a metre above its mirror goes. */
 const RENDERER: Record<string, [name: string, part: string]> = { "screen.invX": ["e_screen", "x"], "screen.invY": ["e_screen", "y"], "lowered.x": ["e_screen", "z"], "lowered.y": ["e_screen", "w"] };
 /** The units of the pictures that the renderer itself draws. */
-const PICTURES: Record<string, number> = { mirror: 9, over: 11 };
+const PICTURES: Record<string, number> = { mirror: 9, soft: 10, over: 11 };
 /** For the RSX. What the renderer knows of a part and of the eye is `unit`, `offset` and `camera`; everything else is a
  *  parameter of the app's. `place` says what the vertices are: those of a still part, of a sky all around the eye, or of a
  *  node, that has a matrix. Its materials go by its own axes, and find its four values as `node0` to `node3`. One that bends
@@ -617,7 +617,7 @@ const PICTURES: Record<string, number> = { mirror: 9, over: 11 };
  *  called `over` is the one of all shadows around the eye, from above, and a node's program that draws a `shadow` into that counts
  *  `offset` from the ground below it: so far that is below the node's own origin. One
  *  called `mirror` is the picture of what the view's plane mirrors, and a program that is `mirrored` draws into that: it
- *  leaves out what is below the plane. */
+ *  leaves out what is below the plane. `soft` is that picture as something rough mirrors it. */
 export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" | "node" | "shadow" = "part", mirrored = false): RsxMaterial {
   const still = place === "part" || place === "sky";
   const { slots, pixels, attributes, strides, blend, depth, shape, moved, ...write } = stages(m, 8, true, !still ? /^(node[0-3]|poses)\./ : undefined);

@@ -15,6 +15,7 @@ use crate::{
     mem::{Heap, BUS_ALIAS},
     soft::{Soft, Work},
     ui::Change,
+    v3d::COUNTERS,
 };
 use game::{Ahead, Input};
 use scene::{Frame, Scene};
@@ -44,6 +45,8 @@ struct Setup {
     /// What it starts with. A `quality.json` moves them, unless `trial` says that nothing does.
     levels: Levels,
     trial: Trial,
+    /// Says what the GPU was busy with, for each pass of a picture.
+    counters: bool,
     /// What the names of the pictures begin with. A scene that plays leaves its last one.
     out: Option<String>,
 }
@@ -66,7 +69,7 @@ fn button(name: &str) -> Option<u32> {
     names.iter().find(|(n, _)| *n == name).map(|(_, bit)| *bit)
 }
 fn setup(args: &[String]) -> io::Result<Setup> {
-    let mut s = Setup { at: Vec::new(), press: Vec::new(), touch: Vec::new(), soft: false, turn: None, memory: [196 << 20, 96 << 20], seconds: f32::INFINITY, every: f32::INFINITY, levels: Levels::default(), trial: Trial { pace: 2, ..Default::default() }, out: None };
+    let mut s = Setup { at: Vec::new(), press: Vec::new(), touch: Vec::new(), soft: false, turn: None, memory: [196 << 20, 96 << 20], seconds: f32::INFINITY, every: f32::INFINITY, levels: Levels::default(), trial: Trial { pace: 2, ..Default::default() }, counters: false, out: None };
     for arg in args {
         let bad = || io::Error::other(format!("what is {arg}?"));
         let (key, value) = arg.split_once('=').ok_or_else(bad)?;
@@ -94,6 +97,9 @@ fn setup(args: &[String]) -> io::Result<Setup> {
             "memory" => s.memory[1] = (n.ok_or_else(bad)? as usize) << 20,
             "seconds" => s.seconds = n.ok_or_else(bad)?,
             "every" => s.every = n.ok_or_else(bad)?,
+            "detail" => s.levels.coarser = n.ok_or_else(bad)?,
+            "mirror" => s.levels.mirror = n.ok_or_else(bad)? > 0.0,
+            "counters" => s.counters = n.ok_or_else(bad)? > 0.0,
             "smooth" => s.levels.smooth = n.ok_or_else(bad)? > 0.0,
             "pace" => s.trial.pace = n.ok_or_else(bad)? as u32,
             "stats" => s.trial.shown = n.ok_or_else(bad)? > 0.0,
@@ -206,13 +212,19 @@ fn stills(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
             let (size, rgb) = upright(&heap.map.bytes()[page..], size[0] as usize, size, turn);
             write(&path, size, rgb)?;
         } else if let Some((v3d, panel)) = &mut rig {
-            let mut took = [0.0; 2];
+            let mut text = String::new();
             for lists in &built.lists {
-                let each = alone(v3d, *lists)?;
-                took = std::array::from_fn(|k| took[k] + each[k]);
+                if s.counters {
+                    v3d.start_counters();
+                }
+                let [bin, all] = alone(v3d, *lists)?;
+                text += &format!(" {bin:.2} {all:.2};");
+                if s.counters {
+                    let counts = COUNTERS.iter().zip(v3d.counters()).map(|((_, name), n)| format!("{name} {:.2}", n as f32 / 1e6));
+                    text += &format!(" millions: {}\n      ", counts.collect::<Vec<_>>().join(", "));
+                }
             }
-            let [bin, all] = took;
-            println!("{told}; ms of binning {bin:.2}, in all {all:.2}");
+            println!("{told}; ms of binning and in all:{text}");
             panel.flip(n % 2)?;
             panel.wait()?;
             let row = panel.pitch as usize / 4;
@@ -226,7 +238,7 @@ fn stills(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
 }
 
 pub fn run(args: &[String]) -> io::Result<()> {
-    let (dir, rest) = args.split_first().ok_or_else(|| io::Error::other("still <dir> [at=1,20] [press=right@2-2.5] [touch=0.1:0.7@1-4] [every=60] [soft=1] [turn=1] [memory=96] [seconds=60] [smooth=0] [pace=2] [stats=1] [hold=1] [log=file] [state=file] [out=still]"))?;
+    let (dir, rest) = args.split_first().ok_or_else(|| io::Error::other("still <dir> [at=1,20] [press=right@2-2.5] [touch=0.1:0.7@1-4] [every=60] [soft=1] [turn=1] [memory=96] [seconds=60] [detail=2] [smooth=0] [mirror=0] [counters=1] [pace=2] [stats=1] [hold=1] [log=file] [state=file] [out=still]"))?;
     let (s, mut stack) = (setup(rest)?, 0u64);
     if s.at.is_empty() {
         return live::run(dir, &s, &mut stack);

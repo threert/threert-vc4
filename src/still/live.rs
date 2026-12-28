@@ -22,6 +22,8 @@ use std::{
 const LIMIT: Duration = Duration::from_millis(1500);
 /// Without a picture for so long, the program ends.
 const STUCK: Duration = Duration::from_secs(10);
+/// And for the first one, that waits for a slow card.
+const LOADING: Duration = Duration::from_secs(90);
 /// Seconds that one line of the report covers.
 const PART: f32 = 4.0;
 /// So many fingers at once show and hide the statistics.
@@ -156,13 +158,16 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
             Ok(())
         });
         // Nothing on the panel ends a program that hangs, so it ends itself.
-        scope.spawn(move || loop {
-            match pulse.recv_timeout(STUCK) {
-                Ok(()) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) => {
-                    eprintln!("no picture for {} s", STUCK.as_secs());
-                    std::process::exit(1);
+        scope.spawn(move || {
+            let mut patience = LOADING;
+            loop {
+                match pulse.recv_timeout(patience) {
+                    Ok(()) => patience = STUCK,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => {
+                        eprintln!("no picture for {} s", patience.as_secs());
+                        std::process::exit(1);
+                    }
                 }
             }
         });
@@ -197,6 +202,8 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
             // What the frame in each slot has in it, with the milliseconds of the game, of its lists, and of the wait before them.
             let mut built_with = [(Counts::default(), [0.0f32; 3]); 2];
             let (mut shown, mut touches, mut lag) = (None::<Shown>, 0, 0.0f32);
+            // The game's own time: a picture that took long to load skips nothing of what was asked for.
+            let mut played = 0.0f32;
             while start.elapsed().as_secs_f32() < s.seconds && !touch::stopped() && !script.app.borrow().leave {
                 let waiting = Instant::now();
                 let Ok(Done { slot, mut took, number, glance }) = freed.recv() else { break };
@@ -218,7 +225,8 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
                 part.late += (late - lag > 0.5 * step) as usize;
                 lag = late;
                 clock = if dt == step { clock + step } else { now };
-                let mut input = Input { levels: theirs.clone(), ..s.input(clock) };
+                played += dt;
+                let mut input = Input { levels: theirs.clone(), ..s.input(played) };
                 if let Some(fingers) = &mut fingers {
                     fingers.update();
                     input.down.extend(fingers.down());

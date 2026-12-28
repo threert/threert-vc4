@@ -14,12 +14,14 @@ use crate::{
 };
 use super::stats::{Counts, Levels, Shown};
 use std::{collections::HashMap, fs::File, io, sync::Arc};
-use threert_still::{Above, App, Bodies, ABOVE, Choice, Key, Look, Moving, Place, Shot, Still, Stream, VIEWS};
+use threert_still::{Above, App, Bodies, Choice, Dome, Key, Look, Moving, Place, Shot, Still, Stream, ABOVE, FAR, HOURS, VIEWS};
 
 /// Places in memory: those around the camera, and those of the frames on their way.
 const PLACES: usize = 14;
 /// The picture of what wet ground mirrors, for a panel that lies: smaller than the view, and nobody sees it clearly.
 const MIRROR: [u32; 2] = [640, 384];
+/// And the two that become what a rough film shows of it, each drawn from the one before with the program of its name.
+const SOFT: [(&str, [u32; 2]); 2] = [("small", [160, 96]), ("soft", [96, 64])];
 
 /// What a number of the programs is until somebody gives it.
 const NOBODY: u32 = 0x7fc0_dead;
@@ -27,12 +29,12 @@ const NOBODY: u32 = 0x7fc0_dead;
 /// Memory for the lists of one frame while the GPU works on them.
 pub struct Frame {
     pub arena: Arena,
-    /// Of the view, of the mirror, and of the shadows from above.
-    tiles: [Tiles; 3],
+    /// Of the view, of the mirror, of the shadows from above, and of `SOFT`.
+    tiles: [Tiles; 5],
 }
 impl Frame {
     pub fn new(heap: &mut Heap) -> io::Result<Self> {
-        Ok(Self { arena: Arena::new(heap, 3 << 19)?, tiles: [Tiles::new(heap, 12 << 20)?, Tiles::new(heap, 4 << 20)?, Tiles::new(heap, 1 << 20)?] })
+        Ok(Self { arena: Arena::new(heap, 3 << 19)?, tiles: [Tiles::new(heap, 12 << 20)?, Tiles::new(heap, 4 << 20)?, Tiles::new(heap, 1 << 20)?, Tiles::new(heap, 1 << 17)?, Tiles::new(heap, 1 << 17)?] })
     }
 }
 /// A frame to draw. Whoever waits for the GPU lets go of its place then.
@@ -43,14 +45,14 @@ pub struct Built {
     pub counts: Counts,
 }
 
-/// How something is drawn: its program in each kind of picture, and its map.
+/// How something is drawn: its program in each kind of picture, for each of `HOURS`, and its map.
 struct Dress {
-    programs: [Option<usize>; 6],
+    programs: [[Option<usize>; HOURS.len()]; 6],
     map: Option<[u32; 3]>,
 }
 impl Dress {
-    fn program(&self, pass: Kind) -> Option<usize> {
-        self.programs[pass as usize]
+    fn program(&self, pass: Kind, hours: usize) -> Option<usize> {
+        self.programs[pass as usize][hours]
     }
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -99,9 +101,12 @@ pub struct Scene {
     stream: Stream,
     blocks: [Arc<Vec<crate::mem::Block>>; 2],
     boxes: Vec<(Vec3, Vec3)>,
-    sky: ([usize; 2], Mesh),
+    /// The programs with the sun and without, of the view and of the mirror.
+    sky: ([[usize; 2]; 2], Mesh, Dome),
     /// Where the picture of the mirror goes, and its texture; for a scene where nothing gets wet there is none.
     mirror: Option<(u32, usize)>,
+    /// The same for `SOFT`, with the program of each, and four corners.
+    soft: Option<([(u32, usize, usize); 2], Mesh)>,
     /// The same for the shadows, for a scene where something moves.
     over: Option<(u32, usize)>,
     above: Above,
@@ -143,17 +148,22 @@ impl Scene {
         };
         let mut dress = |name: &str| -> io::Result<Dress> {
             let look = Look::of(name);
-            let of = |name: Option<&str>| name.map(&program).transpose();
+            let of = |name: Option<&str>| -> io::Result<[Option<usize>; HOURS.len()]> {
+                let Some(name) = name else { return Ok([None; HOURS.len()]) };
+                let whole = program(name)?;
+                Ok(HOURS.map(|hours| Some(program(&format!("{name}{hours}")).unwrap_or(whole))))
+            };
             let programs = [of(look.view)?, of(look.dry)?, of(look.mirrored.as_deref())?, of(look.above.as_deref())?, of(look.near[0].as_deref())?, of(look.near[1].as_deref())?];
             Ok(Dress { programs, map: look.map.map(|key| map(key, heap)).transpose()? })
         };
         let materials = still.materials.iter().map(|name| dress(name)).collect::<io::Result<Vec<_>>>()?;
         let dressed = bodies.meshes.iter().map(|m| dress(&m.material)).collect::<io::Result<Vec<_>>>()?;
         let sky = read("sky.bin")?;
-        let word = |n: usize| u32::from_le_bytes(sky[n * 4..n * 4 + 4].try_into().unwrap());
-        let (count, stride, corners) = (word(0), word(1), word(2));
-        let (vertices, indices) = sky[12..].split_at((count * stride) as usize);
-        let sky = ([program("sky")?, program("sky.m")?], Mesh { vertices: heap.upload(vertices, 16)?.bus, indices: heap.upload(indices, 16)?.bus, stride, count: corners, last: count - 1, ..Default::default() });
+        let dome = Dome::read(&sky).map_err(io::Error::other)?;
+        let last = (dome.vertices.len() as u32 / dome.stride).saturating_sub(1);
+        let mesh = Mesh { vertices: heap.upload(&sky[dome.vertices.clone()], 16)?.bus, indices: heap.upload(&sky[dome.indices.clone()], 16)?.bus, stride: dome.stride, count: dome.count, last, ..Default::default() };
+        let heavens = |name: &str| -> io::Result<[usize; 2]> { program(name).map(|whole| [whole, program(&format!("{name}{FAR}")).unwrap_or(whole)]) };
+        let sky = ([heavens("sky")?, heavens("sky.m")?], mesh, dome);
 
         let one = bundle.materials.iter().enumerate().map(|(n, m)| program(&format!("{}.one", m.name)).unwrap_or(n)).collect();
 
@@ -166,6 +176,15 @@ impl Scene {
             let bus = heap.alloc((MIRROR[0] * MIRROR[1] * 4) as usize, 4096)?.bus;
             env.textures[bundle.name("pools").ok_or_else(|| io::Error::other("wet ground without pools"))?] = map("pools", heap)?;
             Some((bus, bundle.name("mirror").ok_or_else(|| io::Error::other("wet ground without a mirror"))?))
+        } else {
+            None
+        };
+        let soft = if mirror.is_some() && bundle.name("soft").is_some() {
+            let corners: Vec<u8> = [[-1i16, -1], [1, -1], [-1, 1], [1, 1]].iter().flat_map(|[x, y]| [*x, *y, 0, 0]).flat_map(i16::to_le_bytes).collect();
+            let indices: Vec<u8> = [0u16, 1, 2, 2, 1, 3].iter().flat_map(|n| n.to_le_bytes()).collect();
+            let mesh = Mesh { vertices: heap.upload(&corners, 16)?.bus, indices: heap.upload(&indices, 16)?.bus, stride: 8, count: 6, last: 3, ..Default::default() };
+            let mut one = |(name, [w, h]): (&str, [u32; 2])| -> io::Result<_> { Ok((heap.alloc((w * h * 4) as usize, 4096)?.bus, bundle.name(name).ok_or_else(|| io::Error::other(format!("nobody reads {name}")))?, program(name)?)) };
+            Some(([one(SOFT[0])?, one(SOFT[1])?], mesh))
         } else {
             None
         };
@@ -194,7 +213,7 @@ impl Scene {
         node.iter().chain([&poses]).for_each(|slot| slot.put(&mut env, [0.0; 4]));
         Ok(Self {
             env, bodies, dressed, models, node, poses, moving: Vec::new(), radians: 0.0, unit: Slot::new(&bundle, "unit"), offset: Slot::new(&bundle, "offset"), clip: Slot::new(&bundle, "clip"), map: bundle.name("map"),
-            bundle, one, materials, still, stream, blocks, boxes, sky, mirror, over, above: Above::default(), before: None, choice: Choice::default(), hud, over_all,
+            bundle, one, materials, still, stream, blocks, boxes, sky, mirror, soft, over, above: Above::default(), before: None, choice: Choice::default(), hud, over_all,
         })
     }
     /// The HUD looks like this from now on. Returns what the GPU knows its picture by.
@@ -236,7 +255,7 @@ impl Scene {
         // The picture may lie on its side.
         let lower = shot.lowered(camera.tan);
         let lowered = if turn != 0.0 { [-turn * lower, 0.0] } else { [0.0, lower] };
-        for (name, value) in ["lowered.x", "lowered.y", "screen.invX", "screen.invY"].into_iter().zip(lowered.into_iter().chain(target.size.map(|n| 1.0 / n as f32))) {
+        for (name, value) in ["lowered.x", "lowered.y"].into_iter().zip(lowered) {
             self.env.set(&self.bundle, name, value);
         }
         frame.arena.reset();
@@ -255,7 +274,20 @@ impl Scene {
             counts.mirrored = pass.triangles;
             count(&mut counts, "mirror", &pass, MIRROR);
             lists.push(pass.finish(map, arena, &tiles[1], 0xff00_0000)?);
+            if let Some((steps, corners)) = self.soft {
+                for (n, ((bus, texture, program), (name, size))) in steps.into_iter().zip(SOFT).enumerate() {
+                    let lying = if turn != 0.0 { [size[1], size[0]] } else { size };
+                    self.pixels(lying);
+                    let mut pass = Pass::new(Target { tiled: true, ..Target::new(bus, lying) }, &tiles[3 + n]);
+                    pass.config(gpu::ALWAYS | gpu::FRONT | gpu::BACK);
+                    pass.draw(arena, &self.bundle.materials[program], &self.env, &corners)?;
+                    self.env.textures[texture] = texture::config(Format::Rgba8888, lying, 1, bus, Sampler { wrap: [1, 1], bilinear: true, ..Default::default() });
+                    count(&mut counts, name, &pass, size);
+                    lists.push(pass.finish(map, arena, &tiles[3 + n], 0xff00_0000)?);
+                }
+            }
         }
+        self.pixels(target.size);
         if let Some((bus, texture)) = self.over {
             self.above.look(app, &self.bodies, self.radians);
             self.env.textures[texture] = texture::config(Format::Rgba8888, [ABOVE; 2], 1, bus, Sampler { wrap: [1, 1], bilinear: true, ..Default::default() });
@@ -279,7 +311,7 @@ impl Scene {
             ui::plate(&mut pass, arena, material, &self.env, shown.at, shown.size, turn)?;
         }
         // A number that nobody gives would be zero, and the picture only a little wrong.
-        let maps = ["map", "pools", "mirror", "clouds", "over", "hud"].map(|name| self.bundle.name(name));
+        let maps = ["map", "pools", "mirror", "small", "soft", "clouds", "over", "hud"].map(|name| self.bundle.name(name));
         let missing: Vec<&str> = self.bundle.names.iter().enumerate().filter(|(n, _)| self.env.values[*n] == NOBODY && !maps.contains(&Some(*n))).map(|(_, name)| name.as_str()).collect();
         if !missing.is_empty() {
             return Err(io::Error::other(format!("the programs read {}, and nobody gives it", missing.join(", "))));
@@ -289,6 +321,12 @@ impl Scene {
         counts.written = arena.used();
         Ok(Built { lists, _place: place, counts })
     }
+    /// How large a pixel is in the next picture.
+    fn pixels(&mut self, size: [u32; 2]) {
+        for (name, n) in ["screen.invX", "screen.invY"].into_iter().zip(size) {
+            self.env.set(&self.bundle, name, 1.0 / n as f32);
+        }
+    }
     /// Everything that shows in the view, or in the mirror.
     fn picture(&mut self, pass: &mut Pass, arena: &mut Arena, app: &App, place: &Place, sight: &Sight) -> io::Result<()> {
         let cam = sight.of(&sight.shot);
@@ -296,9 +334,8 @@ impl Scene {
         let list = place.lists.get((sight.kind == Kind::Mirror) as usize).ok_or_else(|| io::Error::other("a place without a list"))?;
         self.still.pick(list, &cam.planes(), cam.eye, &mut self.choice);
         // Near things first, and what lies under others last: the tiles' depth test spares the rest.
-        let order = |d: &threert_still::Draw| d.near.sqrt() + length(sub(self.boxes[d.block as usize].0, cam.eye)) + if d.buried { 1e6 } else { 0.0 };
-        self.choice.draws.sort_by(|a, b| order(a).total_cmp(&order(b)));
-        let mut streams = vec![0u32; 2 * self.materials.len()];
+        self.choice.draws.sort_by(|a, b| a.buried.cmp(&b.buried).then(a.near.total_cmp(&b.near)));
+        let (mut streams, hours) = (vec![0u32; 2 * self.materials.len()], app.hours());
         pass.config(gpu::OPAQUE | sight.sides());
         for d in &self.choice.draws {
             let block = &self.still.blocks[d.block as usize];
@@ -311,8 +348,8 @@ impl Scene {
                 other => other,
             };
             let (middle, half) = self.boxes[d.block as usize];
-            let marked = near != sight.kind && dress.program(near).is_some() && self.above.touches(middle, half);
-            let Some(program) = dress.program(if marked { near } else { sight.kind }) else { continue };
+            let marked = near != sight.kind && dress.program(near, hours).is_some() && self.above.touches(middle, half);
+            let Some(program) = dress.program(if marked { near } else { sight.kind }, hours) else { continue };
             let material = &self.bundle.materials[program];
             let stream = &mut streams[2 * block.material as usize + marked as usize];
             if *stream == 0 {
@@ -338,7 +375,13 @@ impl Scene {
         }
         self.clip.put(&mut self.env, clip);
         pass.config(gpu::FRONT | gpu::BACK | gpu::LESS_EQUAL | gpu::EARLY_Z);
-        pass.draw(arena, &self.bundle.materials[self.sky.0[(sight.kind == Kind::Mirror) as usize]], &self.env, &self.sky.1)?;
+        let (programs, sky, dome) = &self.sky;
+        let (towards, cosine) = app.sun().unwrap_or(([0.0; 3], -1.0));
+        for (program, parts) in programs[(sight.kind == Kind::Mirror) as usize].into_iter().zip(dome.split(towards, cosine)) {
+            for (first, count) in parts {
+                pass.draw(arena, &self.bundle.materials[program], &self.env, &Mesh { indices: sky.indices + first * 2, count, ..*sky })?;
+            }
+        }
         self.moves(pass, arena, app, sight, |blend| blend)
     }
     /// What bodies keep from the ground.
@@ -348,7 +391,7 @@ impl Scene {
         for n in 0..self.above.marks.len() {
             let m = self.above.marks[n];
             let (mesh, node) = (&self.bodies.meshes[m.mesh], &app.nodes[m.node]);
-            let Some(program) = self.dressed[m.mesh].program(Kind::Above) else { continue };
+            let Some(program) = self.dressed[m.mesh].program(Kind::Above, 0) else { continue };
             self.offset.put(&mut self.env, [mesh.origin[0], mesh.origin[1] + node.high, mesh.origin[2]]);
             self.clip.put(&mut self.env, self.above.matrix(node, mesh.origin, mesh.unit));
             self.body(pass, arena, app, &m, program)?;
@@ -360,7 +403,7 @@ impl Scene {
         for n in 0..self.moving.len() {
             let m = self.moving[n];
             let (mesh, node, dress) = (&self.bodies.meshes[m.mesh], &app.nodes[m.node], &self.dressed[m.mesh]);
-            let Some(program) = dress.program(sight.kind).filter(|_| which(mesh.blends)) else { continue };
+            let Some(program) = dress.program(sight.kind, 0).filter(|_| which(mesh.blends)) else { continue };
             pass.config(sight.sides() | if mesh.blends { gpu::LESS_EQUAL | gpu::EARLY_Z } else { gpu::OPAQUE });
             let cam = sight.of(&sight.shot.about(node));
             self.offset.put(&mut self.env, sub(mesh.origin, cam.eye));

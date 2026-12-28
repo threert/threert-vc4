@@ -7,7 +7,7 @@
 // into one varying per component that the compiled program really uses.
 import type * as THREE from "three/webgpu";
 import * as OWN from "three/tsl";
-import { Graph, lift, plant, type Node, type Portable, type Sfu } from "./hir.ts";
+import { Graph, lift, plant, together, type Node, type Portable, type Sfu } from "./hir.ts";
 import type { Cond } from "./isa.ts";
 import type { Material } from "./material.ts";
 
@@ -871,7 +871,7 @@ export function material(m: Nodes): Material & { link: Link } {
       while (color.length < 3) color.push(color[0]!);
       if (own?.results.keep) t.stay(t.planted(own, m.output)(own.results.keep[0]!));
       const rest = { depth: m.depth, keep: t.keep ? { test: t.keep, cond: "nc" as const } : undefined };
-      if (!m.blend) return { color: g.pack8([color[0], color[1], color[2], color[3]]), ...rest };
+      if (!m.blend) return { color: (color[3] || g.native ? undefined : together(g, color)) ?? g.pack8([color[0], color[1], color[2], color[3]]), ...rest };
       const alpha = color[3] ?? g.f(1), left = g.sub(g.f(1), alpha);
       const rgb = color.slice(0, 3).map((c) => (m.blend === "premultiplied" ? c : g.mul(m.blend === "alpha" ? g.sat(c) : c, alpha)));
       return { color: g.pack8(rgb), ...rest, blend: { samples: m.samples ?? 4, keep: m.blend === "add" ? undefined : g.pack8([left, left, left, left]) } };
