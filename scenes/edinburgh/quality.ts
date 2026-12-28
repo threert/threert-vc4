@@ -3,8 +3,8 @@
 //   bun scenes/edinburgh/quality.ts <port>
 import { resolve } from "node:path";
 
-// The street and its textures are decided here, on the build machine: cook.py
-// makes one level of them, and the device shows which.
+// The street and its textures are decided here, on the build machine: there is
+// one level of them, and the device shows which.
 const COOKED: Record<string, number> = { street: 1, textures: 1 };
 
 const plan = await Bun.file(resolve(process.argv[2]!, "walk/quality.json")).json();

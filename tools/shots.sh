@@ -5,7 +5,7 @@
 cd "$(dirname "$0")/.."
 SSH="-F ${VC4_SSH_CONFIG:-/tmp/zssh.conf}"
 if [ -n "$FILES" ]; then
-  rsync -rtz --partial --delete --exclude='*.raw' --exclude=pieces.bin --exclude=shown.bin --exclude=seen.bin --exclude=area.bin --exclude=record \
+  rsync -rtz --partial --delete --exclude='*.raw' \
     -e "ssh $SSH" out/edinburgh/ zero:/opt/threert-vc4/edinburgh/
 fi
 VC4_BEFORE='rm -f out/walk-*.ppm' VC4_RUN=${VC4_RUN:-55} VC4_TIMEOUT=80 sh tools/dev.sh "walk $*"
