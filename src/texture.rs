@@ -155,10 +155,10 @@ impl Texture {
         (head[0] == MAGIC).then_some(())?;
         Some(Self { format: Format::from_code(head[1])?, size: [head[2], head[3]], levels: head[4], base: head[5] as usize, data: data.to_vec() })
     }
-    /// From the raw levels `cook.py` writes: width, height, count, rgba8888.
+    /// From the raw levels a cook writes: width, height, count, rgba8888.
     pub fn from_raw(format: Format, raw: &[u8]) -> Self {
         let word = |n: usize| u32::from_le_bytes(raw[n * 4..n * 4 + 4].try_into().unwrap());
-        let (size, count) = ([word(0), word(1)], word(2) as usize);
+        let (size, count) = ([word(0), word(1)], (word(2) & !PLAIN) as usize);
         let mut at = 12;
         let levels: Vec<Vec<u8>> = (0..count)
             .map(|n| {
@@ -171,6 +171,12 @@ impl Texture {
         Self::new(format, size, &levels)
     }
 }
+/// With the count of levels in a raw file whose picture must not be compressed (console/still/app/dress.py in ThreeRT).
+const PLAIN: u32 = 1 << 16;
+pub fn plain(raw: &[u8]) -> bool {
+    raw.get(8..12).is_some_and(|n| u32::from_le_bytes(n.try_into().unwrap()) & PLAIN != 0)
+}
+
 /// One level of rgba8888 in `format`'s elements.
 pub fn encode(format: Format, size: [usize; 2], rgba: &[u8]) -> Vec<u8> {
     let texels = || rgba.chunks_exact(4).enumerate();

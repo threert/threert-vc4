@@ -551,11 +551,12 @@ function stages(m: Material & { link: Link }, most: number, alone = false, carri
   const read = new Set(rows.flat().flatMap((r) => [...reach(r)]).filter((n) => n.op === "attribute").map((n) => n.key!.split(".")[0]!));
   if (alone) read.add("position");
   const { layout } = m.link;
-  const attributes = [...read].map((name) => {
+  // Numbered by all that a vertex has: programs that read less of the same vertices find it at the same numbers.
+  const attributes = Object.keys(layout.attributes).map((name) => {
     const a = layout.attributes[name]!, streams = layout.streams ?? [0];
     const stream = streams.reduce((best, first, n) => (first <= a.word ? n : best), 0);
     return { name, stream, offset: (a.word - streams[stream]!) * 4 + (a.part ?? 0) * (a.format === "f32" ? 4 : a.format === "u8" || a.format === "u8n" ? 1 : 2), format: a.format, size: a.size };
-  }).sort((a, b) => a.stream - b.stream || a.offset - b.offset);
+  }).sort((a, b) => a.stream - b.stream || a.offset - b.offset).map((a, register) => ({ ...a, register })).filter((a) => read.has(a.name));
   const strides = (layout.streams ?? [0]).map((first, n, all) => ((all[n + 1] ?? layout.words) - first) * 4);
   // An alpha of one is a word of its own: three lanes are enough for the colour.
   const solid = g.value(colour[3]!) !== undefined;
@@ -573,7 +574,7 @@ const program = (kind: string, inputs: string[], end: string, lines: string[]) =
 
 /** For the Vita. */
 export function compileCg(m: Material & { link: Link }): CgMaterial {
-  const { slots, pixels, attributes, strides, biases, blend, depth, shape, ...write } = stages(m, 10), fs = write.fragment(), vs = write.vertex();
+  const { slots, pixels, strides, biases, blend, depth, shape, ...write } = stages(m, 10), attributes = write.attributes.map(({ register, ...a }) => a), fs = write.fragment(), vs = write.vertex();
   const inputs = [...slots.map(input), ...(pixels ? ["float4 pixel : WPOS"] : []), ...[...fs.samplers].map((s) => `uniform sampler2D s_${identifier(s)}`), ...arrays(fs.f, fs.h)];
   const outputs = [...attributes.map((a) => `${vector("float", a.size)} a_${a.name}`), ...arrays(vs.f, vs.h), "out float4 clip : POSITION", ...slots.map((s, n) => `out ${input(s, n)}`)];
   return {
@@ -606,19 +607,22 @@ export interface RsxMaterial {
 }
 /** What ThreeRT's console/ps3 gives every program by itself: a pixel of the picture, and how far a metre above its mirror goes. */
 const RENDERER: Record<string, [name: string, part: string]> = { "screen.invX": ["e_screen", "x"], "screen.invY": ["e_screen", "y"], "lowered.x": ["e_screen", "z"], "lowered.y": ["e_screen", "w"] };
-/** The unit of the picture that its mirror shows. */
-const MIRROR = 9;
+/** The units of the pictures that the renderer itself draws. */
+const PICTURES: Record<string, number> = { mirror: 9, over: 11 };
 /** For the RSX. What the renderer knows of a part and of the eye is `unit`, `offset` and `camera`; everything else is a
  *  parameter of the app's. `place` says what the vertices are: those of a still part, of a sky all around the eye, or of a
  *  node, that has a matrix. Its materials go by its own axes, and find its four values as `node0` to `node3`. One that bends
  *  has a stream for each pose, all alike, before the one of what stays the same, and finds as `poses` how much it has of
  *  them. A texture
+ *  called `over` is the one of all shadows around the eye, from above, and a node's program that draws a `shadow` into that counts
+ *  `offset` from the ground below it: so far that is below the node's own origin. One
  *  called `mirror` is the picture of what the view's plane mirrors, and a program that is `mirrored` draws into that: it
  *  leaves out what is below the plane. */
-export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" | "node" = "part", mirrored = false): RsxMaterial {
-  const { slots, pixels, attributes, strides, blend, depth, shape, moved, ...write } = stages(m, 8, true, place === "node" ? /^(node[0-3]|poses)\./ : undefined);
+export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" | "node" | "shadow" = "part", mirrored = false): RsxMaterial {
+  const still = place === "part" || place === "sky";
+  const { slots, pixels, attributes, strides, blend, depth, shape, moved, ...write } = stages(m, 8, true, !still ? /^(node[0-3]|poses)\./ : undefined);
   const stride = strides.pop()!, posed = strides[0] ?? 0;
-  if (shape !== "triangles" || (posed && (place !== "node" || strides.some((s) => s !== posed)))) throw new Error(`${m.name}: the PS3 draws triangles, of vertices in one row, or of a node with poses that are all alike`);
+  if (shape !== "triangles" || (posed && (still || strides.some((s) => s !== posed)))) throw new Error(`${m.name}: the PS3 draws triangles, of vertices in one row, or of a node with poses that are all alike`);
   const params = new Set<string>();
   const named = (own: Record<string, string>) => {
     const used = new Set<string>(), get: Named = (key) => {
@@ -633,24 +637,24 @@ export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" |
     };
     return { get, declared: () => [...used].map((n) => `uniform float4 ${n};\n`).join("") };
   };
-  const values: Record<string, string> = place === "node" ? { ...Object.fromEntries([0, 1, 2, 3].map((k) => [`node${k}`, `o[${4 + k}]`])), poses: "o[8]" } : {};
+  const values: Record<string, string> = !still ? { ...Object.fromEntries([0, 1, 2, 3].map((k) => [`node${k}`, `o[${4 + k}]`])), poses: "o[8]" } : {};
   const v = named({ unit: "o[0].wwww", offset: "offset", camera: "e_eye", ...values }), f = named({});
-  const vs = write.vertex(v.get), fs = write.fragment(f.get), all = [...fs.samplers], samplers = all.filter((s) => s !== "mirror");
+  const vs = write.vertex(v.get), fs = write.fragment(f.get), all = [...fs.samplers], samplers = all.filter((s) => !(s in PICTURES));
   if (samplers.length > 8) throw new Error(`${m.name}: ${samplers.length} textures, not 8`);
   // The place is worked out in one way in all programs, or the passes would not agree on what is in front.
-  const local = `part_position(${moved ? "moved" : "a_position.xyz"})`, way = place === "node" ? `node_point(${local})` : local;
-  const outputs = [...attributes.map((a, n) => `${a.name === "position" ? "float4" : vector("float", a.size)} a_${a.name} : ATTR${n}`), "out float4 clip : POSITION", ...slots.map((s, n) => `out ${input(s, n)}`), ...(mirrored ? ["out float above : CLP0"] : [])];
+  const local = `part_position(${moved ? "moved" : "a_position.xyz"})`, way = still ? local : `node_point(${local})`;
+  const outputs = [...attributes.map((a) => `${a.name === "position" ? "float4" : vector("float", a.size)} a_${a.name} : ATTR${a.register}`), "out float4 clip : POSITION", ...slots.map((s, n) => `out ${input(s, n)}`), ...(mirrored ? ["out float above : CLP0"] : [])];
   const vertex = program("void", outputs, "", [
-    `float3 offset = O_CENTER - ${place === "node" ? "node_own(e_eye.xyz)" : "e_eye.xyz"};`, ...vs.lines,
+    place === "shadow" ? "float3 offset = O_CENTER + float3(0, o[9].x, 0);" : `float3 offset = O_CENTER - ${still ? "e_eye.xyz" : "node_own(e_eye.xyz)"};`, ...vs.lines,
     ...(place === "sky" ? [`clip = project(e_eye.xyz + ${way} * 100);`, "clip.z = clip.w * 0.99999;"] : [`clip = project(${way});`]),
     // The sky has no place that could be below it.
     ...(mirrored ? [place === "sky" ? "above = 1;" : `above = over_mirror(${way});`] : []),
   ]);
-  const inputs = [...slots.map(input), ...(pixels ? ["float4 pixel : WPOS"] : []), ...all.map((s) => `uniform sampler2D s_${identifier(s)} : TEXUNIT${s === "mirror" ? MIRROR : samplers.indexOf(s)}`)];
+  const inputs = [...slots.map(input), ...(pixels ? ["float4 pixel : WPOS"] : []), ...all.map((s) => `uniform sampler2D s_${identifier(s)} : TEXUNIT${PICTURES[s] ?? samplers.indexOf(s)}`)];
   return {
     name: m.name, stride, posed, samplers, blend, depth, cost: { vertex: vs.cost, fragment: fs.cost },
     vertex: `#define VERTEX\n#include "engine.cg"\n${mirrored ? '#include "mirror.cg"\n' : ""}${v.declared()}${vertex}`, fragment: `${f.declared()}${program("half4", inputs, " : COLOR", fs.lines)}`,
-    attributes: attributes.map(({ name, stream, offset, format, size }, register) => ({ name, register, key: posed && stream < strides.length ? stream + 1 : 0, offset, format, size })), params: [...params],
+    attributes: attributes.map(({ name, stream, offset, format, size, register }) => ({ name, register, key: posed && stream < strides.length ? stream + 1 : 0, offset, format, size })), params: [...params],
   };
 }
 const FORMATS: Attribute["format"][] = ["f32", "f16", "i16", "i16n", "u8", "u8n"];

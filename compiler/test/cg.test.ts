@@ -144,6 +144,11 @@ test("what bends has a stream for each pose on the PS3, and a node says how much
   expect(made.attributes.map(({ name, register, key, offset }) => [name, register, key, offset])).toEqual([["position", 0, 1, 0], ["facing", 1, 1, 8], ["position1", 2, 2, 0], ["facing1", 3, 2, 8], ["own", 4, 0, 0]]);
   expect([made.posed, made.stride, made.params]).toEqual([12, 4, []]);
   expect(made.vertex).toContain("o[8].x");
+  // What reads less of the same vertices finds it at the same numbers.
+  const flat = compileRsx(material({ name: "own", layout: posed, position: positionLocal.mul(poses.x).add(attribute("position1").mul(poses.y)), color: vec3(1) }), "shadow");
+  expect(flat.attributes.map(({ name, register }) => [name, register])).toEqual([["position", 0], ["position1", 2]]);
+  expect(flat.vertex).toMatch(/a_position1 : ATTR2,/);
+  expect(flat.vertex).toContain("float3 offset = O_CENTER + float3(0, o[9].x, 0);");
   // Of a part there is one shape, and poses are all alike.
   expect(() => compileRsx(bends(posed))).toThrow(/poses/);
   expect(() => compileRsx(bends({ ...posed, words: 8, streams: [0, 3, 7], attributes: { ...posed.attributes, own: { word: 7, format: "u8n", size: 4 } } }), "node")).toThrow(/alike/);

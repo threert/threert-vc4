@@ -12,7 +12,7 @@ use crate::{
     texture::{self, Format, Sampler, Texture},
 };
 use std::{collections::HashMap, fs::File, io, sync::Arc};
-use threert_still::{App, Bodies, Choice, Key, Look, Moving, Place, Shot, Still, Stream, VIEWS};
+use threert_still::{Above, App, Bodies, ABOVE, Choice, Key, Look, Moving, Place, Shot, Still, Stream, VIEWS};
 
 /// Places in memory: those around the camera, and those of the frames on their way.
 const PLACES: usize = 14;
@@ -25,12 +25,12 @@ const NOBODY: u32 = 0x7fc0_dead;
 /// Memory for the lists of one frame while the GPU works on them.
 pub struct Frame {
     pub arena: Arena,
-    /// Of the view and of the mirror.
-    tiles: [Tiles; 2],
+    /// Of the view, of the mirror, and of the shadows from above.
+    tiles: [Tiles; 3],
 }
 impl Frame {
     pub fn new(heap: &mut Heap) -> io::Result<Self> {
-        Ok(Self { arena: Arena::new(heap, 3 << 19)?, tiles: [Tiles::new(heap, 12 << 20)?, Tiles::new(heap, 4 << 20)?] })
+        Ok(Self { arena: Arena::new(heap, 3 << 19)?, tiles: [Tiles::new(heap, 12 << 20)?, Tiles::new(heap, 4 << 20)?, Tiles::new(heap, 1 << 20)?] })
     }
 }
 /// A frame to draw. Whoever waits for the GPU lets go of `place` then.
@@ -44,9 +44,9 @@ pub struct Built {
     pub mirrored: usize,
 }
 
-/// How something is drawn: the programs for the view, for that while nothing mirrors, and for the mirror, and its map.
+/// How something is drawn: its program in each kind of picture, and its map.
 struct Dress {
-    programs: [Option<usize>; 3],
+    programs: [Option<usize>; 6],
     map: Option<[u32; 3]>,
 }
 impl Dress {
@@ -60,6 +60,10 @@ enum Kind {
     View,
     Dry,
     Mirror,
+    /// What bodies keep from the ground, from above; and ground that is in that, as in `View` and in `Dry`.
+    Above,
+    Near,
+    NearDry,
 }
 /// One of a frame's pictures: what it is of, and its camera.
 struct Sight {
@@ -95,6 +99,9 @@ pub struct Scene {
     sky: ([usize; 2], Mesh),
     /// Where the picture of the mirror goes, and its texture; for a scene where nothing gets wet there is none.
     mirror: Option<(u32, usize)>,
+    /// The same for the shadows, for a scene where something moves.
+    over: Option<(u32, usize)>,
+    above: Above,
     /// What moves: its models, how each mesh is drawn, and where they are for the GPU.
     bodies: Bodies,
     dressed: Vec<Dress>,
@@ -129,7 +136,9 @@ impl Scene {
         };
         let mut dress = |name: &str| -> io::Result<Dress> {
             let look = Look::of(name);
-            Ok(Dress { programs: [Some(program(look.view)?), Some(program(look.dry)?), look.mirrored.map(|name| program(&name)).transpose()?], map: look.map.map(|key| map(key, heap)).transpose()? })
+            let of = |name: Option<&str>| name.map(&program).transpose();
+            let programs = [of(look.view)?, of(look.dry)?, of(look.mirrored.as_deref())?, of(look.above.as_deref())?, of(look.near[0].as_deref())?, of(look.near[1].as_deref())?];
+            Ok(Dress { programs, map: look.map.map(|key| map(key, heap)).transpose()? })
         };
         let materials = still.materials.iter().map(|name| dress(name)).collect::<io::Result<Vec<_>>>()?;
         let dressed = bodies.meshes.iter().map(|m| dress(&m.material)).collect::<io::Result<Vec<_>>>()?;
@@ -151,6 +160,13 @@ impl Scene {
         } else {
             None
         };
+        let over = match bundle.name("over") {
+            Some(n) if !bodies.meshes.is_empty() => Some((heap.alloc((ABOVE * ABOVE * 4) as usize, 4096)?.bus, n)),
+            _ => None,
+        };
+        if let Some(n) = bundle.name("clouds") {
+            env.textures[n] = map("clouds", heap)?;
+        }
         let size = still.portion().next_multiple_of(4096);
         let mut slots = |size: usize, count: usize| (0..count).map(|_| heap.alloc(size, 4096)).collect::<io::Result<Vec<_>>>().map(Arc::new);
         let indices = (still.place(sets) * 2).next_multiple_of(4096);
@@ -167,7 +183,7 @@ impl Scene {
         node.iter().chain([&poses]).for_each(|slot| slot.put(&mut env, [0.0; 4]));
         Ok(Self {
             env, bodies, dressed, models, node, poses, moving: Vec::new(), unit: Slot::new(&bundle, "unit"), offset: Slot::new(&bundle, "offset"), clip: Slot::new(&bundle, "clip"), map: bundle.name("map"),
-            bundle, materials, still, stream, blocks, boxes, sky, mirror, before: None, choice: Choice::default(),
+            bundle, materials, still, stream, blocks, boxes, sky, mirror, over, above: Above::default(), before: None, choice: Choice::default(),
         })
     }
     /// The picture that the script asked for, `dt` seconds after the last one.
@@ -215,10 +231,20 @@ impl Scene {
             (count, behind) = ([pass.draws, pass.triangles], pass.triangles);
             lists.push(pass.finish(map, arena, &tiles[1], 0xff00_0000)?);
         }
+        if let Some((bus, texture)) = self.over {
+            self.above.look(app, &self.bodies, self.still.radians);
+            self.env.textures[texture] = texture::config(Format::Rgba8888, [ABOVE; 2], 1, bus, Sampler { wrap: [1, 1], bilinear: true, ..Default::default() });
+            if !self.above.marks.is_empty() {
+                let mut pass = Pass::new(Target { tiled: true, ..Target::new(bus, [ABOVE; 2]) }, &tiles[2]);
+                self.shadows(&mut pass, arena, app)?;
+                (count[0], count[1]) = (count[0] + pass.draws, count[1] + pass.triangles);
+                lists.push(pass.finish(map, arena, &tiles[2], u32::MAX)?);
+            }
+        }
         let mut pass = Pass::new(target, &tiles[0]);
         self.picture(&mut pass, arena, app, &place, &sight)?;
         // A number that nobody gives would be zero, and the picture only a little wrong.
-        let maps = ["map", "pools", "mirror"].map(|name| self.bundle.name(name));
+        let maps = ["map", "pools", "mirror", "clouds", "over"].map(|name| self.bundle.name(name));
         let missing: Vec<&str> = self.bundle.names.iter().enumerate().filter(|(n, _)| self.env.values[*n] == NOBODY && !maps.contains(&Some(*n))).map(|(_, name)| name.as_str()).collect();
         if !missing.is_empty() {
             return Err(io::Error::other(format!("the programs read {}, and nobody gives it", missing.join(", "))));
@@ -236,15 +262,23 @@ impl Scene {
         // Near things first, and what lies under others last: the tiles' depth test spares the rest.
         let order = |d: &threert_still::Draw| d.near.sqrt() + length(sub(self.boxes[d.block as usize].0, cam.eye)) + if d.buried { 1e6 } else { 0.0 };
         self.choice.draws.sort_by(|a, b| order(a).total_cmp(&order(b)));
-        let mut streams = vec![0u32; self.materials.len()];
+        let mut streams = vec![0u32; 2 * self.materials.len()];
         pass.config(gpu::OPAQUE | sight.sides());
         for d in &self.choice.draws {
             let block = &self.still.blocks[d.block as usize];
             let Some(vertices) = place.vertices(block.part) else { continue };
             let dress = &self.materials[block.material as usize];
-            let Some(program) = dress.program(sight.kind) else { continue };
+            // Ground with a shadow on it has another program.
+            let near = match sight.kind {
+                Kind::View => Kind::Near,
+                Kind::Dry => Kind::NearDry,
+                other => other,
+            };
+            let (middle, half) = self.boxes[d.block as usize];
+            let marked = near != sight.kind && dress.program(near).is_some() && self.above.touches(middle, half);
+            let Some(program) = dress.program(if marked { near } else { sight.kind }) else { continue };
             let material = &self.bundle.materials[program];
-            let stream = &mut streams[block.material as usize];
+            let stream = &mut streams[2 * block.material as usize + marked as usize];
             if *stream == 0 {
                 if let (Some(n), Some(map)) = (self.map, dress.map) {
                     self.env.textures[n] = map;
@@ -271,31 +305,51 @@ impl Scene {
         pass.draw(arena, &self.bundle.materials[self.sky.0[(sight.kind == Kind::Mirror) as usize]], &self.env, &self.sky.1)?;
         self.moves(pass, arena, app, sight, |blend| blend)
     }
+    /// What bodies keep from the ground.
+    fn shadows(&mut self, pass: &mut Pass, arena: &mut Arena, app: &App) -> io::Result<()> {
+        pass.view(&self.bundle, &mut self.env);
+        pass.config(gpu::ALWAYS | gpu::FRONT | gpu::BACK);
+        for n in 0..self.above.marks.len() {
+            let m = self.above.marks[n];
+            let (mesh, node) = (&self.bodies.meshes[m.mesh], &app.nodes[m.node]);
+            let Some(program) = self.dressed[m.mesh].program(Kind::Above) else { continue };
+            self.offset.put(&mut self.env, [mesh.origin[0], mesh.origin[1] + node.high, mesh.origin[2]]);
+            self.clip.put(&mut self.env, self.above.matrix(node, mesh.origin, mesh.unit));
+            self.body(pass, arena, app, &m, program)?;
+        }
+        Ok(())
+    }
     /// The meshes of what moves, those that blend or the others.
     fn moves(&mut self, pass: &mut Pass, arena: &mut Arena, app: &App, sight: &Sight, which: impl Fn(bool) -> bool) -> io::Result<()> {
-        for m in &self.moving {
+        for n in 0..self.moving.len() {
+            let m = self.moving[n];
             let (mesh, node, dress) = (&self.bodies.meshes[m.mesh], &app.nodes[m.node], &self.dressed[m.mesh]);
             let Some(program) = dress.program(sight.kind).filter(|_| which(mesh.blends)) else { continue };
             pass.config(sight.sides() | if mesh.blends { gpu::LESS_EQUAL | gpu::EARLY_Z } else { gpu::OPAQUE });
             let cam = sight.of(&sight.shot.about(node));
-            self.unit.put(&mut self.env, [mesh.unit]);
             self.offset.put(&mut self.env, sub(mesh.origin, cam.eye));
             self.clip.put(&mut self.env, cam.matrix(mesh.origin, mesh.unit));
-            self.node.iter().zip(node.value).for_each(|(slot, value)| slot.put(&mut self.env, value));
-            if let (Some(n), Some(map)) = (self.map, dress.map) {
-                self.env.textures[n] = map;
-            }
-            let pose = app.pose(node);
-            self.poses.put(&mut self.env, pose.shares);
-            // What bends has four poses in buffers of their own, and then what is the same in all of them.
-            let mut buffers = mesh.rows(pose).into_iter().flatten().chain([mesh.vertices]).map(|at| self.models + at).zip(mesh.strides());
-            let (vertices, stride) = buffers.next().unwrap_or_default();
-            let mut more = [(0, 0); 4];
-            more.iter_mut().zip(buffers).for_each(|(to, from)| *to = from);
-            let it = Mesh { vertices, stride, more, indices: self.models + m.indices, count: m.count, last: mesh.count - 1, ..Default::default() };
-            pass.draw(arena, &self.bundle.materials[program], &self.env, &it)?;
+            self.body(pass, arena, app, &m, program)?;
         }
         Ok(())
+    }
+    /// One of them, once it is said where from.
+    fn body(&mut self, pass: &mut Pass, arena: &mut Arena, app: &App, m: &Moving, program: usize) -> io::Result<()> {
+        let (mesh, node) = (&self.bodies.meshes[m.mesh], &app.nodes[m.node]);
+        self.unit.put(&mut self.env, [mesh.unit]);
+        self.node.iter().zip(node.value).for_each(|(slot, value)| slot.put(&mut self.env, value));
+        if let (Some(n), Some(map)) = (self.map, self.dressed[m.mesh].map) {
+            self.env.textures[n] = map;
+        }
+        let pose = app.pose(node);
+        self.poses.put(&mut self.env, pose.shares);
+        // What bends has four poses in buffers of their own, and then what is the same in all of them.
+        let mut buffers = mesh.rows(pose).into_iter().flatten().chain([mesh.vertices]).map(|at| self.models + at).zip(mesh.strides());
+        let (vertices, stride) = buffers.next().unwrap_or_default();
+        let mut more = [(0, 0); 4];
+        more.iter_mut().zip(buffers).for_each(|(to, from)| *to = from);
+        let it = Mesh { vertices, stride, more, indices: self.models + m.indices, count: m.count, last: mesh.count - 1, ..Default::default() };
+        pass.draw(arena, &self.bundle.materials[program], &self.env, &it)
     }
     /// Places made so far, bytes read for them, and pictures that had to do with the place beside theirs.
     pub fn report(&self) -> [usize; 3] {

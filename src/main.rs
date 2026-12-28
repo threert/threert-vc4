@@ -76,7 +76,7 @@ fn probe() -> io::Result<()> {
     Ok(())
 }
 
-/// `tex <format> <file.raw>...`: writes `<file.tex>` beside each raw file.
+/// `tex <format> <file.raw>...`: writes `<file.tex>` beside each raw file. One that asks to stay as it is becomes rgba8.
 fn pack(args: &[String]) -> io::Result<()> {
     use texture::Format::*;
     let (format, files) = args.split_first().ok_or_else(|| io::Error::other("no format"))?;
@@ -89,7 +89,8 @@ fn pack(args: &[String]) -> io::Result<()> {
         other => return Err(io::Error::other(format!("no format {other}"))),
     };
     for path in files {
-        let made = texture::Texture::from_raw(format, &std::fs::read(path)?);
+        let raw = std::fs::read(path)?;
+        let made = texture::Texture::from_raw(if texture::plain(&raw) { Rgba8888 } else { format }, &raw);
         let path = path.replace(".raw", ".tex");
         std::fs::write(&path, made.to_file())?;
         println!("{path}: {:?} {:?} {} levels, {:.2} MB", made.format, made.size, made.levels, made.data.len() as f32 / 1e6);
