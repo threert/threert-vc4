@@ -287,17 +287,18 @@ impl Scene {
                 }
             }
         }
-        self.pixels(target.size);
         if let Some((bus, texture)) = self.over {
             self.above.look(app, &self.bodies, self.radians);
             self.env.textures[texture] = texture::config(Format::Rgba8888, [ABOVE; 2], 1, bus, Sampler { wrap: [1, 1], bilinear: true, ..Default::default() });
             if !self.above.marks.is_empty() {
                 let mut pass = Pass::new(Target { tiled: true, ..Target::new(bus, [ABOVE; 2]) }, &tiles[2]);
+                self.pixels([ABOVE; 2]);
                 self.shadows(&mut pass, arena, app)?;
                 count(&mut counts, "shadows", &pass, [ABOVE; 2]);
                 lists.push(pass.finish(map, arena, &tiles[2], u32::MAX)?);
             }
         }
+        self.pixels(target.size);
         let mut pass = Pass::new(target, &tiles[0]);
         self.picture(&mut pass, arena, app, &place, &sight)?;
         let (program, texture) = self.over_all;
