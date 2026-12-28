@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import * as THREE from "three/webgpu";
 import * as TSL from "three/tsl";
 import { compileCg, compileRsx, type CgStage } from "../src/cg.ts";
+import { compileMaterial } from "../src/material.ts";
 import { Graph } from "../src/hir.ts";
 import { float } from "../src/isa.ts";
 import { word } from "../src/once.ts";
@@ -172,4 +173,27 @@ test("the picture of a mirror on the PS3", () => {
     expect(vertex).toContain("out float above : CLP0");
     expect(vertex).toContain(`above = ${above};`);
   }
+});
+test("what the sun sees on the PS3, as a picture of depths", () => {
+  const small: Layout = { words: 2, attributes: { position: { word: 0, format: "i16", size: 3 } } };
+  const way = positionLocal.mul(uniform(0).setName("unit")).add(uniform(new THREE.Vector3()).setName("offset")), row = (n: number) => { const v = uniform(new THREE.Vector4()).setName(`cast${n}`) as any; return dot(way, v.xyz).add(v.w); };
+  const at = varying(vec3(row(0), row(1), row(2)), "cast"), sees = material({ name: "own", layout: small, color: vec3((texture(picture("sunlit"), at.xy) as any).compare(at.z)) });
+  const part = compileRsx(sees), node = compileRsx(sees, "node");
+  // The renderer brings it and the rows that lead into it, along a node's own axes too.
+  expect([part.samplers, part.params, node.params]).toEqual([[], [], []]);
+  expect(part.fragment).toContain("uniform sampler2D s_sunlit : TEXUNIT8");
+  expect(part.fragment).toMatch(/tex2D\(s_sunlit, float3\(v\d\.xy, v\d\.\w\)\)/);
+  expect(part.vertex).toContain("uniform float4 e_cast[5];");
+  // An instruction reads one of its constants: each row is a dot product, and is not brought together from three.
+  for (const k of [0, 1, 2]) { expect(part.vertex).toMatch(new RegExp(`dot\\(.*, e_cast\\[${k}\\]\\.xyzw\\)`)); expect(node.vertex).toMatch(new RegExp(`dot\\(.*, o\\[${10 + k}\\]\\.xyzw\\)`)); }
+  // The others have no such pictures.
+  expect(() => compileMaterial(sees)).toThrow(/depth/);
+});
+test("two textures share an interpolator on the PS3 where there is no other room", () => {
+  const small: Layout = { words: 4, attributes: { position: { word: 0, format: "i16", size: 3 }, uv: { word: 2, format: "i16", size: 2 }, tint: { word: 3, format: "u8n", size: 4 } } };
+  const one = (k: number) => texture(picture(`map${k}`), varying((attribute("uv") as any).mul(1 + k), `at${k}`)).rgb, full = (k: number) => varying((attribute("tint") as any).mul(k + 1), `t${k}`) as any;
+  const many = (n: number) => { let sum: any = one(0).add(one(1)); for (let k = 0; k < n; k++) sum = sum.add(full(k).xyz.mul(full(k).w)); return material({ name: "own", layout: small, color: sum }); };
+  const slots = (n: number) => compileRsx(many(n)).fragment.match(/\bv\d+ : TEXCOORD/g)!.length;
+  expect([slots(5), slots(6), slots(7)]).toEqual([7, 8, 8]);
+  expect(() => compileRsx(many(8))).toThrow(/interpolators/);
 });

@@ -114,6 +114,8 @@ export class Graph {
   /** A texel, raw: rgba8888 with red in the low byte. `args` are s, t and an
    *  optional level bias, or the level itself if `fixed`. */
   tex(sampler: string, s: Node, t: Node, bias?: Node, fixed = false): Node { return this.make("tex", bias ? [s, t, bias] : [s, t], { key: sampler, part: fixed ? "level" : undefined }); }
+  /** How much of a place at a depth `z` is before what a picture of depths has there, 0 to 1. */
+  before(sampler: string, s: Node, t: Node, z: Node): Node { return this.make("tex", [s, t, z], { key: sampler, part: "depth" }); }
   /** A part of a packed value as a float: 8a..8d in 0..1, 16a, 16b. */
   unpack(a: Node, part: string): Node { return this.make("unpack", [a], { part }); }
   /** Floats in 0..1 (saturated) as rgba8888. Absent channels are undefined. */

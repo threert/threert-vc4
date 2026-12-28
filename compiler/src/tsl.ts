@@ -505,6 +505,7 @@ export class Tracer {
       const place = app.uniform(map, () => [node.value.repeat.x, node.value.repeat.y, node.value.offset.x, node.value.offset.y]).map((k) => g.uniform(k));
       at = at.map((c, i) => g.add(g.mul(c, place[i]!), place[i + 2]!));
     }
+    if (node.compareNode) return [g.unpack(g.before(key, at[0]!, at[1]!, this.one(node.compareNode)), "8a")];
     const texel = g.tex(key, at[0]!, at[1]!, node.biasNode ? this.one(node.biasNode) : node.levelNode ? this.one(node.levelNode) : undefined, !!node.levelNode);
     const raw = ["8a", "8b", "8c", "8d"].map((part) => g.unpack(texel, part));
     // How the colours are stored: `sqrt` squares them, one multiply each.
