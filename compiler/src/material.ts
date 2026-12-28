@@ -14,6 +14,8 @@ export interface VertexResult {
   perspective?: boolean;
   /** Pixels across, for a material of points. */
   pointSize?: Node;
+  /** Its place in local units, for a material that moves it. */
+  position?: Node[];
 }
 export interface FragmentResult {
   color?: Node;

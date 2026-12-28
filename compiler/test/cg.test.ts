@@ -123,6 +123,37 @@ test("a node's material goes by the node's own axes", () => {
   // The four values follow a node's three rows and its fade, and are no parameters of the app's.
   expect(made.vertex).toContain("o[4]");
   expect(made.params).toEqual([]);
+  // The renderer gives them to the vertex program alone, so that one hands on what a pixel reads of them.
+  expect(made.vertex).toContain("o[7].w");
+  expect(made.fragment).not.toMatch(/\bo\[|p_node/);
   expect(still.params.sort()).toEqual(["node0", "node3"]);
   expect(still.vertex).not.toContain("node_");
+});
+test("a material moves its vertices, and the renderer places them", () => {
+  const small: Layout = { words: 3, attributes: { position: { word: 0, format: "i16", size: 3 }, streak: { word: 2, format: "u8n", size: 4 } } };
+  const m = material({ name: "own", layout: small, position: positionLocal.add(vec3(0, attribute("streak").x, 0)), color: vec3(1) });
+  const made = compileRsx(m, "node"), at = made.vertex.indexOf("float3 moved = ");
+  expect(at).toBeGreaterThan(0);
+  expect(made.vertex.indexOf("clip = project(node_point(part_position(moved)));")).toBeGreaterThan(at);
+  expect(compileRsx(m).vertex).toContain("clip = project(part_position(moved));");
+});
+test("the picture of a mirror on the PS3", () => {
+  const small: Layout = { words: 2, attributes: { position: { word: 0, format: "i16", size: 3 } } };
+  const lowered = uniform(new THREE.Vector2()).setName("lowered"), screen = vec2(uniform(0).setName("screen.invX"), uniform(0).setName("screen.invY"));
+  const shows = material({ name: "own", layout: small, color: texture(picture("map"), lowered).rgb.add(texture(picture("mirror"), screen.add(lowered)).rgb) }), made = compileRsx(shows);
+  // The renderer brings the picture, in a unit of its own, and says which way is down in it.
+  expect(made.samplers).toEqual(["map"]);
+  expect(made.params).toEqual([]);
+  expect(made.fragment).toContain("uniform sampler2D s_map : TEXUNIT0");
+  expect(made.fragment).toContain("uniform sampler2D s_mirror : TEXUNIT9");
+  expect(made.fragment).toContain("e_screen.zw");
+  // What draws into it leaves out all that is below the plane; the sky is never below.
+  const plain = material({ name: "own", layout: small, color: vec3(1) });
+  expect(compileRsx(plain).vertex).not.toContain("CLP0");
+  for (const [place, above] of [["part", "over_mirror(part_position(a_position.xyz))"], ["node", "over_mirror(node_point(part_position(a_position.xyz)))"], ["sky", "1"]] as const) {
+    const { vertex } = compileRsx(plain, place, true);
+    expect(vertex).toContain('#include "mirror.cg"');
+    expect(vertex).toContain("out float above : CLP0");
+    expect(vertex).toContain(`above = ${above};`);
+  }
 });

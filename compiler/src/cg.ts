@@ -432,8 +432,8 @@ function write(g: Graph, packs: Node[][], vectors: Node[][], floats: Set<Node> |
 const arrays = (f: unknown[], h: unknown[]) => [...(f.length ? [`uniform float4 f[${f.length / 4}]`] : []), ...(h.length ? [`uniform half4 h[${h.length / 4}]`] : [])];
 
 /** Texture coordinates that are linear in varyings, as varyings of their own: the
- *  Vita fetches those texels before the program starts. */
-function forward(g: Graph, roots: Node[]): { roots: Node[]; more: Map<string, Portable> } {
+ *  Vita fetches those texels before the program starts. So are uniforms that only the vertex program can read. */
+function forward(g: Graph, roots: Node[], carried?: RegExp): { roots: Node[]; more: Map<string, Portable> } {
   const more = new Map<string, Portable>(), memo = new Map<Node, Node>(), names = new Map<Node, Node>();
   const pure = (n: Node): boolean => n.op === "const" || n.op === "uniform" || (n.args.length > 0 && n.op !== "tex" && n.args.every(pure));
   const linear = (n: Node): boolean => n.op === "varying" || pure(n) || ((n.op === "fadd" || n.op === "fsub") && n.args.every(linear)) || (n.op === "fmul" && ((pure(n.args[0]!) && linear(n.args[1]!)) || (pure(n.args[1]!) && linear(n.args[0]!))));
@@ -441,6 +441,13 @@ function forward(g: Graph, roots: Node[]): { roots: Node[]; more: Map<string, Po
   const walk = (n: Node): Node => {
     const known = memo.get(n);
     if (known) return known;
+    if (n.op === "uniform" && carried?.test(n.key!)) {
+      const from: Portable = [], own = g.varying(n.key!);
+      lift([n], from, new Map());
+      more.set(n.key!, from);
+      memo.set(n, own);
+      return own;
+    }
     let args = n.args.map(walk);
     const [s, t] = args as [Node, Node];
     if (n.op === "tex" && [s, t].every(linear) && ![s, t].every((a) => a.op === "varying") && ![s, t].every(pure)) {
@@ -495,8 +502,9 @@ function interpolators(roots: Node[], floats: Set<Node>, most: number): { slots:
 }
 
 /** Both programs before anybody wrote them down, with `most` interpolators. `alone`: nobody works out before the draw what
- *  depends on uniforms alone, nor sets a texture's bias, and the renderer knows by itself where a vertex goes. */
-function stages(m: Material & { link: Link }, most: number, alone = false) {
+ *  depends on uniforms alone, nor sets a texture's bias, and the renderer knows by itself where a vertex goes. Of `carried`
+ *  uniforms only the vertex program knows, that hands them on. */
+function stages(m: Material & { link: Link }, most: number, alone = false, carried?: RegExp) {
   if (m.shape === "points") throw new Error(`${m.name}: points are not translated to Cg`);
   const settle = alone ? (_: Graph, roots: Node[]) => [...roots] : hoist;
   // The fragment program.
@@ -507,7 +515,7 @@ function stages(m: Material & { link: Link }, most: number, alone = false) {
   // Alpha is one less what stays of the colour behind.
   if (left) channels[3] = left.op === "fsub" && g.value(left.args[0]!) === 1 ? left.args[1]! : g.sub(g.f(1), left);
   const ends = [...channels, ...(out.keep ? [out.keep.test] : [])], kept = live(g, ends);
-  const from = forward(g, [...ends, ...kept.flat()]);
+  const from = forward(g, [...ends, ...kept.flat()], carried);
   const biases = new Map<string, Set<number>>();
   // A bias that is a number belongs to the texture's own state.
   const steady = (n: Node, memo: Map<Node, Node>): Node => {
@@ -530,13 +538,15 @@ function stages(m: Material & { link: Link }, most: number, alone = false) {
   const colour = roots.slice(0, 4), test = roots[4];
   const pixels = [...new Set(roots.flatMap((r) => [...reach(r)]))].some((n) => n.op === "x" || n.op === "y");
   // The vertex program computes what that one reads.
-  const v = new Graph(true), { clip, varyings } = m.vertex(v);
+  const v = new Graph(true), { clip, varyings, position } = m.vertex(v);
   const varying = (key: string): Node => {
     const own = from.more.get(key);
     if (own) return plant(v, own, (op, name) => (op === "varying" ? varying(name) : undefined))(own.length - 1);
     return varyings[key] ?? fail(`${m.name}: no varying ${key}`);
   };
-  const packs = [...(alone ? [] : [clip]), ...slots.map((s) => s.keys.map(varying))], parts = live(v, packs.flat()), flat = settle(v, [...packs, ...parts].flat());
+  // Where a vertex goes: in clip space, or for a renderer that knows how to get there, in local units if the material moves it.
+  const first = alone ? position && position.slice(0, 3) : clip;
+  const packs = [...(first ? [first] : []), ...slots.map((s) => s.keys.map(varying))], parts = live(v, packs.flat()), flat = settle(v, [...packs, ...parts].flat());
   const [rows, hints] = [packs, parts].map((some) => some.map((p) => flat.splice(0, p.length))) as [Node[][], Node[][]];
   const read = new Set(rows.flat().flatMap((r) => [...reach(r)]).filter((n) => n.op === "attribute").map((n) => n.key!.split(".")[0]!));
   if (alone) read.add("position");
@@ -554,9 +564,9 @@ function stages(m: Material & { link: Link }, most: number, alone = false) {
     ...(stay ? [`if (${stay} < 0.0) discard;`] : []),
     solid ? `return half4(${rgb}, ${literal(g.value(colour[3]!)!, "half")});` : `return half4(${rgb});`,
   ], named);
-  const vertex = (named?: Named) => write(v, rows, hints, undefined, (n) => { const [name, part] = n.key!.split(".") as [string, string]; return { name: `a_${name}`, part: Number(part), kind: "float" }; }, (refs) => refs.map((r, n) => `${alone ? `v${n}` : n ? `v${n - 1}` : "clip"} = ${r};`), named);
+  const vertex = (named?: Named) => write(v, rows, hints, undefined, (n) => { const [name, part] = n.key!.split(".") as [string, string]; return { name: `a_${name}`, part: Number(part), kind: "float" }; }, (refs) => refs.map((r, n) => `${first ? (n ? `v${n - 1}` : alone ? "float3 moved" : "clip") : `v${n}`} = ${r};`), named);
   const blend: CgMaterial["blend"] = !out.blend ? "none" : left ? "premultiplied" : "add";
-  return { vertex, fragment, slots, pixels, attributes, strides, biases, blend, depth: out.depth !== false, shape: m.shape ?? "triangles" };
+  return { vertex, fragment, slots, pixels, attributes, strides, biases, blend, depth: out.depth !== false, shape: m.shape ?? "triangles", moved: alone && !!position };
 }
 const input = (s: Slot, n: number) => `${vector(s.kind, s.keys.length)} v${n} : TEXCOORD${n}`;
 const program = (kind: string, inputs: string[], end: string, lines: string[]) => `${kind} main(\n    ${inputs.join(",\n    ")})${end} {\n${lines.map((l) => `    ${l}\n`).join("")}}\n`;
@@ -591,15 +601,23 @@ export interface RsxMaterial {
   /** Operations on vectors, a measure of the programs' length. */
   cost: { vertex: number; fragment: number };
 }
+/** What ThreeRT's console/ps3 gives every program by itself: a pixel of the picture, and how far a metre above its mirror goes. */
+const RENDERER: Record<string, [name: string, part: string]> = { "screen.invX": ["e_screen", "x"], "screen.invY": ["e_screen", "y"], "lowered.x": ["e_screen", "z"], "lowered.y": ["e_screen", "w"] };
+/** The unit of the picture that its mirror shows. */
+const MIRROR = 9;
 /** For the RSX. What the renderer knows of a part and of the eye is `unit`, `offset` and `camera`; everything else is a
  *  parameter of the app's. `place` says what the vertices are: those of a still part, of a sky all around the eye, or of a
- *  node, that has a matrix. Its materials go by its own axes, and find its four values as `node0` to `node3`. */
-export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" | "node" = "part"): RsxMaterial {
-  const { slots, pixels, attributes, strides, blend, depth, shape, ...write } = stages(m, 8, true);
+ *  node, that has a matrix. Its materials go by its own axes, and find its four values as `node0` to `node3`. A texture
+ *  called `mirror` is the picture of what the view's plane mirrors, and a program that is `mirrored` draws into that: it
+ *  leaves out what is below the plane. */
+export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" | "node" = "part", mirrored = false): RsxMaterial {
+  const { slots, pixels, attributes, strides, blend, depth, shape, moved, ...write } = stages(m, 8, true, place === "node" ? /^node[0-3]\./ : undefined);
   if (shape !== "triangles" || strides.length > 1) throw new Error(`${m.name}: the PS3 draws triangles, of vertices in one row`);
   const params = new Set<string>();
   const named = (own: Record<string, string>) => {
     const used = new Set<string>(), get: Named = (key) => {
+      const known = RENDERER[key];
+      if (known) { used.add(known[0]); return known; }
       const [name, part = "x"] = key.split(".") as [string, string?];
       if (own[name]) return [own[name], part];
       if (!/^[xyzw]$/.test(part) || !/^\w+$/.test(name)) throw new Error(`${m.name}: the PS3 has no uniform ${key}`);
@@ -610,19 +628,22 @@ export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" |
     return { get, declared: () => [...used].map((n) => `uniform float4 ${n};\n`).join("") };
   };
   const values: Record<string, string> = place === "node" ? Object.fromEntries([0, 1, 2, 3].map((k) => [`node${k}`, `o[${4 + k}]`])) : {};
-  const v = named({ unit: "o[0].wwww", offset: "offset", camera: "e_eye", ...values }), f = named(values);
-  const vs = write.vertex(v.get), fs = write.fragment(f.get), samplers = [...fs.samplers];
+  const v = named({ unit: "o[0].wwww", offset: "offset", camera: "e_eye", ...values }), f = named({});
+  const vs = write.vertex(v.get), fs = write.fragment(f.get), all = [...fs.samplers], samplers = all.filter((s) => s !== "mirror");
+  if (samplers.length > 8) throw new Error(`${m.name}: ${samplers.length} textures, not 8`);
   // The place is worked out in one way in all programs, or the passes would not agree on what is in front.
-  const way = place === "node" ? "node_point(part_position(a_position.xyz))" : "part_position(a_position.xyz)";
-  const outputs = [...attributes.map((a, n) => `${a.name === "position" ? "float4" : vector("float", a.size)} a_${a.name} : ATTR${n}`), "out float4 clip : POSITION", ...slots.map((s, n) => `out ${input(s, n)}`)];
+  const local = `part_position(${moved ? "moved" : "a_position.xyz"})`, way = place === "node" ? `node_point(${local})` : local;
+  const outputs = [...attributes.map((a, n) => `${a.name === "position" ? "float4" : vector("float", a.size)} a_${a.name} : ATTR${n}`), "out float4 clip : POSITION", ...slots.map((s, n) => `out ${input(s, n)}`), ...(mirrored ? ["out float above : CLP0"] : [])];
   const vertex = program("void", outputs, "", [
     `float3 offset = O_CENTER - ${place === "node" ? "node_own(e_eye.xyz)" : "e_eye.xyz"};`, ...vs.lines,
     ...(place === "sky" ? [`clip = project(e_eye.xyz + ${way} * 100);`, "clip.z = clip.w * 0.99999;"] : [`clip = project(${way});`]),
+    // The sky has no place that could be below it.
+    ...(mirrored ? [place === "sky" ? "above = 1;" : `above = over_mirror(${way});`] : []),
   ]);
-  const inputs = [...slots.map(input), ...(pixels ? ["float4 pixel : WPOS"] : []), ...samplers.map((s, n) => `uniform sampler2D s_${identifier(s)} : TEXUNIT${n}`)];
+  const inputs = [...slots.map(input), ...(pixels ? ["float4 pixel : WPOS"] : []), ...all.map((s) => `uniform sampler2D s_${identifier(s)} : TEXUNIT${s === "mirror" ? MIRROR : samplers.indexOf(s)}`)];
   return {
     name: m.name, stride: strides[0]!, samplers, blend, depth, cost: { vertex: vs.cost, fragment: fs.cost },
-    vertex: `#define VERTEX\n#include "engine.cg"\n${v.declared()}${vertex}`, fragment: `${f.declared()}${program("half4", inputs, " : COLOR", fs.lines)}`,
+    vertex: `#define VERTEX\n#include "engine.cg"\n${mirrored ? '#include "mirror.cg"\n' : ""}${v.declared()}${vertex}`, fragment: `${f.declared()}${program("half4", inputs, " : COLOR", fs.lines)}`,
     attributes: attributes.map(({ name, offset, format, size }, register) => ({ name, register, offset, format, size })), params: [...params],
   };
 }

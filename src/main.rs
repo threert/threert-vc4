@@ -19,6 +19,7 @@ mod v3d;
 use cl::Cl;
 use std::{
     io,
+    os::unix::process::CommandExt,
     time::{Duration, Instant},
 };
 
@@ -96,8 +97,13 @@ fn pack(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+/// A program that has played for so long without an error starts again when the GPU hangs: that takes seconds, and a list
+/// that is wrong would have stopped it at once.
+const PROVEN: Duration = Duration::from_secs(60);
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let start = Instant::now();
     let result = match args.first().map(String::as_str) {
         None | Some("probe") => probe(),
         Some("bench") => bench::run(&args[1..]),
@@ -111,6 +117,11 @@ fn main() {
     };
     if let Err(error) = result {
         eprintln!("vc4rt: {error}");
+        if error.kind() == io::ErrorKind::TimedOut && start.elapsed() > PROVEN {
+            eprintln!("vc4rt: once more, after {:.0} s", start.elapsed().as_secs_f32());
+            // This returns only when it fails.
+            eprintln!("vc4rt: {}", std::process::Command::new("/proc/self/exe").args(&args).exec());
+        }
         std::process::exit(1);
     }
 }

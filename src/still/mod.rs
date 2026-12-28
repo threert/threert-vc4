@@ -109,14 +109,20 @@ fn stills(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
         let built = scene.build(&heap.map, &mut frame, target, &script.app.borrow(), 0.0, s.turn)?;
         let made = start.elapsed().as_secs_f32() * 1e3;
         let path = format!("{}-{}.ppm", s.out, n + 1);
-        let told = format!("{at:6.2} s: {} draws, {} triangles; built in {made:.1} ms", built.draws, built.triangles);
+        let told = format!("{at:6.2} s: {} draws, {} triangles, {} of them mirrored; built in {made:.1} ms", built.draws, built.triangles, built.mirrored);
         if let Some(soft) = &soft {
-            let Work { vertices, vertex_cycles, pixel_cycles, .. } = soft.run(&heap.map, built.lists);
+            let works: Vec<Work> = built.lists.iter().map(|lists| soft.run(&heap.map, *lists)).collect();
+            let (vertices, vertex_cycles, pixel_cycles) = works.iter().fold((0, 0, 0), |(a, b, c), w| (a + w.vertices, b + w.vertex_cycles, c + w.pixel_cycles));
             println!("{told}; {vertices} vertices; QPU ms: vertices {:.1}, pixels {:.1}; {:.1} MB arena", ms(vertex_cycles), ms(pixel_cycles), frame.arena.used() as f32 / 1e6);
             let (size, rgb) = upright(&heap.map.bytes()[page..], size[0] as usize, size, s.turn);
             write(&path, size, rgb)?;
         } else if let Some((v3d, panel)) = &mut rig {
-            let [bin, all] = alone(v3d, built.lists)?;
+            let mut took = [0.0; 2];
+            for lists in &built.lists {
+                let each = alone(v3d, *lists)?;
+                took = std::array::from_fn(|k| took[k] + each[k]);
+            }
+            let [bin, all] = took;
             println!("{told}; ms of binning {bin:.2}, in all {all:.2}");
             panel.flip(n % 2)?;
             panel.wait()?;
