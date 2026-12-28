@@ -12,7 +12,7 @@ use crate::{
     texture::{self, Format, Sampler, Texture},
 };
 use std::{collections::HashMap, fs::File, io, sync::Arc};
-use threert_still::{App, Bodies, Choice, Key, Look, Moving, Place, Shot, Still, Stream};
+use threert_still::{App, Bodies, Choice, Key, Look, Moving, Place, Shot, Still, Stream, VIEWS};
 
 /// Places in memory: those around the camera, and those of the frames on their way.
 const PLACES: usize = 14;
@@ -139,7 +139,7 @@ impl Scene {
         let sky = ([program("sky")?, program("sky.m")?], Mesh { vertices: heap.upload(vertices, 16)?.bus, indices: heap.upload(indices, 16)?.bus, stride, count: corners, last: count - 1, ..Default::default() });
 
         // The view alone, and with what the ground mirrors.
-        let sets: &[&[usize]] = if still.views.len() > 1 { &[&[0], &[0, 1]] } else { &[&[0]] };
+        let sets = &VIEWS[..if still.views.len() > VIEWS[1][1] { 2 } else { 1 }];
         let mut env = Env::new(&bundle);
         env.values.fill(NOBODY);
         let wet = still.materials.iter().any(|name| Look::of(name).mirrored.is_none());

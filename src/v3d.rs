@@ -115,12 +115,12 @@ impl V3d {
     pub fn pool_left(&self) -> u32 {
         self.regs.read(BPCS)
     }
-    /// Waits until the flush counter reaches `flushes`: the end of a tile list.
+    /// Waits until the flush counter reaches `flushes`: the end of a tile list. `TimedOut` is a block that hangs.
     pub fn wait_flush(&self, flushes: u8, timeout: Duration) -> io::Result<()> {
         let start = Instant::now();
         while self.flushes() != flushes {
             if start.elapsed() > timeout {
-                return Err(io::Error::other(format!("no end of binning\n{}", self.state())));
+                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("no end of binning\n{}", self.state())));
             }
             std::thread::sleep(Duration::from_micros(50));
         }
@@ -137,7 +137,7 @@ impl V3d {
                 }
             }
             if start.elapsed() > timeout {
-                return Err(io::Error::other(format!("no end of frame\n{}", self.state())));
+                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("no end of frame\n{}", self.state())));
             }
             std::thread::sleep(Duration::from_micros(50));
         }
