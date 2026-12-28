@@ -11,8 +11,8 @@ use crate::{
     },
     texture::{Sampler, Texture},
 };
-use std::{fs::File, io, sync::Arc};
-use threert_still::{App, Choice, Key, Place, Still, Stream};
+use std::{collections::HashMap, fs::File, io, sync::Arc};
+use threert_still::{App, Bodies, Choice, Key, Moving, Place, Still, Stream};
 
 /// Places in memory: those around the camera, and those of the frames on their way.
 const PLACES: usize = 14;
@@ -38,6 +38,9 @@ pub struct Built {
     pub triangles: usize,
 }
 
+/// A program, and its map.
+type Dress = (usize, Option<[u32; 3]>);
+
 pub struct Scene {
     bundle: Bundle,
     env: Env,
@@ -46,12 +49,18 @@ pub struct Scene {
     clip: Slot<16>,
     map: Option<usize>,
     /// By the scene's materials: the program of each, and its map.
-    materials: Vec<(usize, Option<[u32; 3]>)>,
+    materials: Vec<Dress>,
     still: Arc<Still>,
     stream: Stream,
     blocks: [Arc<Vec<crate::mem::Block>>; 2],
     boxes: Vec<(Vec3, Vec3)>,
     sky: (usize, Mesh),
+    /// What moves: its models, how each mesh is drawn, and where they are for the GPU.
+    bodies: Bodies,
+    dressed: Vec<Dress>,
+    models: u32,
+    node: [Slot<4>; 4],
+    moving: Vec<Moving>,
     before: Option<Vec3>,
     choice: Choice,
 }
@@ -62,20 +71,23 @@ impl Scene {
         let bundle = Bundle::load(&read("programs.qpu")?, heap)?;
         let still = Still::read(&read("scene.bin")?).map_err(io::Error::other)?;
         let program = |name: &str| bundle.materials.iter().position(|m| m.name == name).ok_or_else(|| io::Error::other(format!("no program {name}")));
+        // What moves: for a scene without that the file has no models.
+        let bytes = read("bodies.bin")?;
+        let (bodies, data) = Bodies::read(&bytes).map_err(io::Error::other)?;
+        let models = if data.is_empty() { 0 } else { heap.upload(data, 16)?.bus };
         // "mapped:wall" is the program `mapped` with the map of `wall`.
-        let mut materials = Vec::new();
-        for name in &still.materials {
-            let (name, key) = name.split_once(':').map_or((name.as_str(), None), |(name, key)| (name, Some(key)));
-            let map = match key {
-                Some(key) => {
-                    let texture = Texture::from_file(&read(&format!("{key}.tex"))?).ok_or_else(|| io::Error::other(format!("{key}.tex")))?;
-                    let bus = heap.upload(&texture.data, 4096)?.bus;
-                    Some(texture.config(bus, Sampler { bilinear: true, ..Default::default() }))
-                }
-                None => None,
-            };
-            materials.push((program(name)?, map));
-        }
+        let mut known: HashMap<String, [u32; 3]> = HashMap::new();
+        let mut dress = |name: &str| -> io::Result<Dress> {
+            let (name, key) = name.split_once(':').unwrap_or((name, ""));
+            if !key.is_empty() && !known.contains_key(key) {
+                let texture = Texture::from_file(&read(&format!("{key}.tex"))?).ok_or_else(|| io::Error::other(format!("{key}.tex")))?;
+                let bus = heap.upload(&texture.data, 4096)?.bus;
+                known.insert(key.to_string(), texture.config(bus, Sampler { bilinear: true, ..Default::default() }));
+            }
+            Ok((program(name)?, known.get(key).copied()))
+        };
+        let materials = still.materials.iter().map(|name| dress(name)).collect::<io::Result<Vec<_>>>()?;
+        let dressed = bodies.meshes.iter().map(|m| dress(&m.material)).collect::<io::Result<Vec<_>>>()?;
         let sky = read("sky.bin")?;
         let word = |n: usize| u32::from_le_bytes(sky[n * 4..n * 4 + 4].try_into().unwrap());
         let (count, stride, corners) = (word(0), word(1), word(2));
@@ -96,8 +108,10 @@ impl Scene {
         println!("{:.1} MB of GPU memory", heap.used() as f32 / 1e6);
         let mut env = Env::new(&bundle);
         env.values.fill(NOBODY);
+        let node = ["node0", "node1", "node2", "node3"].map(|name| Slot::new(&bundle, name));
+        node.iter().for_each(|slot| slot.put(&mut env, [0.0; 4]));
         Ok(Self {
-            env, unit: Slot::new(&bundle, "unit"), offset: Slot::new(&bundle, "offset"), clip: Slot::new(&bundle, "clip"), map: bundle.name("map"),
+            env, bodies, dressed, models, node, moving: Vec::new(), unit: Slot::new(&bundle, "unit"), offset: Slot::new(&bundle, "offset"), clip: Slot::new(&bundle, "clip"), map: bundle.name("map"),
             bundle, materials, still, stream, blocks, boxes, sky, before: None, choice: Choice::default(),
         })
     }
@@ -133,8 +147,8 @@ impl Scene {
         let order = |d: &threert_still::Draw| d.near.sqrt() + length(sub(self.boxes[d.block as usize].0, cam.eye)) + if d.buried { 1e6 } else { 0.0 };
         self.choice.draws.sort_by(|a, b| order(a).total_cmp(&order(b)));
         let mut streams = vec![0u32; self.materials.len()];
-        // Both sides of a sheet are there, a millimetre apart, so backs stay out. The picture's first row is its top one, and what
-        // faces the camera runs the other way round.
+        // The picture's first row is its top one, so what faces the camera runs the other way round. Both sides of a sheet are
+        // there, a millimetre apart.
         pass.config(gpu::OPAQUE | gpu::BACK);
         for d in &self.choice.draws {
             let block = &self.still.blocks[d.block as usize];
@@ -155,6 +169,10 @@ impl Scene {
             let mesh = Mesh { vertices: self.blocks[0][vertices].bus + block.vertices, stride: block.stride, indices: self.blocks[1][list.slot].bus + d.first * 2, count: d.count, last: block.count - 1, ..Default::default() };
             pass.draw_with(&mut frame.arena, material, *stream, &self.env, &mesh)?;
         }
+        // What moves, and once the sky is there, what lies in its shade.
+        self.bodies.choose(app, cam.eye, &cam.planes(), self.still.radians, &mut self.moving);
+        let aspect = if turn != 0.0 { h / w } else { w / h };
+        self.moves(&mut pass, frame, app, aspect, turn, |blend| !blend)?;
         // The dome sits before the far plane, by more than the clipper's rounding.
         let mut clip = cam.matrix(cam.eye, 1.0);
         for k in 0..4 {
@@ -163,6 +181,7 @@ impl Scene {
         self.clip.put(&mut self.env, clip);
         pass.config(gpu::FRONT | gpu::BACK | gpu::LESS_EQUAL | gpu::EARLY_Z);
         pass.draw(&mut frame.arena, &self.bundle.materials[self.sky.0], &self.env, &self.sky.1)?;
+        self.moves(&mut pass, frame, app, aspect, turn, |blend| blend)?;
         // A number that nobody gives would be zero, and the picture only a little wrong.
         let missing: Vec<&str> = self.bundle.names.iter().enumerate().filter(|(n, _)| self.env.values[*n] == NOBODY && self.map != Some(*n)).map(|(_, name)| name.as_str()).collect();
         if !missing.is_empty() {
@@ -171,6 +190,27 @@ impl Scene {
         let (draws, triangles) = (pass.draws, pass.triangles);
         let lists = pass.finish(map, &mut frame.arena, &frame.tiles, 0xff00_0000)?;
         Ok(Built { lists, place, draws, triangles })
+    }
+    /// The meshes of what moves, those that blend or the others.
+    fn moves(&mut self, pass: &mut Pass, frame: &mut Frame, app: &App, aspect: f32, turn: f32, which: impl Fn(bool) -> bool) -> io::Result<()> {
+        for m in &self.moving {
+            let (mesh, node, (program, picture)) = (&self.bodies.meshes[m.mesh], &app.nodes[m.node], &self.dressed[m.mesh]);
+            if !which(mesh.blends) {
+                continue;
+            }
+            pass.config(gpu::BACK | if mesh.blends { gpu::LESS_EQUAL | gpu::EARLY_Z } else { gpu::OPAQUE });
+            let cam = Camera::of(&app.shot.about(node), aspect, turn);
+            self.unit.put(&mut self.env, [mesh.unit]);
+            self.offset.put(&mut self.env, sub(mesh.origin, cam.eye));
+            self.clip.put(&mut self.env, cam.matrix(mesh.origin, mesh.unit));
+            self.node.iter().zip(node.value).for_each(|(slot, value)| slot.put(&mut self.env, value));
+            if let (Some(n), Some(picture)) = (self.map, picture) {
+                self.env.textures[n] = *picture;
+            }
+            let it = Mesh { vertices: self.models + mesh.vertices, stride: mesh.stride, indices: self.models + m.indices, count: m.count, last: mesh.count - 1, ..Default::default() };
+            pass.draw(&mut frame.arena, &self.bundle.materials[*program], &self.env, &it)?;
+        }
+        Ok(())
     }
     /// Places made so far, bytes read for them, and pictures that had to do with the place beside theirs.
     pub fn report(&self) -> [usize; 3] {
