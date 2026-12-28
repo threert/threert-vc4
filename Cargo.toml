@@ -2,6 +2,8 @@
 name = "threert-vc4"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/threert/threert-vc4"
 description = "Three.js TSL on VideoCore IV without OpenGL ES: own QPU code, control lists and KMS output"
 
 [[bin]]

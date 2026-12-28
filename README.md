@@ -84,7 +84,7 @@ What to give up, and in which order, is EdinburghRT's `walk/quality.json`, the f
 
 The controller has a thread of its own, and so has the drawing of the panel. A frame waits for neither.
 
-`tools/play.sh` starts the walk with `pace=2`: 30 frames a second are the most the controller tries. It has run in software only so far, not yet on the device.
+`tools/play.sh` starts the walk with `pace=2`: 30 frames a second are the most the controller tries. On the device the whole tour runs at 30 fps with it (29.7 in the slowest four seconds after the start), and it never had to take anything away.
 
 ```bash
 sh tools/play.sh walk stats=1                 # with the panel; adaptive=0 keeps every level
@@ -98,3 +98,7 @@ sh tools/play.sh walk stats=1 load=10:6:0,22:0:0,34:0:28,44:0:0
 ```bash
 EDINBURGH=out/edinburgh target/release/vc4rt walk rehearse=1 stats=1 at=3,13,24,33 do=tour@0 out=out/walk
 ```
+
+## Licence
+
+The code is under the [MIT License](LICENSE). No scene is in this repository. The walk is cooked from a checkout of [EdinburghRT](https://github.com/threert/EdinburghRT), whose street, people and cars keep [the licences of their authors](https://github.com/threert/EdinburghRT/blob/main/notices/README.md): **the two cars are CC BY-NC 4.0**, so a cooked walk with them may not be used commercially.
