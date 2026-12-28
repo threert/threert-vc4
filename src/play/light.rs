@@ -3,7 +3,7 @@
 use super::{
     camera::{add, dot, scale, sub, Vec3},
     data::{halves, Reader},
-    game::State,
+    game::{facts::BAKED, State},
 };
 use std::{f32::consts::PI, io};
 use threert_still::{Meter, Metering};
@@ -49,23 +49,24 @@ fn mix(a: Vec3, b: Vec3, t: f32) -> Vec3 {
 }
 impl Air {
     pub fn new(state: &State, exposure: f32) -> Self {
-        let l = &state.light;
+        let (now, sky) = (&state.weather, &state.sky);
         let e = FILM * exposure;
-        let lit = |at: usize, by: f32| [l[at] * by * e, l[at + 1] * by * e, l[at + 2] * by * e];
-        let late = ((state.hour() - 13.24) / 3.27).clamp(0.0, 1.0);
-        let [street, arcade] = state.lamps();
+        let lit = |colour: Vec3, by: f32| scale(colour, by * e);
+        let [early, after] = BAKED;
+        let late = ((now.hour - early) / (after - early)).clamp(0.0, 1.0);
         Self {
             exposure: e,
-            sky: lit(16, 1.0),
-            sun: lit(9, 1.0 / PI),
-            haze: lit(12, 1.0),
-            fog: l[15] * l[15] * std::f32::consts::LOG2_E,
-            zenith: lit(0, 1.0),
-            horizon: lit(3, 1.0),
-            glare: lit(6, 1.0),
-            direction: state.sun(),
+            sky: lit(sky.ground, 1.0),
+            sun: lit(sky.sunlight, sky.power / PI),
+            haze: lit(sky.haze, 1.0),
+            fog: sky.density * sky.density * std::f32::consts::LOG2_E,
+            zenith: lit(sky.zenith, sky.brightness),
+            horizon: lit(sky.horizon, sky.brightness),
+            glare: lit(sky.glare, sky.brightness),
+            // The scene's y is up, and its z points south.
+            direction: [sky.sun[0], -sky.sun[2], sky.sun[1]],
             hours: [1.0 - late, late],
-            lamps: [arcade, street],
+            lamps: [now.lamp as u8 as f32, now.street],
         }
     }
     /// The colour of a lamp's light on a white wall, for an irradiance of one.

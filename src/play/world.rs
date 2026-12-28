@@ -1,7 +1,7 @@
 //! One frame of the walk: what is in it, its light, and the lists for the light
 //! map, the mirror image in the wet ground and the view.
 use super::{
-    camera::{dot, length, ramp, scale, sub, Camera, Vec3},
+    camera::{dot, length, scale, sub, Camera, Vec3},
     cars::Rigid,
     city::{rise, City, Mood, NAMES, WET},
     game::State,
@@ -80,54 +80,6 @@ pub struct Built {
     pub counts: Counts,
 }
 
-/// Lifts the camera over people who walk through it: vita/src/clearance.rs.
-#[derive(Default)]
-struct Clearance {
-    last: Option<Vec3>,
-    lift: f32,
-}
-impl Clearance {
-    fn view(&mut self, state: &State, dt: f32) -> (Vec3, f32) {
-        let (mut eye, mut pitch) = (state.eye(), state.pitch());
-        let jump = self.last.is_none_or(|p| (p[0] - eye[0]).hypot(p[1] - eye[1]) > 1.5);
-        self.last = Some(eye);
-        let (mut target, mut least) = (0f32, 0f32);
-        for n in 0..super::game::PEOPLE {
-            let w = state.walker(n);
-            let d = (w.at[0] - eye[0]).hypot(w.at[1] - eye[1]);
-            if d > 5.0 || w.at[2] < 70.0 {
-                continue;
-            }
-            let umbrella = ramp(w.canopy, 0.065, 0.365);
-            let lift = w.at[2] + 2.09 + 0.29 * umbrella - eye[2];
-            if lift > 0.0 {
-                let gap = d - (0.54 + 0.54 * umbrella);
-                let lead = (1.61 + (lift - 0.5).max(0.0)).min(3.78);
-                target = target.max(lift * (1.0 - ramp(gap, 0.0, lead)));
-                least = least.max(lift * (1.0 - ramp(gap, 0.0, 0.27)));
-            }
-        }
-        let hero = state.hero().at;
-        let (s, c) = state.yaw().sin_cos();
-        let depth = ((hero[0] - eye[0]) * c + (hero[1] - eye[1]) * s).max(0.9);
-        self.lift = if jump {
-            target
-        } else {
-            let rate = if target > self.lift { 24.0 } else { 6.0 };
-            let limit = dt * 1.18 * depth.clamp(1.0, 3.0);
-            least.max(self.lift + ((target - self.lift) * (1.0 - (-dt * rate).exp())).clamp(-limit, limit))
-        };
-        if self.lift < 0.00085 {
-            self.lift = 0.0;
-        }
-        // The traveller keeps their row of the picture.
-        let h = hero[2] + 1.5 - eye[2];
-        eye[2] += self.lift;
-        pitch -= (depth * self.lift).atan2(depth * depth + h * (h - self.lift));
-        (eye, pitch)
-    }
-}
-
 pub struct World {
     pub paint: Paint,
     pub city: City,
@@ -142,7 +94,6 @@ pub struct World {
     ground: Arc<Ground>,
     dome: Mesh,
     mirror: u32,
-    clearance: Clearance,
     before: Option<Vec3>,
     /// The eye and the ground of the last picture.
     pub here: (Vec3, Mood),
@@ -210,7 +161,7 @@ impl World {
         let field = Field::load(dir)?;
         let city = City::load(dir, heap, memory)?;
         println!("{:.1} MB of GPU memory, {:.1} s to load", heap.used() as f32 / 1e6, start.elapsed().as_secs_f32());
-        Ok(Self { paint, city, field, people, rigid, weather, hud, ground, dome, mirror, clearance: Clearance::default(), before: None, here: ([0.0; 3], Mood::Dry), home: None, street, far, sky, choice: Choice::default(), meter: light::meter(1) })
+        Ok(Self { paint, city, field, people, rigid, weather, hud, ground, dome, mirror, before: None, here: ([0.0; 3], Mood::Dry), home: None, street, far, sky, choice: Choice::default(), meter: light::meter(1) })
     }
     fn light(&mut self, state: &State, air: &Air, cam: &Camera, o: &Options) {
         let p = &mut self.paint;
@@ -228,8 +179,8 @@ impl World {
         p.set_all("horizonColour", &air.horizon);
         p.set_all("forward", &air.glare);
         p.set_all("sunDirection", &air.direction);
-        p.set("wet", state.wet());
-        p.set("flood", (state.wet() * 0.79 - 0.185) / 1.045);
+        p.set("wet", state.weather.wet);
+        p.set("flood", (state.weather.wet * 0.79 - 0.185) / 1.045);
         // Without a new mirror image the ground has none.
         p.set("mirrorGain", if o.mirror { o.gain } else { 0.0 });
         p.set_all("beamLight", &scale([1.0, 1.04, 1.1], 1.1 * e));
@@ -285,12 +236,13 @@ impl World {
     #[allow(clippy::too_many_arguments)]
     pub fn build(&mut self, map: &Mapping, frame: &mut Frame, target: Target, state: &State, dt: f32, shown: Option<&Shown>, o: &Options) -> io::Result<Built> {
         let [w, h] = target.size.map(|n| n as f32);
-        let ty = (state.lens().to_radians() * 0.5).tan();
+        let ty = (state.camera.fov.to_radians() * 0.5).tan();
         let tan = if o.turn != 0.0 { [ty * h / w, ty] } else { [ty * w / h, ty] };
         let height = if o.turn != 0.0 { w } else { h } * o.detail;
-        let (eye, pitch) = self.clearance.view(state, dt);
-        let cam = Camera::new(eye, state.yaw(), pitch, tan, o.turn);
-        let wet = state.wet() > DRY;
+        let (eye, yaw, pitch) = (state.eye(), state.camera.yaw, state.camera.pitch);
+        let cam = Camera::new(eye, yaw, pitch, tan, o.turn);
+        let now = state.weather;
+        let wet = now.wet > DRY;
         let speed = match self.before.replace(eye) {
             Some(last) if dt > 0.0 && length(sub(eye, last)) < 1.5 => scale(sub(eye, last), 1.0 / dt),
             Some(_) if dt > 0.0 => {
@@ -299,14 +251,14 @@ impl World {
             }
             _ => [0.0; 3],
         };
-        let hero = state.hero().at;
+        let hero = state.hero();
         self.here = (eye, if wet { Mood::Wet } else { Mood::Dry });
         let scene = self.city.scene(eye, speed, hero, self.here.1, self.home, dt == 0.0)?;
         let air = Air::new(state, o.exposure * self.meter.gain());
         self.light(state, &air, &cam, o);
         self.people.prepare(eye, state, &self.field, &air, o);
         self.rigid.prepare(eye, state, &self.field, &air);
-        let beams = state.beams();
+        let beams = now.headlights;
 
         frame.arena.reset();
         let mut lists = Vec::new();
@@ -337,7 +289,7 @@ impl World {
         let mut mirrored = 0;
         // Dry ground mirrors nothing.
         if o.mirror && wet {
-            let cam = cam.below(state.yaw(), pitch, &rise(&self.ground, eye)).mirror(plane);
+            let cam = cam.below(yaw, pitch, &rise(&self.ground, eye)).mirror(plane);
             let target = Target { tiled: true, window: cam.window(MIRROR), ..Target::new(self.mirror, MIRROR) };
             let mut pass = Pass::new(target, &frame.tiles[1]);
             pass.view(&self.paint.bundle, &mut self.paint.env);
@@ -359,11 +311,11 @@ impl World {
         let mut parts = [pass.triangles; 3];
         self.rigid.draw(&mut pass, arena, &mut self.paint, &cam, &air, height, false, false, beams)?;
         parts[1] = pass.triangles - parts[0];
-        self.street(&mut pass, arena, &scene, &cam, false, wet, state.wet() >= 0.5, near, air.lamps != [0.0; 2])?;
+        self.street(&mut pass, arena, &scene, &cam, false, wet, now.wet >= 0.5, near, air.lamps != [0.0; 2])?;
         parts[2] = pass.triangles - parts[1] - parts[0];
         self.heavens(&mut pass, arena, &cam, false)?;
         self.rigid.draw(&mut pass, arena, &mut self.paint, &cam, &air, height, false, true, beams)?;
-        self.weather.sky(&mut pass, arena, &mut self.paint, &cam, &self.field, &air, &self.rigid, state.rain(), state.seconds(), beams, o.detail)?;
+        self.weather.sky(&mut pass, arena, &mut self.paint, &cam, &self.field, &air, &self.rigid, now.rain, now.seconds, beams, o.detail)?;
         if o.load[0] >= 1.0 {
             over::nothing(&mut pass, arena, &mut self.paint, o.load[0] as usize)?;
         }

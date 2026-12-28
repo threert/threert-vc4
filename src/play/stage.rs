@@ -3,7 +3,7 @@
 //! renderer on the one before that. A fourth looks at what they took and says
 //! what to change: `stats.rs`.
 use super::{
-    game::{button, Ahead},
+    game::Ahead,
     ground::Ground,
     light::meter,
     stats::{serve, Board, Counts, Device, Note, Reply, Shown, Took, Trial, Watch},
@@ -214,7 +214,7 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                 down.extend(more);
                 untouched = if down.is_empty() { untouched + dt } else { 0.0 };
                 if show.again && !touring && untouched > AGAIN {
-                    input.buttons |= button::TOUR;
+                    input.ask("tour");
                 }
                 if down.len() >= FINGERS && touches < FINGERS {
                     let _ = note.send(Note::Toggle);
