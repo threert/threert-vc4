@@ -16,8 +16,10 @@ use crate::{
 use scene::{Frame, Scene};
 use script::Pad;
 use std::{io, time::Instant};
+use threert_still::Meter;
 
 const TICK: f32 = 1.0 / 30.0;
+const LOOKS: usize = 3;
 
 struct Setup {
     /// Seconds to take a picture at.
@@ -104,6 +106,27 @@ fn stills(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
             t += TICK;
         }
         let target = rig.as_ref().map_or_else(|| Target::new(BUS_ALIAS + page as u32, size), |(_, panel)| panel.target(n % 2));
+        // The eye gets used to what it sees before the picture is taken.
+        for look in 0..LOOKS {
+            let built = scene.build(&heap.map, &mut frame, target, &script.app.borrow(), 0.0, s.turn)?;
+            let glance: Vec<[u8; 3]> = if let Some((v3d, panel)) = &mut rig {
+                for lists in &built.lists {
+                    alone(v3d, *lists)?;
+                }
+                panel.glance(n % 2, look)
+            } else {
+                if let Some(soft) = &soft {
+                    for lists in &built.lists {
+                        soft.run(&heap.map, *lists);
+                    }
+                }
+                let pixels = &heap.map.bytes()[page..];
+                Meter::places(size.map(|n| n as usize), look).map(|[x, y]| std::array::from_fn(|k| pixels[(y * size[0] as usize + x) * 4 + k])).collect()
+            };
+            let number = script.app.borrow().number;
+            script.app.borrow_mut().see(number, glance.into_iter());
+            script.frame(0.0, s.pad(t))?;
+        }
         let start = Instant::now();
         // Each picture stands alone: it waits for its own place.
         let built = scene.build(&heap.map, &mut frame, target, &script.app.borrow(), 0.0, s.turn)?;

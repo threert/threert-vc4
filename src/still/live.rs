@@ -52,6 +52,15 @@ struct Work {
     slot: usize,
     page: usize,
     built: Built,
+    /// By which the script knows the picture again.
+    number: f32,
+}
+/// A picture that is done: its place for the next one, what it took, and a glance at it.
+struct Done {
+    slot: usize,
+    took: Took,
+    number: f32,
+    glance: Vec<[u8; 3]>,
 }
 /// Milliseconds of binning, and of rendering the mirror and the view.
 type Took = [f32; 3];
@@ -74,11 +83,11 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
     std::thread::scope(|scope| {
         let (to_bin, bins) = channel::<Vec<List>>();
         let (to_render, renders) = channel::<Work>();
-        let (free, freed) = channel::<(usize, Took)>();
+        let (free, freed) = channel::<Done>();
         let (binned, from_bin) = channel::<f32>();
         let (shown, pulse) = channel::<()>();
         for slot in 0..frames.len() {
-            let _ = free.send((slot, Took::default()));
+            let _ = free.send(Done { slot, took: Took::default(), number: 0.0, glance: Vec::new() });
         }
         let binner = scope.spawn(move || -> io::Result<()> {
             for lists in bins {
@@ -105,24 +114,25 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
             }
         });
         let renderer = scope.spawn(move || -> io::Result<()> {
-            for work in renders {
+            for (n, work) in renders.into_iter().enumerate() {
                 let mut took = Took::default();
                 let view = work.built.lists.len() - 1;
-                for (n, [_, list]) in work.built.lists.iter().enumerate() {
+                for (pass, [_, list]) in work.built.lists.iter().enumerate() {
                     let start = Instant::now();
                     // The view reads the mirror's picture, that is in memory now.
                     v3d.clear_caches();
                     let next = v3d.frames().wrapping_add(1);
                     v3d.run(1, list.start, list.end);
                     v3d.wait_frame(next, LIMIT)?;
-                    took[if n == view { 2 } else { 1 }] = start.elapsed().as_secs_f32() * 1e3;
+                    took[if pass == view { 2 } else { 1 }] = start.elapsed().as_secs_f32() * 1e3;
                 }
                 took[0] = from_bin.recv().unwrap_or_default();
                 // Its place may go now.
                 drop(work.built);
+                let glance = panel.glance(work.page, n);
                 panel.flip_after(work.page, pace)?;
                 let _ = shown.send(());
-                if free.send((work.slot, took)).is_err() {
+                if free.send(Done { slot: work.slot, took, number: work.number, glance }).is_err() {
                     break;
                 }
             }
@@ -134,7 +144,10 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
             // Of the report: when it began, its frames, their milliseconds, the most of them, and their triangles.
             let (mut from, mut some, mut sum, mut most, mut triangles) = (0.0f32, 0usize, [0.0f32; 4], [0.0f32; 4], 0usize);
             while start.elapsed().as_secs_f32() < s.seconds && !touch::stopped() && !script.app.borrow().leave {
-                let Ok((slot, [bin, mirror, view])) = freed.recv() else { break };
+                let Ok(Done { slot, took: [bin, mirror, view], number, glance }) = freed.recv() else { break };
+                if !glance.is_empty() {
+                    script.app.borrow_mut().see(number, glance.into_iter());
+                }
                 // Even steps of time for even steps on the panel.
                 let now = start.elapsed().as_secs_f32();
                 let even = pace > 0 && (now - clock - step).abs() < 2.5 * step;
@@ -160,7 +173,8 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
                     println!("{from:6.1} s: {:.1} fps; ms mean (most): build {:.1} ({:.1}), bin {:.1} ({:.1}), mirror {:.1} ({:.1}), view {:.1} ({:.1}); {} triangles", some as f32 / (now - from), mean[0], most[0], mean[1], most[1], mean[2], most[2], mean[3], most[3], triangles / some);
                     (from, some, sum, most, triangles) = (now, 0, [0.0; 4], [0.0; 4], 0);
                 }
-                if to_bin.send(built.lists.iter().map(|[bin, _]| *bin).collect()).is_err() || to_render.send(Work { slot, page, built }).is_err() {
+                let number = script.app.borrow().number;
+                if to_bin.send(built.lists.iter().map(|[bin, _]| *bin).collect()).is_err() || to_render.send(Work { slot, page, built, number }).is_err() {
                     break;
                 }
                 script.rest();
