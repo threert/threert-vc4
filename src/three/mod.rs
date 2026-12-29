@@ -224,7 +224,7 @@ fn play(rig: &mut Rig, renderer: &mut Renderer, guest: &Guest, slots: &mut [Slot
             for (count, work) in renders.into_iter().enumerate() {
                 let start = Instant::now();
                 for list in &work.lists {
-                    v3d.clear_caches();
+                    v3d.clear_pictures();
                     let next = v3d.frames().wrapping_add(1);
                     v3d.run(1, list[1].start, list[1].end);
                     v3d.wait_frame(next, limit)?;

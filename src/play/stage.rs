@@ -113,7 +113,7 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
     let targets: Vec<Target> = (0..panel.pages.len()).map(|n| panel.target(n)).collect();
     let start = Instant::now();
 
-    std::thread::scope(|scope| {
+    let done = std::thread::scope(|scope| {
         let (to_bin, bins) = channel::<Vec<List>>();
         let (to_render, renders) = channel::<Work>();
         let (free, freed) = channel::<(usize, Took, Vec<u8>)>();
@@ -130,6 +130,7 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                 v3d.clear_caches();
                 let start = Instant::now();
                 for list in lists {
+                    v3d.wait_room(LIMIT)?;
                     let next = v3d.flushes().wrapping_add(1);
                     v3d.run(0, list.start, list.end);
                     v3d.wait_flush(next, LIMIT)?;
@@ -156,7 +157,7 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
                 for (n, list) in work.lists.iter().enumerate() {
                     let start = Instant::now();
                     // The view reads the pictures that are in memory now.
-                    v3d.clear_caches();
+                    v3d.clear_pictures();
                     let next = v3d.frames().wrapping_add(1);
                     v3d.run(1, list[1].start, list[1].end);
                     v3d.wait_frame(next, LIMIT)?;
@@ -269,5 +270,6 @@ pub fn run(dir: &str, show: &Show, o: &Options) -> io::Result<()> {
         watcher.join().unwrap()?;
         renderer.join().unwrap()?;
         made
-    })
+    });
+    rig.kept(done)
 }

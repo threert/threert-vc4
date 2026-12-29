@@ -32,6 +32,28 @@ const PCTRC: usize = 0x670;
 const PCTRE: usize = 0x674;
 const PCTR0: usize = 0x680;
 const ERRSTAT: usize = 0xf20;
+/// What the block says of its inside: the scoreboard, the front end's four, both lists' return addresses and what is left of
+/// their primitives, the vertex memory's allocator and the queue of user programs.
+const INSIDE: [(usize, &str); 16] = [
+    (0x118, "ra0"),
+    (0x11c, "ra1"),
+    (0x120, "lc0"),
+    (0x124, "lc1"),
+    (0x128, "pc0"),
+    (0x12c, "pc1"),
+    (0x310, "bxcf"),
+    (0x43c, "srqcs"),
+    (0x500, "vpacntl"),
+    (0xe0c, "dbssr"),
+    (0xf00, "dbge"),
+    (0xf04, "fdbgo"),
+    (0xf08, "fdbgb"),
+    (0xf0c, "fdbgr"),
+    (0xf10, "fdbgs"),
+    (0x024, "slcactl"),
+];
+/// The semaphore between the two lists counts so many pictures that are binned and not begun.
+const AHEAD: u8 = 7;
 
 /// Performance counter sources, table 82.
 pub const COUNTERS: [(u32, &str); 16] = [
@@ -102,6 +124,23 @@ impl V3d {
         self.regs.write(L2CACTL, 1 << 2);
         self.regs.write(SLCACTL, 0x0f0f_0f0f);
     }
+    /// After the GPU made a picture that the next list reads. The binner may be at work on another: what it reads by itself,
+    /// code and uniforms, stays, as the kernel's driver has it too.
+    pub fn clear_pictures(&self) {
+        self.regs.write(L2CACTL, 1 << 2);
+        self.regs.write(SLCACTL, 0x0f0f_0000);
+    }
+    /// Waits until the semaphore has room for one more picture: past its end it would start at none, and the renderer would wait for ever.
+    pub fn wait_room(&self, timeout: Duration) -> io::Result<()> {
+        let start = Instant::now();
+        while self.flushes().wrapping_sub(self.frames()) >= AHEAD {
+            if start.elapsed() > timeout {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("no picture begun\n{}", self.state())));
+            }
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        Ok(())
+    }
     /// Starts control list executor `thread` (0 bins, 1 renders).
     pub fn run(&self, thread: usize, start: u32, end: u32) {
         // Every store before this one reaches memory first.
@@ -152,8 +191,9 @@ impl V3d {
     }
     pub fn state(&self) -> String {
         let r = |o| self.regs.read(o);
+        let inside: String = INSIDE.iter().map(|(at, name)| format!(" {name} {:#x}", r(*at))).collect();
         format!(
-            "bin cs {:#x} ca {:#x} ea {:#x} | render cs {:#x} ca {:#x} ea {:#x} | pcs {:#x} int {:#x} bfc {} rfc {} pool left {:#x} err {:#x}",
+            "bin cs {:#x} ca {:#x} ea {:#x} | render cs {:#x} ca {:#x} ea {:#x} | pcs {:#x} int {:#x} bfc {} rfc {} pool left {:#x} err {:#x} |{inside}",
             r(CT0CS), r(CT0CA), r(CT0EA), r(CT0CS + 4), r(CT0CA + 4), r(CT0EA + 4), r(PCS), r(INTCTL), r(BFC), r(RFC), r(BPCS), r(ERRSTAT)
         )
     }
