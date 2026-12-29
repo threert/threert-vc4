@@ -26,7 +26,7 @@ use std::{
 };
 
 /// A list that has not ended by then never will. If it was only waiting, a new start costs some pictures and nothing else.
-const LIMIT: Duration = Duration::from_millis(300);
+const LIMIT: Duration = Duration::from_millis(150);
 /// So many starts for one list: then it is wrong itself.
 const STARTS: usize = 3;
 /// Without a picture for so long, the program ends.
