@@ -342,6 +342,15 @@ impl Mapped {
         (self.at, self.len)
     }
 }
+/// For a script.
+unsafe impl rquickjs::ArrayBufferSource for Mapped {
+    fn as_ptr(&self) -> *mut u8 {
+        self.at
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+}
 impl std::ops::Deref for Mapped {
     type Target = [u8];
     fn deref(&self) -> &[u8] {

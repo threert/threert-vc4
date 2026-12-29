@@ -97,7 +97,7 @@ function precise(roots: Node[]): Set<Node> {
       const by = n.op === "fmul" && n.args[0] === n.args[1] ? own * 2 : n.op === "exp" || n.op === "log" ? 64 : n.op === "tex" ? 1 : own;
       if (i === 0 || n.args[i] !== n.args[0]) grows.set(a, Math.max(grows.get(a) ?? 1, by));
     });
-    if (n.op === "tex") n.args.slice(0, 2).forEach((a) => place(a, true));
+    if (n.op === "tex") n.args.slice(0, n.part === "depth" ? 3 : 2).forEach((a) => place(a, true));
     if ((n.op === "fadd" || n.op === "fsub") && n.args.some(small)) { found.add(n); n.args.forEach((a) => place(a, false)); }
   }
   // An eighth power turns an error of 2^-11 into one of 2^-8, a step on the screen.
@@ -113,7 +113,7 @@ function precise(roots: Node[]): Set<Node> {
   return found;
 }
 
-interface Choices { dots: boolean; hints: boolean }
+interface Choices { dots: boolean; hints: boolean; rows: boolean }
 /** Writes statements that compute some nodes of a graph. */
 class Writer {
   readonly lines: string[] = [];
@@ -134,7 +134,7 @@ class Writer {
     private readonly g: Graph, private readonly roots: Node[], private readonly floats: Set<Node> | undefined,
     /** Where a varying or an attribute is. */
     private readonly leaf: (n: Node) => { name: string; part: number; kind: Kind },
-    private readonly choices: Choices, vectors: Node[][], private readonly before?: Map<Node, Node[]>,
+    private readonly choices: Choices, vectors: Node[][], private readonly before?: Map<Node, Node[]>, private readonly named?: Named,
   ) {
     const seen = new Set<Node>();
     const visit = (n: Node) => { for (const a of n.args) { this.uses.set(a, (this.uses.get(a) ?? 0) + 1); if (!seen.has(a)) { seen.add(a); visit(a); } } };
@@ -162,6 +162,8 @@ class Writer {
   }
   private uniform(keys: string[], kind: Kind): Ref {
     const at = this.uniforms.push({ keys, kind }) - 1;
+    // An instruction reads one of them, so those of several have to be brought together first.
+    if (this.named) { const some = new Set(keys.map((key) => this.named!(key)[0])).size; if (some > 1) this.cost += some; }
     // Its place is known when all uniforms are.
     return { name: `@${at}@`, size: keys.length, parts: COMPONENTS.slice(0, keys.length), kind };
   }
@@ -219,7 +221,7 @@ class Writer {
       const there = this.places.get(n);
       if (there) return there;
     }
-    const made = (this.choices.dots && n.op === "fadd" && this.dot(n, kind)) || this.operate([n], kind);
+    const made = this.row(n, kind) || (this.choices.dots && n.op === "fadd" && this.dot(n, kind)) || this.operate([n], kind);
     this.places.set(n, made);
     return made;
   }
@@ -230,17 +232,53 @@ class Writer {
     const [s, t, level] = n.args as [Node, Node, Node?];
     const at = this.as(this.pack([s, t]), "float", 2, true), name = `s_${identifier(n.key!)}`;
     this.samplers.add(n.key!);
-    const text = level === undefined ? `tex2D(${name}, ${at})` : `${n.part === "level" ? "tex2Dlod" : "tex2Dbias"}(${name}, float4(${at}, 0.0, ${this.as(this.one(level), "float")}))`;
+    const text = n.part === "depth" ? `tex2D(${name}, float3(${at}, ${this.as(this.one(level!), "float")}))` : level === undefined ? `tex2D(${name}, ${at})` : `${n.part === "level" ? "tex2Dlod" : "tex2Dbias"}(${name}, float4(${at}, 0.0, ${this.as(this.one(level), "float")}))`;
     const made = this.put("half", 4, text);
     this.places.set(n, made);
     return made;
   }
-  /** A sum of products as a dot product, where its factors are vectors. */
-  private dot(n: Node, kind: Kind): Ref | undefined {
+  /** What a sum is of. */
+  private terms(n: Node): Node[] {
     const terms: Node[] = [];
     const flat = (m: Node) => { for (const a of m.args) if (a.op === "fadd" && this.uses.get(a) === 1 && !this.places.has(a)) flat(a); else terms.push(a); };
     flat(n);
-    const products = terms.filter((t) => t.op === "fmul" && this.uses.get(t) === 1), rest = terms.filter((t) => !products.includes(t));
+    return terms;
+  }
+  /** Of a sum, what is a dot product with a vector that the renderer has in its place: of each such vector the factors, by its
+   *  components. And what is left. */
+  private rowed(n: Node): { rows: Map<string, [part: string, key: string, by: Node, term: Node][]>; rest: Node[] } | undefined {
+    if (!this.choices.rows || !this.named || n.op !== "fadd") return undefined;
+    const rows = new Map<string, [string, string, Node, Node][]>(), rest: Node[] = [], one = this.g.f(1);
+    for (const t of this.terms(n)) {
+      const [a, b] = t.op === "uniform" ? [t, one] : t.op === "fmul" && this.uses.get(t) === 1 && !this.places.has(t) ? (t.args[0]!.op === "uniform" ? t.args : [t.args[1]!, t.args[0]!]) as [Node, Node] : [t, undefined];
+      const [vector, part] = a.op === "uniform" && b ? this.named(a.key!) : ["", ""], row = rows.get(vector) ?? [];
+      if (!b || !/^[xyzw]$/.test(part) || row.some(([p]) => p === part)) { rest.push(t); continue; }
+      rows.set(vector, [...row, [part, a.key!, b, t]]);
+    }
+    for (const [vector, row] of rows) {
+      row.sort(([p], [q]) => COMPONENTS.indexOf(p) - COMPONENTS.indexOf(q));
+      // A number alone is no reason for one, and factors from here and there would have to be brought together.
+      const by = row.map(([, , by]) => by).filter((by) => by !== one);
+      if (by.length > 2 && this.ready(by)) continue;
+      rows.delete(vector);
+      rest.push(...row.map(([, , , term]) => term));
+    }
+    return rows.size ? { rows, rest } : undefined;
+  }
+  private row(n: Node, kind: Kind): Ref | undefined {
+    const found = this.rowed(n);
+    if (!found) return undefined;
+    let sum: Ref | undefined;
+    for (const row of found.rows.values()) {
+      const by = this.as(this.pack(row.map(([, , b]) => b)), kind, row.length, true), one = this.put(kind, 1, `dot(${by}, ${this.as(this.uniform(row.map(([, key]) => key), kind), kind)})`);
+      sum = sum ? this.put(kind, 1, `${show(sum)} + ${show(one)}`) : one;
+    }
+    for (const r of found.rest) sum = this.put(kind, 1, `${show(sum!)} + ${this.as(this.one(r), kind)}`);
+    return sum;
+  }
+  /** A sum of products as a dot product, where its factors are vectors. */
+  private dot(n: Node, kind: Kind): Ref | undefined {
+    const terms = this.terms(n), products = terms.filter((t) => t.op === "fmul" && this.uses.get(t) === 1), rest = terms.filter((t) => !products.includes(t));
     if (products.length < 2 || products.length > 4) return undefined;
     let [a, b] = this.align(products) as [Node[], Node[]];
     // In the order of the components.
@@ -290,6 +328,7 @@ class Writer {
     const first = nodes[0]!, alike = nodes.every((n) => n.op === first.op && n.cond === first.cond && n.part === first.part);
     // `x` beside `y * c` is `x * 1`.
     const some = alike ? (WORKS.has(first.op) ? nodes : undefined) : this.pad(nodes);
+    if (nodes.some((n) => this.rowed(n))) return undefined;
     return some && !this.chained(nodes) ? some : undefined;
   }
   private keep(nodes: Node[], id: string, make: () => Ref): Ref {
@@ -416,10 +455,10 @@ function together(keys: string[], kind: Kind, named: Named): string {
 /** Writes `roots`, a few ways, and keeps the shortest. Uniforms are in arrays, or where `named` says. */
 function write(g: Graph, packs: Node[][], vectors: Node[][], floats: Set<Node> | undefined, leaf: ConstructorParameters<typeof Writer>[3], finish: (refs: string[], w: Writer) => string[], named?: Named) {
   let best: { w: Writer; lines: string[] } | undefined;
-  for (const [dots, hints] of [[true, true], [true, false], [false, true], [false, false]] as const) {
+  for (const rows of named ? [true, false] : [false]) for (const [dots, hints] of [[true, true], [true, false], [false, true], [false, false]] as const) {
     let before: Map<Node, Node[]> | undefined;
     for (let pass = 0; pass < 3; pass++) {
-      const w: Writer = new Writer(g, packs.flat(), floats, leaf, { dots, hints }, vectors, before);
+      const w: Writer = new Writer(g, packs.flat(), floats, leaf, { dots, hints, rows }, vectors, before, named);
       const refs = packs.map((p) => { const r = w.pack(p); return p.length > 1 && r.parts.length === 1 ? `${show(r)}.${"x".repeat(p.length)}` : show(r); });
       const lines = [...w.lines, ...finish(refs, w)];
       if (!best || w.cost < best.w.cost) best = { w, lines };
@@ -497,7 +536,16 @@ function interpolators(roots: Node[], floats: Set<Node>, most: number): { slots:
     if (slot < 0) slot = slots.push({ kind, keys: [] }) - 1;
     for (const n of group) place(slot, n.key!);
   }
-  if (slots.length > most) throw new Error(`Cg: ${slots.length} interpolators, not ${most}`);
+  // Coordinates of a texture share one with others, or with whatever fits beside them, where there is no other room.
+  while (slots.length > most) {
+    const pairs = slots.flatMap((to, k) => slots.slice(k + 1).filter((from) => to.keys.length + from.keys.length <= 4).map((from) => ({ to, from })));
+    const { to, from } = pairs.find(({ to, from }) => to.kind === from.kind) ?? pairs[0] ?? {};
+    if (!to || !from) throw new Error(`Cg: ${slots.length} interpolators, not ${most}`);
+    if (from.kind === "float") to.kind = "float";
+    to.keys.push(...from.keys);
+    slots.splice(slots.indexOf(from), 1);
+    slots.forEach((s, slot) => s.keys.forEach((key, part) => at.set(key, { slot, part })));
+  }
   return { slots, at };
 }
 
@@ -551,11 +599,12 @@ function stages(m: Material & { link: Link }, most: number, alone = false, carri
   const read = new Set(rows.flat().flatMap((r) => [...reach(r)]).filter((n) => n.op === "attribute").map((n) => n.key!.split(".")[0]!));
   if (alone) read.add("position");
   const { layout } = m.link;
-  const attributes = [...read].map((name) => {
+  // Numbered by all that a vertex has: programs that read less of the same vertices find it at the same numbers.
+  const attributes = Object.keys(layout.attributes).map((name) => {
     const a = layout.attributes[name]!, streams = layout.streams ?? [0];
     const stream = streams.reduce((best, first, n) => (first <= a.word ? n : best), 0);
     return { name, stream, offset: (a.word - streams[stream]!) * 4 + (a.part ?? 0) * (a.format === "f32" ? 4 : a.format === "u8" || a.format === "u8n" ? 1 : 2), format: a.format, size: a.size };
-  }).sort((a, b) => a.stream - b.stream || a.offset - b.offset);
+  }).sort((a, b) => a.stream - b.stream || a.offset - b.offset).map((a, register) => ({ ...a, register })).filter((a) => read.has(a.name));
   const strides = (layout.streams ?? [0]).map((first, n, all) => ((all[n + 1] ?? layout.words) - first) * 4);
   // An alpha of one is a word of its own: three lanes are enough for the colour.
   const solid = g.value(colour[3]!) !== undefined;
@@ -573,7 +622,7 @@ const program = (kind: string, inputs: string[], end: string, lines: string[]) =
 
 /** For the Vita. */
 export function compileCg(m: Material & { link: Link }): CgMaterial {
-  const { slots, pixels, attributes, strides, biases, blend, depth, shape, ...write } = stages(m, 10), fs = write.fragment(), vs = write.vertex();
+  const { slots, pixels, strides, biases, blend, depth, shape, ...write } = stages(m, 10), attributes = write.attributes.map(({ register, ...a }) => a), fs = write.fragment(), vs = write.vertex();
   const inputs = [...slots.map(input), ...(pixels ? ["float4 pixel : WPOS"] : []), ...[...fs.samplers].map((s) => `uniform sampler2D s_${identifier(s)}`), ...arrays(fs.f, fs.h)];
   const outputs = [...attributes.map((a) => `${vector("float", a.size)} a_${a.name}`), ...arrays(vs.f, vs.h), "out float4 clip : POSITION", ...slots.map((s, n) => `out ${input(s, n)}`)];
   return {
@@ -589,11 +638,14 @@ export interface RsxMaterial {
   /** For ThreeRT's console/ps3, beside its engine.cg. */
   vertex: string;
   fragment: string;
-  /** ATTR n of a vertex, and where it is in it. */
-  attributes: { name: string; register: number; offset: number; format: Attribute["format"]; size: number }[];
+  /** ATTR n of a vertex, and where it is in it: in its own bytes, or, for what bends, from 1 in one of the poses that the program
+   *  goes between. */
+  attributes: { name: string; register: number; key: number; offset: number; format: Attribute["format"]; size: number }[];
   stride: number;
-  /** Names of the textures of units 0 to 7. */
-  samplers: string[];
+  /** Bytes that a vertex has in each pose, 0 for what is stiff. */
+  posed: number;
+  /** The units of its textures, 0 to 7, by name. */
+  samplers: Record<string, number>;
   /** The uniforms it reads, for all draws of a picture. The app sets p_NAME. */
   params: string[];
   blend: CgMaterial["blend"];
@@ -602,49 +654,62 @@ export interface RsxMaterial {
   cost: { vertex: number; fragment: number };
 }
 /** What ThreeRT's console/ps3 gives every program by itself: a pixel of the picture, and how far a metre above its mirror goes. */
-const RENDERER: Record<string, [name: string, part: string]> = { "screen.invX": ["e_screen", "x"], "screen.invY": ["e_screen", "y"], "lowered.x": ["e_screen", "z"], "lowered.y": ["e_screen", "w"] };
-/** The unit of the picture that its mirror shows. */
-const MIRROR = 9;
+const RENDERER: Record<string, [name: string, part: string]> = {
+  // Rows from where the eye is to the picture of depths as the sun sees them, `sunlit` (scene.c, `draw_shadows`).
+  ...Object.fromEntries([0, 1, 2, 3, 4].flatMap((row) => [..."xyzw"].map((part) => [`cast${row}.${part}`, [`e_cast[${row}]`, part]]))),
+  "screen.invX": ["e_screen", "x"], "screen.invY": ["e_screen", "y"], "lowered.x": ["e_screen", "z"], "lowered.y": ["e_screen", "w"] };
+/** The units of the pictures that the renderer itself draws. */
+const PICTURES: Record<string, number> = { sunlit: 8, mirror: 9, soft: 10, over: 11 };
 /** For the RSX. What the renderer knows of a part and of the eye is `unit`, `offset` and `camera`; everything else is a
- *  parameter of the app's. `place` says what the vertices are: those of a still part, of a sky all around the eye, or of a
- *  node, that has a matrix. Its materials go by its own axes, and find its four values as `node0` to `node3`. A texture
+ *  parameter of the app's. `place` says what the vertices are: those of a still part, that has four values of its own as `part`, of a sky all around the eye, or of a
+ *  node, that has a matrix. Its materials go by its own axes, and find its four values as `node0` to `node3`. One that bends
+ *  has a stream for each pose, all alike, before the one of what stays the same, and finds as `poses` how much it has of
+ *  them. A texture
+ *  called `over` is the one of all shadows around the eye, from above, and a node's program that draws a `shadow` into that counts
+ *  `offset` from the ground below it: so far that is below the node's own origin. `sunlit` is what the sun sees, near the eye
+ *  and farther, and `cast0` to `cast2` lead from a place as seen from the eye into it, along a node's own axes too. One
  *  called `mirror` is the picture of what the view's plane mirrors, and a program that is `mirrored` draws into that: it
- *  leaves out what is below the plane. */
-export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" | "node" = "part", mirrored = false): RsxMaterial {
-  const { slots, pixels, attributes, strides, blend, depth, shape, moved, ...write } = stages(m, 8, true, place === "node" ? /^node[0-3]\./ : undefined);
-  if (shape !== "triangles" || strides.length > 1) throw new Error(`${m.name}: the PS3 draws triangles, of vertices in one row`);
+ *  leaves out what is below the plane. `soft` is that picture as something rough mirrors it. A `sheet` is all of a picture, made
+ *  from one other: the renderer has the vertices for that. A surface's own `map` has the first unit and its `relief` the last, so
+ *  that its simpler programs find all in the same places. */
+export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" | "node" | "shadow" | "sheet" = "part", mirrored = false): RsxMaterial {
+  const still = place === "part" || place === "sky" || place === "sheet";
+  const { slots, pixels, attributes, strides, blend, depth, shape, moved, ...write } = stages(m, 8, true, !still ? /^(node[0-3]|poses)\./ : undefined);
+  const stride = strides.pop()!, posed = strides[0] ?? 0;
+  if (shape !== "triangles" || (posed && (still || strides.some((s) => s !== posed)))) throw new Error(`${m.name}: the PS3 draws triangles, of vertices in one row, or of a node with poses that are all alike`);
   const params = new Set<string>();
   const named = (own: Record<string, string>) => {
     const used = new Set<string>(), get: Named = (key) => {
-      const known = RENDERER[key];
-      if (known) { used.add(known[0]); return known; }
-      const [name, part = "x"] = key.split(".") as [string, string?];
+      const [name, part = "x"] = key.split(".") as [string, string?], known = RENDERER[key];
       if (own[name]) return [own[name], part];
+      if (known) { used.add(known[0]); return known; }
       if (!/^[xyzw]$/.test(part) || !/^\w+$/.test(name)) throw new Error(`${m.name}: the PS3 has no uniform ${key}`);
       params.add(name);
       used.add(`p_${name}`);
       return [`p_${name}`, part];
     };
-    return { get, declared: () => [...used].map((n) => `uniform float4 ${n};\n`).join("") };
+    return { get, declared: () => [...new Set([...used].map((n) => n.replace(/^e_cast\[\d\]$/, "e_cast[5]")))].map((n) => `uniform float4 ${n};\n`).join("") };
   };
-  const values: Record<string, string> = place === "node" ? Object.fromEntries([0, 1, 2, 3].map((k) => [`node${k}`, `o[${4 + k}]`])) : {};
+  const values: Record<string, string> = !still ? { ...Object.fromEntries([0, 1, 2, 3].map((k) => [`node${k}`, `o[${4 + k}]`])), poses: "o[8]", ...Object.fromEntries([0, 1, 2].map((k) => [`cast${k}`, `o[${10 + k}]`])) } : { part: "o[4]" };
   const v = named({ unit: "o[0].wwww", offset: "offset", camera: "e_eye", ...values }), f = named({});
-  const vs = write.vertex(v.get), fs = write.fragment(f.get), all = [...fs.samplers], samplers = all.filter((s) => s !== "mirror");
-  if (samplers.length > 8) throw new Error(`${m.name}: ${samplers.length} textures, not 8`);
+  const vs = write.vertex(v.get), fs = write.fragment(f.get), all = [...fs.samplers], own = all.filter((s) => !(s in PICTURES) && s !== "relief").sort((a, b) => Number(b === "map") - Number(a === "map"));
+  if (own.length > 7) throw new Error(`${m.name}: ${own.length} textures, not 7`);
+  const samplers = Object.fromEntries([...own.map((s, n) => [s, n]), ...(all.includes("relief") ? [["relief", 7]] : [])]);
   // The place is worked out in one way in all programs, or the passes would not agree on what is in front.
-  const local = `part_position(${moved ? "moved" : "a_position.xyz"})`, way = place === "node" ? `node_point(${local})` : local;
-  const outputs = [...attributes.map((a, n) => `${a.name === "position" ? "float4" : vector("float", a.size)} a_${a.name} : ATTR${n}`), "out float4 clip : POSITION", ...slots.map((s, n) => `out ${input(s, n)}`), ...(mirrored ? ["out float above : CLP0"] : [])];
+  const local = `part_position(${moved ? "moved" : "a_position.xyz"})`, way = still ? local : `node_point(${local})`;
+  const outputs = [...attributes.map((a) => `${a.name === "position" ? "float4" : vector("float", a.size)} a_${a.name} : ATTR${a.register}`), "out float4 clip : POSITION", ...slots.map((s, n) => `out ${input(s, n)}`), ...(mirrored ? ["out float above : CLP0"] : [])];
   const vertex = program("void", outputs, "", [
-    `float3 offset = O_CENTER - ${place === "node" ? "node_own(e_eye.xyz)" : "e_eye.xyz"};`, ...vs.lines,
+    place === "shadow" ? "float3 offset = O_CENTER + float3(0, o[9].x, 0);" : `float3 offset = O_CENTER - ${still ? "e_eye.xyz" : "node_own(e_eye.xyz)"};`, ...vs.lines,
     ...(place === "sky" ? [`clip = project(e_eye.xyz + ${way} * 100);`, "clip.z = clip.w * 0.99999;"] : [`clip = project(${way});`]),
     // The sky has no place that could be below it.
     ...(mirrored ? [place === "sky" ? "above = 1;" : `above = over_mirror(${way});`] : []),
   ]);
-  const inputs = [...slots.map(input), ...(pixels ? ["float4 pixel : WPOS"] : []), ...all.map((s) => `uniform sampler2D s_${identifier(s)} : TEXUNIT${s === "mirror" ? MIRROR : samplers.indexOf(s)}`)];
+  if (place === "sheet" && (slots.length || all.length !== 1)) throw new Error(`${m.name}: more than one picture`);
+  const inputs = [...slots.map(input), ...(pixels ? ["float4 pixel : WPOS"] : []), ...all.map((s) => `uniform sampler2D s_${identifier(s)} : TEXUNIT${place === "sheet" ? 0 : PICTURES[s] ?? samplers[s]}`)];
   return {
-    name: m.name, stride: strides[0]!, samplers, blend, depth, cost: { vertex: vs.cost, fragment: fs.cost },
-    vertex: `#define VERTEX\n#include "engine.cg"\n${mirrored ? '#include "mirror.cg"\n' : ""}${v.declared()}${vertex}`, fragment: `${f.declared()}${program("half4", inputs, " : COLOR", fs.lines)}`,
-    attributes: attributes.map(({ name, offset, format, size }, register) => ({ name, register, offset, format, size })), params: [...params],
+    name: m.name, stride, posed, samplers, blend, depth, cost: { vertex: vs.cost, fragment: fs.cost },
+    vertex: place === "sheet" ? "" : `#define VERTEX\n#include "engine.cg"\n${mirrored ? '#include "mirror.cg"\n' : ""}${v.declared()}${vertex}`, fragment: `${f.declared()}${program("half4", inputs, " : COLOR", fs.lines)}`,
+    attributes: attributes.map(({ name, stream, offset, format, size, register }) => ({ name, register, key: posed && stream < strides.length ? stream + 1 : 0, offset, format, size })), params: [...params],
   };
 }
 const FORMATS: Attribute["format"][] = ["f32", "f16", "i16", "i16n", "u8", "u8n"];

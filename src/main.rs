@@ -6,7 +6,6 @@ mod etc1;
 mod gpu;
 mod kms;
 mod mem;
-mod play;
 mod replay;
 mod soft;
 mod still;
@@ -76,7 +75,7 @@ fn probe() -> io::Result<()> {
     Ok(())
 }
 
-/// `tex <format> <file.raw>...`: writes `<file.tex>` beside each raw file.
+/// `tex <format> <file.raw>...`: writes `<file.tex>` beside each raw file. One that asks to stay as it is becomes rgba8.
 fn pack(args: &[String]) -> io::Result<()> {
     use texture::Format::*;
     let (format, files) = args.split_first().ok_or_else(|| io::Error::other("no format"))?;
@@ -89,7 +88,8 @@ fn pack(args: &[String]) -> io::Result<()> {
         other => return Err(io::Error::other(format!("no format {other}"))),
     };
     for path in files {
-        let made = texture::Texture::from_raw(format, &std::fs::read(path)?);
+        let raw = std::fs::read(path)?;
+        let made = texture::Texture::from_raw(if texture::plain(&raw) { Rgba8888 } else { format }, &raw);
         let path = path.replace(".raw", ".tex");
         std::fs::write(&path, made.to_file())?;
         println!("{path}: {:?} {:?} {} levels, {:.2} MB", made.format, made.size, made.levels, made.data.len() as f32 / 1e6);
@@ -98,8 +98,10 @@ fn pack(args: &[String]) -> io::Result<()> {
 }
 
 /// A program that has played for so long without an error starts again when the GPU hangs: that takes seconds, and a list
-/// that is wrong would have stopped it at once.
+/// that is wrong would have stopped it at once. It hangs again soon at times, so there are a few more tries, that the next
+/// program finds counted in `TRIES`.
 const PROVEN: Duration = Duration::from_secs(60);
+const TRIES: (&str, u32) = ("VC4RT_TRIES", 5);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -107,7 +109,6 @@ fn main() {
     let result = match args.first().map(String::as_str) {
         None | Some("probe") => probe(),
         Some("bench") => bench::run(&args[1..]),
-        Some("walk") => play::run(&args[1..]),
         Some("replay") => replay::run(&args[1..]),
         Some("still") => still::run(&args[1..]),
         Some("three") => three::run(&args[1..]),
@@ -117,10 +118,11 @@ fn main() {
     };
     if let Err(error) = result {
         eprintln!("vc4rt: {error}");
-        if error.kind() == io::ErrorKind::TimedOut && start.elapsed() > PROVEN {
+        let left = if start.elapsed() > PROVEN { TRIES.1 } else { std::env::var(TRIES.0).ok().and_then(|n| n.parse().ok()).unwrap_or(0) };
+        if error.kind() == io::ErrorKind::TimedOut && left > 0 {
             eprintln!("vc4rt: once more, after {:.0} s", start.elapsed().as_secs_f32());
             // This returns only when it fails.
-            eprintln!("vc4rt: {}", std::process::Command::new("/proc/self/exe").args(&args).exec());
+            eprintln!("vc4rt: {}", std::process::Command::new("/proc/self/exe").args(&args).env(TRIES.0, (left - 1).to_string()).exec());
         }
         std::process::exit(1);
     }

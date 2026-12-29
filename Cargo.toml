@@ -17,7 +17,7 @@ rquickjs = { version = "0.14", features = ["classes"] }
 anyhow = "1"
 log = "0.4"
 # What of a prepared scene to draw, and to have in memory.
-threert-still = { git = "https://github.com/meshy-dev/ThreeRT", rev = "1365e9869422cb75d20d8181a4ef36e49c415a0d" }
+threert-still = { git = "https://github.com/meshy-dev/ThreeRT", rev = "194d588b2c1ea18a21b03860be0fc1429f5f0734" }
 # The HUD (src/ui): PocketJS lays out and draws a tree of components.
 pocket-drivers = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }
 pocket-mod = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }
@@ -25,7 +25,7 @@ pocket-render = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df644
 pocket-spec = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }
 pocket-ui-surface = { git = "https://github.com/pocket-nexus/pocketjs", rev = "df64484c" }
 # Statistics, the judgement and the quality controller, as in every ThreeRT client.
-stats = { package = "threert-stats", git = "https://github.com/meshy-dev/ThreeRT", rev = "dc22abbcdbfb201b02296eaadd5eec7e6fd738e4" }
+stats = { package = "threert-stats", git = "https://github.com/meshy-dev/ThreeRT", rev = "194d588b2c1ea18a21b03860be0fc1429f5f0734" }
 
 [profile.release]
 strip = "debuginfo"

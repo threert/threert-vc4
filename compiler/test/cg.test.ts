@@ -2,11 +2,12 @@ import { expect, test } from "bun:test";
 import * as THREE from "three/webgpu";
 import * as TSL from "three/tsl";
 import { compileCg, compileRsx, type CgStage } from "../src/cg.ts";
+import { compileMaterial } from "../src/material.ts";
 import { Graph } from "../src/hir.ts";
 import { float } from "../src/isa.ts";
 import { word } from "../src/once.ts";
 import { material, type Layout } from "../src/tsl.ts";
-import { materials } from "../../scenes/edinburgh/materials.ts";
+import { materials } from "./materials.ts";
 import { reckon, run, type Sampler, type Value } from "./cg.ts";
 
 const { attribute, dot, mix, normalize, positionLocal, texture, uniform, uv, varying, vec2, vec3, vec4, Discard, Fn } = TSL as any;
@@ -33,7 +34,7 @@ function compare(m: (typeof materials)[number], seed: number, uniforms: (name: s
   return { made, colour: Math.max(...want.map((x, c) => Math.abs(shown(x) - shown(f.result![c]!)))), clip: Math.max(...clip.map((x, c) => Math.abs(x - v.out.clip![c]!) / Math.max(1, Math.abs(x)))), result: f.result!, want, discarded: f.discarded };
 }
 const vertex = (seed: number) => (key: string, format: string) => { const x = chance(`${key}/${seed}`); return format === "i16" ? Math.round((x - 0.5) * 9000) : format === "i16n" ? x * 1.6 - 0.8 : format === "f32" || format === "f16" ? x * 4 - 2 : Math.round(x * 255) / 255; };
-/** Something like what the walk has: metres, light of about one. */
+/** Something like what a scene has: metres, light of about one. */
 const scene = (seed: number) => (name: string): number => {
   const x = chance(`${name}/${seed}`), known: Record<string, number> = { unit: 0.001, fog: 0.00001 + x * 0.0001, "screen.invX": 1 / 960, "screen.invY": 1 / 544, basinOrigin: x * 100, wet: x, mapScale: 1 / 21, headTurn: x * 0.4, spread: x, keep: 1, shade: x, glowing: 1, beams: Math.round(x), brakes: x };
   const base = name.split(".")[0]!;
@@ -47,7 +48,7 @@ const scene = (seed: number) => (name: string): number => {
   return 0.05 + x;
 };
 
-test("every material of the street gives in Cg what its graph gives", () => {
+test("every material gives in Cg what its graph gives", () => {
   let worst = 0;
   for (const m of materials) for (let seed = 0; seed < 6; seed++) {
     const { colour, clip, result, want } = compare(m, seed, scene(seed), vertex(seed));
@@ -101,8 +102,8 @@ test("the PS3 gets the same material with names of its own", () => {
   const far = varying(dot(fromEye, fromEye).mul(uniform(0).setName("fog")).exp2(), "far"), up = varying(attribute("normal"), "up");
   const light = uniform(new THREE.Vector3()).setName("sky").mul(up.y), small: Layout = { words: 3, attributes: { position: { word: 0, format: "i16", size: 3 }, normal: { word: 2, format: "u8n", size: 3 } } };
   const made = compileRsx(material({ name: "own", layout: small, color: light.mul(texture(picture("map"), up.xy).rgb).mul(far) }));
-  expect(made.attributes).toEqual([{ name: "position", register: 0, offset: 0, format: "i16", size: 3 }, { name: "normal", register: 1, offset: 8, format: "u8n", size: 3 }]);
-  expect([made.stride, made.samplers, made.params.sort()]).toEqual([12, ["map"], ["fog", "sky"]]);
+  expect(made.attributes).toEqual([{ name: "position", register: 0, key: 0, offset: 0, format: "i16", size: 3 }, { name: "normal", register: 1, key: 0, offset: 8, format: "u8n", size: 3 }]);
+  expect([made.posed, made.stride, made.samplers, made.params.sort()]).toEqual([0, 12, { map: 0 }, ["fog", "sky"]]);
   expect(made.vertex).toContain("clip = project(part_position(a_position.xyz));");
   expect(made.vertex).toMatch(/a_position.xyz \* o\[0\].wwww.x;\n.* t0 \+ offset.xyz;/);
   expect(made.fragment).toContain("uniform sampler2D s_map : TEXUNIT0");
@@ -137,12 +138,28 @@ test("a material moves its vertices, and the renderer places them", () => {
   expect(made.vertex.indexOf("clip = project(node_point(part_position(moved)));")).toBeGreaterThan(at);
   expect(compileRsx(m).vertex).toContain("clip = project(part_position(moved));");
 });
+test("what bends has a stream for each pose on the PS3, and a node says how much of them", () => {
+  const poses = uniform(new THREE.Vector4()).setName("poses"), posed: Layout = { words: 7, streams: [0, 3, 6], attributes: { position: { word: 0, format: "i16", size: 3 }, facing: { word: 2, format: "u8n", size: 4 }, position1: { word: 3, format: "i16", size: 3 }, facing1: { word: 5, format: "u8n", size: 4 }, own: { word: 6, format: "u8n", size: 4 } } };
+  const bends = (layout: Layout) => material({ name: "own", layout, position: positionLocal.mul(poses.x).add(attribute("position1").mul(poses.y)), color: varying(attribute("facing").xyz.mul(poses.x).add(attribute("facing1").xyz.mul(poses.y)).mul(attribute("own").xyz), "c") });
+  const made = compileRsx(bends(posed), "node");
+  expect(made.attributes.map(({ name, register, key, offset }) => [name, register, key, offset])).toEqual([["position", 0, 1, 0], ["facing", 1, 1, 8], ["position1", 2, 2, 0], ["facing1", 3, 2, 8], ["own", 4, 0, 0]]);
+  expect([made.posed, made.stride, made.params]).toEqual([12, 4, []]);
+  expect(made.vertex).toContain("o[8].x");
+  // What reads less of the same vertices finds it at the same numbers.
+  const flat = compileRsx(material({ name: "own", layout: posed, position: positionLocal.mul(poses.x).add(attribute("position1").mul(poses.y)), color: vec3(1) }), "shadow");
+  expect(flat.attributes.map(({ name, register }) => [name, register])).toEqual([["position", 0], ["position1", 2]]);
+  expect(flat.vertex).toMatch(/a_position1 : ATTR2,/);
+  expect(flat.vertex).toContain("float3 offset = O_CENTER + float3(0, o[9].x, 0);");
+  // Of a part there is one shape, and poses are all alike.
+  expect(() => compileRsx(bends(posed))).toThrow(/poses/);
+  expect(() => compileRsx(bends({ ...posed, words: 8, streams: [0, 3, 7], attributes: { ...posed.attributes, own: { word: 7, format: "u8n", size: 4 } } }), "node")).toThrow(/alike/);
+});
 test("the picture of a mirror on the PS3", () => {
   const small: Layout = { words: 2, attributes: { position: { word: 0, format: "i16", size: 3 } } };
   const lowered = uniform(new THREE.Vector2()).setName("lowered"), screen = vec2(uniform(0).setName("screen.invX"), uniform(0).setName("screen.invY"));
   const shows = material({ name: "own", layout: small, color: texture(picture("map"), lowered).rgb.add(texture(picture("mirror"), screen.add(lowered)).rgb) }), made = compileRsx(shows);
   // The renderer brings the picture, in a unit of its own, and says which way is down in it.
-  expect(made.samplers).toEqual(["map"]);
+  expect(made.samplers).toEqual({ map: 0 });
   expect(made.params).toEqual([]);
   expect(made.fragment).toContain("uniform sampler2D s_map : TEXUNIT0");
   expect(made.fragment).toContain("uniform sampler2D s_mirror : TEXUNIT9");
@@ -156,4 +173,37 @@ test("the picture of a mirror on the PS3", () => {
     expect(vertex).toContain("out float above : CLP0");
     expect(vertex).toContain(`above = ${above};`);
   }
+});
+test("what the sun sees on the PS3, as a picture of depths", () => {
+  const small: Layout = { words: 2, attributes: { position: { word: 0, format: "i16", size: 3 } } };
+  const way = positionLocal.mul(uniform(0).setName("unit")).add(uniform(new THREE.Vector3()).setName("offset")), row = (n: number) => { const v = uniform(new THREE.Vector4()).setName(`cast${n}`) as any; return dot(way, v.xyz).add(v.w); };
+  const at = varying(vec3(row(0), row(1), row(2)), "cast"), sees = material({ name: "own", layout: small, color: vec3((texture(picture("sunlit"), at.xy) as any).compare(at.z)) });
+  const part = compileRsx(sees), node = compileRsx(sees, "node");
+  // The renderer brings it and the rows that lead into it, along a node's own axes too.
+  expect([part.samplers, part.params, node.params]).toEqual([{}, [], []]);
+  expect(part.fragment).toContain("uniform sampler2D s_sunlit : TEXUNIT8");
+  expect(part.fragment).toMatch(/tex2D\(s_sunlit, float3\(v\d\.xy, v\d\.\w\)\)/);
+  expect(part.vertex).toContain("uniform float4 e_cast[5];");
+  // An instruction reads one of its constants: each row is a dot product, and is not brought together from three.
+  for (const k of [0, 1, 2]) { expect(part.vertex).toMatch(new RegExp(`dot\\(.*, e_cast\\[${k}\\]\\.xyzw\\)`)); expect(node.vertex).toMatch(new RegExp(`dot\\(.*, o\\[${10 + k}\\]\\.xyzw\\)`)); }
+  // The others have no such pictures.
+  expect(() => compileMaterial(sees)).toThrow(/depth/);
+});
+test("two textures share an interpolator on the PS3 where there is no other room", () => {
+  const small: Layout = { words: 4, attributes: { position: { word: 0, format: "i16", size: 3 }, uv: { word: 2, format: "i16", size: 2 }, tint: { word: 3, format: "u8n", size: 4 } } };
+  const one = (k: number) => texture(picture(`map${k}`), varying((attribute("uv") as any).mul(1 + k), `at${k}`)).rgb, full = (k: number) => varying((attribute("tint") as any).mul(k + 1), `t${k}`) as any;
+  const many = (n: number) => { let sum: any = one(0).add(one(1)); for (let k = 0; k < n; k++) sum = sum.add(full(k).xyz.mul(full(k).w)); return material({ name: "own", layout: small, color: sum }); };
+  const slots = (n: number) => compileRsx(many(n)).fragment.match(/\bv\d+ : TEXCOORD/g)!.length;
+  expect([slots(5), slots(6), slots(7)]).toEqual([7, 8, 8]);
+  expect(() => compileRsx(many(8))).toThrow(/interpolators/);
+  // Something else that is short goes there as well, in the texture's precision.
+  const beside = compileRsx(material({ name: "own", layout: small, color: [...Array(7).keys()].reduce((sum: any, k) => sum.add(full(k).xyz.mul(full(k).w)), one(0)).add(vec3(varying((attribute("tint") as any).zw, "more").x)) }));
+  expect(beside.fragment).toMatch(/tex2D\(s_map0, v\d+\.xy\)/);
+  expect(beside.fragment.match(/ v\d+ : TEXCOORD/g)).toHaveLength(8);
+});
+test("a still part has four values of its own on the PS3", () => {
+  const small: Layout = { words: 2, attributes: { position: { word: 0, format: "i16", size: 3 } } }, part = uniform(new THREE.Vector4()).setName("part") as any;
+  const made = compileRsx(material({ name: "own", layout: small, color: varying(part.xyz.mul(part.w), "seen") }));
+  expect(made.params).toEqual([]);
+  expect(made.vertex).toMatch(/o\[4\]\.xyz \* o\[4\]\.w/);
 });

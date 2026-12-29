@@ -455,12 +455,12 @@ dependencies = [
 [[package]]
 name = "threert-stats"
 version = "0.1.0"
-source = "git+https://github.com/meshy-dev/ThreeRT?rev=dc22abbcdbfb201b02296eaadd5eec7e6fd738e4#dc22abbcdbfb201b02296eaadd5eec7e6fd738e4"
+source = "git+https://github.com/meshy-dev/ThreeRT?rev=194d588b2c1ea18a21b03860be0fc1429f5f0734#194d588b2c1ea18a21b03860be0fc1429f5f0734"
 
 [[package]]
 name = "threert-still"
 version = "0.1.0"
-source = "git+https://github.com/meshy-dev/ThreeRT?rev=1365e9869422cb75d20d8181a4ef36e49c415a0d#1365e9869422cb75d20d8181a4ef36e49c415a0d"
+source = "git+https://github.com/meshy-dev/ThreeRT?rev=194d588b2c1ea18a21b03860be0fc1429f5f0734#194d588b2c1ea18a21b03860be0fc1429f5f0734"
 
 [[package]]
 name = "threert-vc4"

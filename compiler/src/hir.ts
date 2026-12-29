@@ -114,6 +114,8 @@ export class Graph {
   /** A texel, raw: rgba8888 with red in the low byte. `args` are s, t and an
    *  optional level bias, or the level itself if `fixed`. */
   tex(sampler: string, s: Node, t: Node, bias?: Node, fixed = false): Node { return this.make("tex", bias ? [s, t, bias] : [s, t], { key: sampler, part: fixed ? "level" : undefined }); }
+  /** How much of a place at a depth `z` is before what a picture of depths has there, 0 to 1. */
+  before(sampler: string, s: Node, t: Node, z: Node): Node { return this.make("tex", [s, t, z], { key: sampler, part: "depth" }); }
   /** A part of a packed value as a float: 8a..8d in 0..1, 16a, 16b. */
   unpack(a: Node, part: string): Node { return this.make("unpack", [a], { part }); }
   /** Floats in 0..1 (saturated) as rgba8888. Absent channels are undefined. */
@@ -204,6 +206,74 @@ export function hoist(g: Graph, roots: Node[]): Node[] {
     return made;
   };
   return roots.map(walk);
+}
+
+/** Channels of 8 bits that one instruction works on all together: the packed value with `channels` in it, each cut to 0..1, if that
+ *  takes fewer instructions than one channel after another. A clamp in the source is what says that a value fits. For the last steps
+ *  of a colour that ends up in 8 bits anyway. Whatever else needs one of the channels on the way takes it from there. */
+export function together(g: Graph, channels: Node[]): Node | undefined {
+  type Made = { node: Node; cost: number; alone: number; of?: Node[]; from?: Made[] };
+  const one = (n: Node | undefined) => !!n && g.value(n) === 1, zero = (n: Node | undefined) => !!n && g.value(n) === 0;
+  const bare = (n: Node): Node => ((n.op === "fmin" && one(n.args[1])) || (n.op === "fmax" && zero(n.args[1])) ? bare(n.args[0]!) : n);
+  /** `mix(a, b, t)` as the graph has it. */
+  const mixed = (n: Node): [a: Node, b: Node, t: Node] | undefined => {
+    if (n.op === "fadd") for (const [a, change] of [n.args, [...n.args].reverse()] as [Node, Node][]) {
+      if (change.op === "fmul") for (const [by, t] of [change.args, [...change.args].reverse()] as [Node, Node][]) if (by.op === "fsub" && by.args[1] === a) return [a, by.args[0]!, t];
+    }
+  };
+  /** Known to be 0..1. */
+  const fits = (n: Node): boolean => {
+    const value = g.value(n);
+    if (value !== undefined) return value >= 0 && value <= 1;
+    if (n.op === "unpack") return n.part![0] === "8";
+    if (n.op === "fmin" && one(n.args[1])) { const inner = n.args[0]!; return (inner.op === "fmax" && zero(inner.args[1])) || fits(inner); }
+    if (n.op === "fsub") return one(n.args[0]) && fits(n.args[1]!);
+    return (["fmul", "fmin", "fmax"].includes(n.op) ? n.args : mixed(n))?.every(fits) ?? false;
+  };
+  const known = new Map<string, Made>(), OPS: Record<string, string> = { fmul: "v8muld", fadd: "v8adds", fmin: "v8min", fmax: "v8max" };
+  const pack = (all: Node[]): Made => {
+    const c = all.map(bare), [first] = c as [Node], key = c.map((n) => n.id).join(), before = known.get(key);
+    // What is there already costs nothing more.
+    if (before) return { ...before, cost: 0, alone: 0 };
+    let made: Made | undefined;
+    if (c.every((n) => g.value(n) !== undefined)) made = { node: g.word(c.reduce((word, n, k) => word | (Math.round(Math.min(Math.max(g.value(n)!, 0), 1) * 255) << (8 * k)), 0)), cost: 0, alone: 0 };
+    else if (c.every((n) => n === first)) made = { node: g.pack8([first, first, first, first]), cost: 1, alone: 0 };
+    else if (c.every((n, k) => n.op === "unpack" && n.part === `8${"abc"[k]}` && n.args[0] === first.args[0])) made = { node: first.args[0]!, cost: 0, alone: 0 };
+    else {
+      // One channel after another, and an instruction that packs does a product as well.
+      made = { node: g.pack8(c), cost: first.op === "fmul" ? 0 : c.length, alone: 0 };
+      const mixes = c.map(mixed);
+      if (mixes.every((m) => m?.every(fits))) {
+        const [a, b, t] = [0, 1, 2].map((k) => pack(mixes.map((m) => m![k]!))) as [Made, Made, Made];
+        const rest = g.make("v8subs", [g.word(0xffffffff), t.node]);
+        const all: Made = { from: [a, b, t], of: c, node: g.make("v8adds", [g.make("v8muld", [a.node, rest]), g.make("v8muld", [b.node, t.node])]), cost: 4 + a.cost + b.cost + t.cost, alone: 3 * c.length + a.alone + b.alone + t.alone };
+        if (all.cost - all.alone < made.cost - made.alone) made = all;
+      } else if (c.every((n) => n.op === first.op) && (OPS[first.op] || (first.op === "fsub" && c.every((n) => one(n.args[0])))) && c.every((n) => n.args.every(fits))) {
+        for (const turned of first.op === "fsub" ? [0] : [0, 1, 2, 3]) {
+          // The graph orders what a product is of as it likes.
+          const [a, b] = [0, 1].map((side) => pack(c.map((n, k) => n.args[k && (turned >> (k - 1)) & 1 ? 1 - side : side]!))) as [Made, Made];
+          const both: Made = { from: [a, b], of: c, node: first.op === "fsub" ? g.make("v8subs", [g.word(0xffffffff), b.node]) : g.make(OPS[first.op]!, [a.node, b.node]), cost: 1 + a.cost + b.cost, alone: c.length + a.alone + b.alone };
+          if (both.cost - both.alone < made.cost - made.alone) made = both;
+        }
+      }
+    }
+    known.set(key, made);
+    return made;
+  };
+  const made = pack(channels);
+  if (!made.from || made.cost >= made.alone + (channels[0]!.op === "fmul" ? 0 : channels.length)) return;
+  const instead = new Map<Node, Node>(), memo = new Map<Node, Node>();
+  const note = ({ node, of, from }: Made): void => { of?.forEach((n, k) => { if (fits(n)) instead.set(n, g.unpack(node, `8${"abc"[k]}`)); }); from?.forEach(note); };
+  note(made);
+  const walk = (n: Node): Node => {
+    let done = memo.get(n);
+    if (!done) {
+      const it = instead.get(n) ?? n, args = it.args.map(walk);
+      memo.set(n, (done = args.every((a, k) => a === it.args[k]) ? it : g.make(it.op, args, { word: it.word, key: it.key, part: it.part, cond: it.cond })));
+    }
+    return done;
+  };
+  return walk(made.node);
 }
 
 export const isAdd = (op: string) => op in ADD_OPS && op !== "nop";

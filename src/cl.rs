@@ -25,6 +25,7 @@ impl Cl {
 
 pub const FLUSH: u8 = 4;
 pub const START_TILE_BINNING: u8 = 6;
+pub const NOP: u8 = 1;
 pub const INCREMENT_SEMAPHORE: u8 = 7;
 pub const WAIT_ON_SEMAPHORE: u8 = 8;
 pub const BRANCH_TO_SUB_LIST: u8 = 17;

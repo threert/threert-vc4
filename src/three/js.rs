@@ -8,7 +8,7 @@ use crate::{
     mem::Mapped,
     ui::{Change, Ui, SCREEN},
 };
-use rquickjs::{function::Opt, qjs, ArrayBuffer, ArrayBufferSource, CatchResultExt, Context, Ctx, Function, Object, Runtime, TypedArray, Value};
+use rquickjs::{function::Opt, qjs, ArrayBuffer, CatchResultExt, Context, Ctx, Function, Object, Runtime, TypedArray, Value};
 use std::{cell::RefCell, io, rc::Rc, time::Instant};
 
 #[derive(Default)]
@@ -112,15 +112,6 @@ impl Guest {
     }
 }
 
-struct Asset(Mapped);
-unsafe impl ArrayBufferSource for Asset {
-    fn as_ptr(&self) -> *mut u8 {
-        self.0.parts().0
-    }
-    fn len(&self) -> usize {
-        self.0.parts().1
-    }
-}
 type Numbers<'js> = TypedArray<'js, f32>;
 fn globals<'js>(ctx: &Ctx<'js>, dir: &str, keep: bool, hud: bool, shared: &Rc<RefCell<Shared>>) -> rquickjs::Result<()> {
     let g = ctx.globals();
@@ -151,7 +142,7 @@ fn globals<'js>(ctx: &Ctx<'js>, dir: &str, keep: bool, hud: bool, shared: &Rc<Re
         let list = &mut mapped.borrow_mut().assets;
         list.retain(|(range, _)| !range.contains(&(at as usize)));
         list.push((at as usize..at as usize + len, hash(name.as_bytes())));
-        TypedArray::from_arraybuffer(ArrayBuffer::from_source(ctx, Asset(file))?).map(Some)
+        TypedArray::from_arraybuffer(ArrayBuffer::from_source(ctx, file)?).map(Some)
     })?)?;
 
     let b = Object::new(ctx.clone())?;

@@ -160,12 +160,12 @@ impl Panel {
         Duration::from_secs_f32(1.0 / self.mode.vrefresh().max(1) as f32)
     }
     /// A few pixels of a picture that is done, for the meter: other ones in each frame.
-    pub fn greys(&self, page: usize, frame: usize) -> Vec<u8> {
+    pub fn glance(&self, page: usize, frame: usize) -> Vec<[u8; 3]> {
         let at = self.pages[page].at as *const u8;
         let look = |[x, y]: [usize; 2]| {
             // The pages are as wide as `pitch` and as high as `size` says.
             let [r, g, b, _] = unsafe { at.add(y * self.pitch as usize + x * 4).cast::<u32>().read_volatile() }.to_le_bytes();
-            Meter::grey([r, g, b])
+            [r, g, b]
         };
         Meter::places(self.size.map(|n| n as usize), frame).map(look).collect()
     }

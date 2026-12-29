@@ -183,6 +183,7 @@ class Builder {
       }
       case "tex": {
         const [s, t, b] = n.args;
+        if (n.part === "depth") throw new Error(`${n.key}: this GPU compares no depths in a texture`);
         const requests: Op[] = [];
         const request = this.textures++;
         // The coordinates' configuration words follow the order of the writes.
