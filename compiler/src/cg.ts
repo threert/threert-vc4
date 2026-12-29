@@ -536,11 +536,14 @@ function interpolators(roots: Node[], floats: Set<Node>, most: number): { slots:
     if (slot < 0) slot = slots.push({ kind, keys: [] }) - 1;
     for (const n of group) place(slot, n.key!);
   }
-  // Coordinates of two textures share one where there is no other room.
+  // Coordinates of a texture share one with others, or with whatever fits beside them, where there is no other room.
   while (slots.length > most) {
-    const [to, from] = slots.flatMap((s, k) => (s.kind === "float" && s.keys.length === 2 ? [k] : []));
-    if (from === undefined) throw new Error(`Cg: ${slots.length} interpolators, not ${most}`);
-    slots[to!]!.keys.push(...slots.splice(from, 1)[0]!.keys);
+    const pairs = slots.flatMap((to, k) => slots.slice(k + 1).filter((from) => to.keys.length + from.keys.length <= 4).map((from) => ({ to, from })));
+    const { to, from } = pairs.find(({ to, from }) => to.kind === from.kind) ?? pairs[0] ?? {};
+    if (!to || !from) throw new Error(`Cg: ${slots.length} interpolators, not ${most}`);
+    if (from.kind === "float") to.kind = "float";
+    to.keys.push(...from.keys);
+    slots.splice(slots.indexOf(from), 1);
     slots.forEach((s, slot) => s.keys.forEach((key, part) => at.set(key, { slot, part })));
   }
   return { slots, at };
@@ -641,8 +644,8 @@ export interface RsxMaterial {
   stride: number;
   /** Bytes that a vertex has in each pose, 0 for what is stiff. */
   posed: number;
-  /** Names of the textures of units 0 to 7. */
-  samplers: string[];
+  /** The units of its textures, 0 to 7, by name. */
+  samplers: Record<string, number>;
   /** The uniforms it reads, for all draws of a picture. The app sets p_NAME. */
   params: string[];
   blend: CgMaterial["blend"];
@@ -658,7 +661,7 @@ const RENDERER: Record<string, [name: string, part: string]> = {
 /** The units of the pictures that the renderer itself draws. */
 const PICTURES: Record<string, number> = { sunlit: 8, mirror: 9, soft: 10, over: 11 };
 /** For the RSX. What the renderer knows of a part and of the eye is `unit`, `offset` and `camera`; everything else is a
- *  parameter of the app's. `place` says what the vertices are: those of a still part, of a sky all around the eye, or of a
+ *  parameter of the app's. `place` says what the vertices are: those of a still part, that has four values of its own as `part`, of a sky all around the eye, or of a
  *  node, that has a matrix. Its materials go by its own axes, and find its four values as `node0` to `node3`. One that bends
  *  has a stream for each pose, all alike, before the one of what stays the same, and finds as `poses` how much it has of
  *  them. A texture
@@ -667,7 +670,8 @@ const PICTURES: Record<string, number> = { sunlit: 8, mirror: 9, soft: 10, over:
  *  and farther, and `cast0` to `cast2` lead from a place as seen from the eye into it, along a node's own axes too. One
  *  called `mirror` is the picture of what the view's plane mirrors, and a program that is `mirrored` draws into that: it
  *  leaves out what is below the plane. `soft` is that picture as something rough mirrors it. A `sheet` is all of a picture, made
- *  from one other: the renderer has the vertices for that. */
+ *  from one other: the renderer has the vertices for that. A surface's own `map` has the first unit and its `relief` the last, so
+ *  that its simpler programs find all in the same places. */
 export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" | "node" | "shadow" | "sheet" = "part", mirrored = false): RsxMaterial {
   const still = place === "part" || place === "sky" || place === "sheet";
   const { slots, pixels, attributes, strides, blend, depth, shape, moved, ...write } = stages(m, 8, true, !still ? /^(node[0-3]|poses)\./ : undefined);
@@ -686,10 +690,11 @@ export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" |
     };
     return { get, declared: () => [...new Set([...used].map((n) => n.replace(/^e_cast\[\d\]$/, "e_cast[5]")))].map((n) => `uniform float4 ${n};\n`).join("") };
   };
-  const values: Record<string, string> = !still ? { ...Object.fromEntries([0, 1, 2, 3].map((k) => [`node${k}`, `o[${4 + k}]`])), poses: "o[8]", ...Object.fromEntries([0, 1, 2].map((k) => [`cast${k}`, `o[${10 + k}]`])) } : {};
+  const values: Record<string, string> = !still ? { ...Object.fromEntries([0, 1, 2, 3].map((k) => [`node${k}`, `o[${4 + k}]`])), poses: "o[8]", ...Object.fromEntries([0, 1, 2].map((k) => [`cast${k}`, `o[${10 + k}]`])) } : { part: "o[4]" };
   const v = named({ unit: "o[0].wwww", offset: "offset", camera: "e_eye", ...values }), f = named({});
-  const vs = write.vertex(v.get), fs = write.fragment(f.get), all = [...fs.samplers], samplers = all.filter((s) => !(s in PICTURES));
-  if (samplers.length > 8) throw new Error(`${m.name}: ${samplers.length} textures, not 8`);
+  const vs = write.vertex(v.get), fs = write.fragment(f.get), all = [...fs.samplers], own = all.filter((s) => !(s in PICTURES) && s !== "relief").sort((a, b) => Number(b === "map") - Number(a === "map"));
+  if (own.length > 7) throw new Error(`${m.name}: ${own.length} textures, not 7`);
+  const samplers = Object.fromEntries([...own.map((s, n) => [s, n]), ...(all.includes("relief") ? [["relief", 7]] : [])]);
   // The place is worked out in one way in all programs, or the passes would not agree on what is in front.
   const local = `part_position(${moved ? "moved" : "a_position.xyz"})`, way = still ? local : `node_point(${local})`;
   const outputs = [...attributes.map((a) => `${a.name === "position" ? "float4" : vector("float", a.size)} a_${a.name} : ATTR${a.register}`), "out float4 clip : POSITION", ...slots.map((s, n) => `out ${input(s, n)}`), ...(mirrored ? ["out float above : CLP0"] : [])];
@@ -700,7 +705,7 @@ export function compileRsx(m: Material & { link: Link }, place: "part" | "sky" |
     ...(mirrored ? [place === "sky" ? "above = 1;" : `above = over_mirror(${way});`] : []),
   ]);
   if (place === "sheet" && (slots.length || all.length !== 1)) throw new Error(`${m.name}: more than one picture`);
-  const inputs = [...slots.map(input), ...(pixels ? ["float4 pixel : WPOS"] : []), ...all.map((s) => `uniform sampler2D s_${identifier(s)} : TEXUNIT${place === "sheet" ? 0 : PICTURES[s] ?? samplers.indexOf(s)}`)];
+  const inputs = [...slots.map(input), ...(pixels ? ["float4 pixel : WPOS"] : []), ...all.map((s) => `uniform sampler2D s_${identifier(s)} : TEXUNIT${place === "sheet" ? 0 : PICTURES[s] ?? samplers[s]}`)];
   return {
     name: m.name, stride, posed, samplers, blend, depth, cost: { vertex: vs.cost, fragment: fs.cost },
     vertex: place === "sheet" ? "" : `#define VERTEX\n#include "engine.cg"\n${mirrored ? '#include "mirror.cg"\n' : ""}${v.declared()}${vertex}`, fragment: `${f.declared()}${program("half4", inputs, " : COLOR", fs.lines)}`,

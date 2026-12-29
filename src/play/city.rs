@@ -144,7 +144,7 @@ impl City {
             }
             // A long thing that starts near is mostly behind a short one there, and paving under other paving follows.
             let middle = sub(center, cam.eye);
-            let order = d.near.sqrt() + dot(middle, middle).sqrt() + if d.buried { 1e6 } else { 0.0 };
+            let order = d.near.sqrt() + dot(middle, middle).sqrt() + if d.behind { 1e6 } else { 0.0 };
             Some(Draw {
                 center,
                 half,

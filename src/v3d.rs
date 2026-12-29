@@ -59,9 +59,16 @@ pub struct V3d {
 
 impl V3d {
     pub fn open(mem: &DevMem) -> io::Result<Self> {
+        let is = |state: &str| Ok::<_, io::Error>(fs::read_to_string(format!("{POWER}/runtime_status"))?.trim() == state);
+        // Only without power does a block that hung forget all of it. Somebody else may be using it, and then it stays on.
+        fs::write(format!("{POWER}/control"), "auto")?;
+        let start = Instant::now();
+        while !is("suspended")? && start.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         fs::write(format!("{POWER}/control"), "on")?;
         let start = Instant::now();
-        while fs::read_to_string(format!("{POWER}/runtime_status"))?.trim() != "active" {
+        while !is("active")? {
             if start.elapsed() > Duration::from_secs(1) {
                 let _ = fs::write(format!("{POWER}/control"), "auto");
                 return Err(io::Error::other("the V3D power domain did not come up"));

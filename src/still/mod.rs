@@ -204,7 +204,8 @@ fn stills(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
         let built = scene.build(&heap.map, &mut frame, target, &script.app.borrow(), 0.0, turn, &s.levels, None)?;
         let made = start.elapsed().as_secs_f32() * 1e3;
         let path = format!("{}-{}.ppm", s.out.as_deref().unwrap_or("still"), n + 1);
-        let told = format!("{at:6.2} s: {} draws, {} triangles, {} of them mirrored; built in {made:.1} ms", built.counts.draws, built.counts.triangles, built.counts.mirrored);
+        let each: Vec<_> = built.counts.passes[..built.counts.count].iter().map(|(name, draws, _)| format!("{name} {draws}")).collect();
+        let told = format!("{at:6.2} s: {} draws ({}), {} triangles, {} of them mirrored; built in {made:.1} ms", built.counts.draws, each.join(", "), built.counts.triangles, built.counts.mirrored);
         if let Some(soft) = &soft {
             let works: Vec<Work> = built.lists.iter().map(|lists| soft.run(&heap.map, *lists)).collect();
             let (vertices, vertex_cycles, pixel_cycles) = works.iter().fold((0, 0, 0), |(a, b, c), w| (a + w.vertices, b + w.vertex_cycles, c + w.pixel_cycles));

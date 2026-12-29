@@ -334,8 +334,13 @@ impl Scene {
         pass.view(&self.bundle, &mut self.env);
         let list = place.lists.get((sight.kind == Kind::Mirror) as usize).ok_or_else(|| io::Error::other("a place without a list"))?;
         self.still.pick(list, &cam.planes(), cam.eye, &mut self.choice);
-        // Near things first, and what lies under others last: the tiles' depth test spares the rest.
-        self.choice.draws.sort_by(|a, b| a.buried.cmp(&b.buried).then(a.near.total_cmp(&b.near)));
+        // Near things first, and last what is mostly behind them: the tiles' depth test spares that. A long thing that starts
+        // near may be behind a short one there.
+        let far = |d: &threert_still::Draw| { d.near.sqrt() + sub(self.boxes[d.block as usize].0, cam.eye).iter().map(|v| v * v).sum::<f32>().sqrt() };
+        self.choice.draws.sort_by(|a, b| a.behind.cmp(&b.behind).then(far(a).total_cmp(&far(b))));
+        // What moves is nearer than most of what is behind it, and hides that.
+        self.bodies.choose(app, cam.eye, &cam.planes(), self.radians, sight.kind == Kind::Mirror, &mut self.moving);
+        self.moves(pass, arena, app, sight, |blend| !blend)?;
         let (mut streams, hours) = (vec![0u32; 2 * self.materials.len()], app.hours());
         pass.config(gpu::OPAQUE | sight.sides());
         for d in &self.choice.draws {
@@ -366,9 +371,6 @@ impl Scene {
             let mesh = Mesh { vertices: self.blocks[0][vertices].bus + block.vertices, stride: block.stride, indices: self.blocks[1][list.slot].bus + d.first * 2, count: d.count, last: block.count - 1, ..Default::default() };
             pass.draw_with(arena, material, *stream, &self.env, &mesh)?;
         }
-        // What moves, and once the sky is there, what lies in its shade.
-        self.bodies.choose(app, cam.eye, &cam.planes(), self.radians, sight.kind == Kind::Mirror, &mut self.moving);
-        self.moves(pass, arena, app, sight, |blend| !blend)?;
         // The dome sits before the far plane, by more than the clipper's rounding.
         let mut clip = cam.matrix(cam.eye, 1.0);
         for k in 0..4 {
@@ -383,6 +385,7 @@ impl Scene {
                 pass.draw(arena, &self.bundle.materials[program], &self.env, &Mesh { indices: sky.indices + first * 2, count, ..*sky })?;
             }
         }
+        // Once that is there, what lies in the shade of a body, and panes.
         self.moves(pass, arena, app, sight, |blend| blend)
     }
     /// What bodies keep from the ground.

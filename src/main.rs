@@ -99,8 +99,10 @@ fn pack(args: &[String]) -> io::Result<()> {
 }
 
 /// A program that has played for so long without an error starts again when the GPU hangs: that takes seconds, and a list
-/// that is wrong would have stopped it at once.
+/// that is wrong would have stopped it at once. It hangs again soon at times, so there are a few more tries, that the next
+/// program finds counted in `TRIES`.
 const PROVEN: Duration = Duration::from_secs(60);
+const TRIES: (&str, u32) = ("VC4RT_TRIES", 5);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -118,10 +120,11 @@ fn main() {
     };
     if let Err(error) = result {
         eprintln!("vc4rt: {error}");
-        if error.kind() == io::ErrorKind::TimedOut && start.elapsed() > PROVEN {
+        let left = if start.elapsed() > PROVEN { TRIES.1 } else { std::env::var(TRIES.0).ok().and_then(|n| n.parse().ok()).unwrap_or(0) };
+        if error.kind() == io::ErrorKind::TimedOut && left > 0 {
             eprintln!("vc4rt: once more, after {:.0} s", start.elapsed().as_secs_f32());
             // This returns only when it fails.
-            eprintln!("vc4rt: {}", std::process::Command::new("/proc/self/exe").args(&args).exec());
+            eprintln!("vc4rt: {}", std::process::Command::new("/proc/self/exe").args(&args).env(TRIES.0, (left - 1).to_string()).exec());
         }
         std::process::exit(1);
     }

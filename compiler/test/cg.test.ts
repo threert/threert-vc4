@@ -103,7 +103,7 @@ test("the PS3 gets the same material with names of its own", () => {
   const light = uniform(new THREE.Vector3()).setName("sky").mul(up.y), small: Layout = { words: 3, attributes: { position: { word: 0, format: "i16", size: 3 }, normal: { word: 2, format: "u8n", size: 3 } } };
   const made = compileRsx(material({ name: "own", layout: small, color: light.mul(texture(picture("map"), up.xy).rgb).mul(far) }));
   expect(made.attributes).toEqual([{ name: "position", register: 0, key: 0, offset: 0, format: "i16", size: 3 }, { name: "normal", register: 1, key: 0, offset: 8, format: "u8n", size: 3 }]);
-  expect([made.posed, made.stride, made.samplers, made.params.sort()]).toEqual([0, 12, ["map"], ["fog", "sky"]]);
+  expect([made.posed, made.stride, made.samplers, made.params.sort()]).toEqual([0, 12, { map: 0 }, ["fog", "sky"]]);
   expect(made.vertex).toContain("clip = project(part_position(a_position.xyz));");
   expect(made.vertex).toMatch(/a_position.xyz \* o\[0\].wwww.x;\n.* t0 \+ offset.xyz;/);
   expect(made.fragment).toContain("uniform sampler2D s_map : TEXUNIT0");
@@ -159,7 +159,7 @@ test("the picture of a mirror on the PS3", () => {
   const lowered = uniform(new THREE.Vector2()).setName("lowered"), screen = vec2(uniform(0).setName("screen.invX"), uniform(0).setName("screen.invY"));
   const shows = material({ name: "own", layout: small, color: texture(picture("map"), lowered).rgb.add(texture(picture("mirror"), screen.add(lowered)).rgb) }), made = compileRsx(shows);
   // The renderer brings the picture, in a unit of its own, and says which way is down in it.
-  expect(made.samplers).toEqual(["map"]);
+  expect(made.samplers).toEqual({ map: 0 });
   expect(made.params).toEqual([]);
   expect(made.fragment).toContain("uniform sampler2D s_map : TEXUNIT0");
   expect(made.fragment).toContain("uniform sampler2D s_mirror : TEXUNIT9");
@@ -180,7 +180,7 @@ test("what the sun sees on the PS3, as a picture of depths", () => {
   const at = varying(vec3(row(0), row(1), row(2)), "cast"), sees = material({ name: "own", layout: small, color: vec3((texture(picture("sunlit"), at.xy) as any).compare(at.z)) });
   const part = compileRsx(sees), node = compileRsx(sees, "node");
   // The renderer brings it and the rows that lead into it, along a node's own axes too.
-  expect([part.samplers, part.params, node.params]).toEqual([[], [], []]);
+  expect([part.samplers, part.params, node.params]).toEqual([{}, [], []]);
   expect(part.fragment).toContain("uniform sampler2D s_sunlit : TEXUNIT8");
   expect(part.fragment).toMatch(/tex2D\(s_sunlit, float3\(v\d\.xy, v\d\.\w\)\)/);
   expect(part.vertex).toContain("uniform float4 e_cast[5];");
@@ -196,4 +196,14 @@ test("two textures share an interpolator on the PS3 where there is no other room
   const slots = (n: number) => compileRsx(many(n)).fragment.match(/\bv\d+ : TEXCOORD/g)!.length;
   expect([slots(5), slots(6), slots(7)]).toEqual([7, 8, 8]);
   expect(() => compileRsx(many(8))).toThrow(/interpolators/);
+  // Something else that is short goes there as well, in the texture's precision.
+  const beside = compileRsx(material({ name: "own", layout: small, color: [...Array(7).keys()].reduce((sum: any, k) => sum.add(full(k).xyz.mul(full(k).w)), one(0)).add(vec3(varying((attribute("tint") as any).zw, "more").x)) }));
+  expect(beside.fragment).toMatch(/tex2D\(s_map0, v\d+\.xy\)/);
+  expect(beside.fragment.match(/ v\d+ : TEXCOORD/g)).toHaveLength(8);
+});
+test("a still part has four values of its own on the PS3", () => {
+  const small: Layout = { words: 2, attributes: { position: { word: 0, format: "i16", size: 3 } } }, part = uniform(new THREE.Vector4()).setName("part") as any;
+  const made = compileRsx(material({ name: "own", layout: small, color: varying(part.xyz.mul(part.w), "seen") }));
+  expect(made.params).toEqual([]);
+  expect(made.vertex).toMatch(/o\[4\]\.xyz \* o\[4\]\.w/);
 });
