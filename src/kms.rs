@@ -169,9 +169,6 @@ impl Panel {
         };
         Meter::places(self.size.map(|n| n as usize), frame).map(look).collect()
     }
-    pub fn greys(&self, page: usize, frame: usize) -> Vec<u8> {
-        self.glance(page, frame).into_iter().map(Meter::grey).collect()
-    }
     pub fn pixels(&mut self, page: usize) -> io::Result<Vec<u8>> {
         let map = self.card.map_dumb_buffer(&mut self.pages[page].buffer)?;
         Ok(map.to_vec())

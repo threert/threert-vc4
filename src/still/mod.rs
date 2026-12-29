@@ -3,6 +3,7 @@
 //!
 //! `vc4rt still <dir> at=1,20` writes pictures, with `soft=1` on a computer without the V3D block; without times it plays
 //! on the panel. Four fingers show the statistics there.
+mod camera;
 mod game;
 mod live;
 mod scene;
@@ -35,13 +36,15 @@ struct Setup {
     /// Fingers on the panel, each from one time to another.
     touch: Vec<([f32; 2], f32, f32)>,
     soft: bool,
-    /// As in `play::camera::Camera`: the panel lies on its side. If nobody says so, one does that is higher than wide.
+    /// As in `camera::Camera`: the panel lies on its side. If nobody says so, one does that is higher than wide.
     turn: Option<f32>,
     /// Bytes for the GPU in all, and what of it holds vertices.
     memory: [usize; 2],
     seconds: f32,
     /// After so many seconds buttons and fingers begin again.
     every: f32,
+    /// The GPU stops at this picture, to see that it goes on.
+    stall: Option<usize>,
     /// What it starts with. A `quality.json` moves them, unless `trial` says that nothing does.
     levels: Levels,
     trial: Trial,
@@ -69,7 +72,7 @@ fn button(name: &str) -> Option<u32> {
     names.iter().find(|(n, _)| *n == name).map(|(_, bit)| *bit)
 }
 fn setup(args: &[String]) -> io::Result<Setup> {
-    let mut s = Setup { at: Vec::new(), press: Vec::new(), touch: Vec::new(), soft: false, turn: None, memory: [196 << 20, 96 << 20], seconds: f32::INFINITY, every: f32::INFINITY, levels: Levels::default(), trial: Trial { pace: 2, ..Default::default() }, counters: false, out: None };
+    let mut s = Setup { at: Vec::new(), press: Vec::new(), touch: Vec::new(), soft: false, turn: None, memory: [196 << 20, 96 << 20], seconds: f32::INFINITY, every: f32::INFINITY, stall: None, levels: Levels::default(), trial: Trial { pace: 2, ..Default::default() }, counters: false, out: None };
     for arg in args {
         let bad = || io::Error::other(format!("what is {arg}?"));
         let (key, value) = arg.split_once('=').ok_or_else(bad)?;
@@ -95,6 +98,7 @@ fn setup(args: &[String]) -> io::Result<Setup> {
             "soft" => s.soft = n.ok_or_else(bad)? > 0.0,
             "turn" => s.turn = Some(n.ok_or_else(bad)?),
             "memory" => s.memory[1] = (n.ok_or_else(bad)? as usize) << 20,
+            "stall" => s.stall = Some(n.ok_or_else(bad)? as usize),
             "seconds" => s.seconds = n.ok_or_else(bad)?,
             "every" => s.every = n.ok_or_else(bad)?,
             "detail" => s.levels.coarser = n.ok_or_else(bad)?,
@@ -239,7 +243,7 @@ fn stills(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
 }
 
 pub fn run(args: &[String]) -> io::Result<()> {
-    let (dir, rest) = args.split_first().ok_or_else(|| io::Error::other("still <dir> [at=1,20] [press=right@2-2.5] [touch=0.1:0.7@1-4] [every=60] [soft=1] [turn=1] [memory=96] [seconds=60] [detail=2] [smooth=0] [mirror=0] [counters=1] [pace=2] [stats=1] [hold=1] [log=file] [state=file] [out=still]"))?;
+    let (dir, rest) = args.split_first().ok_or_else(|| io::Error::other("still <dir> [at=1,20] [press=right@2-2.5] [touch=0.1:0.7@1-4] [every=60] [stall=600] [soft=1] [turn=1] [memory=96] [seconds=60] [detail=2] [smooth=0] [mirror=0] [counters=1] [pace=2] [stats=1] [hold=1] [log=file] [state=file] [out=still]"))?;
     let (s, mut stack) = (setup(rest)?, 0u64);
     if s.at.is_empty() {
         return live::run(dir, &s, &mut stack);

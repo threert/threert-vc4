@@ -3,18 +3,16 @@
 use crate::{
     bundle::Bundle,
     gpu::{self, Arena, Env, List, Mesh, Pass, Target, Tiles},
-    mem::{Heap, Mapping},
-    play::{
-        camera::{length, scale, sub, Camera, Vec3},
-        city::Slots,
-        paint::Slot,
-    },
+    mem::{Block, Heap, Mapped, Mapping},
     texture::{self, Format, Sampler, Texture},
     ui::{self, Change, Overlay, SCREEN},
 };
-use super::stats::{Counts, Levels, Shown};
-use std::{collections::HashMap, fs::File, io, sync::Arc};
-use threert_still::{Above, App, Bodies, Choice, Dome, Key, Look, Moving, Place, Shot, Still, Stream, ABOVE, FAR, HOURS, VIEWS};
+use super::{
+    camera::{length, scale, sub, Camera, Vec3},
+    stats::{Counts, Levels, Shown},
+};
+use std::{collections::HashMap, io, sync::Arc};
+use threert_still::{Above, App, Bodies, Choice, Dome, Key, Look, Memory, Moving, Place, Shot, Still, Stream, ABOVE, FAR, HOURS, VIEWS};
 
 /// Places in memory: those around the camera, and those of the frames on their way.
 const PLACES: usize = 14;
@@ -23,6 +21,41 @@ const MIRROR: [u32; 2] = [640, 384];
 /// And the two that become what a rough film shows of it, each drawn from the one before with the program of its name.
 const SOFT: [(&str, [u32; 2]); 2] = [("small", [160, 96]), ("soft", [96, 64])];
 
+/// Where the components of a named value of the programs are.
+#[derive(Clone, Copy)]
+struct Slot<const N: usize>([Option<usize>; N]);
+impl<const N: usize> Slot<N> {
+    fn new(bundle: &Bundle, name: &str) -> Self {
+        let part = |n: usize| match N {
+            1 => name.to_string(),
+            9 => format!("{name}.{}{}", n / 3, n % 3),
+            16 => format!("{name}.{}{}", n / 4, n % 4),
+            _ => format!("{name}.{}", ["x", "y", "z", "w"][n]),
+        };
+        Self(std::array::from_fn(|n| bundle.name(&part(n))))
+    }
+    fn put(&self, env: &mut Env, value: [f32; N]) {
+        for (slot, v) in self.0.iter().zip(value) {
+            if let Some(n) = slot {
+                env.values[*n] = v.to_bits();
+            }
+        }
+    }
+}
+/// The GPU's memory for what a stream reads: slots for vertices and for indices.
+struct Slots {
+    map: Arc<Mapping>,
+    blocks: [Arc<Vec<Block>>; 2],
+}
+impl Memory for Slots {
+    fn vertices(&mut self, slot: usize, bytes: &[u8]) {
+        self.map.copy(self.blocks[0][slot].offset, bytes);
+    }
+    fn indices(&mut self, slot: usize, indices: &[u16]) {
+        let bytes = unsafe { std::slice::from_raw_parts(indices.as_ptr().cast::<u8>(), indices.len() * 2) };
+        self.map.copy(self.blocks[1][slot].offset, bytes);
+    }
+}
 /// What a number of the programs is until somebody gives it.
 const NOBODY: u32 = 0x7fc0_dead;
 
@@ -127,7 +160,8 @@ pub struct Scene {
 impl Scene {
     /// `memory` bytes hold vertices. `turn` as in `Setup`, for the HUD if there is one.
     pub fn load(dir: &str, heap: &mut Heap, memory: usize, hud: bool, turn: f32) -> io::Result<Self> {
-        let read = |name: &str| std::fs::read(format!("{dir}/{name}")).map_err(|e| io::Error::other(format!("{name}: {e}")));
+        // Their pages, for some have twenty megabytes and a CM0 leaves 227 MB to all of Linux.
+        let read = |name: &str| Mapped::open(&format!("{dir}/{name}")).map_err(|e| io::Error::other(format!("{name}: {e}")));
         let bundle = Bundle::load(&read("programs.qpu")?, heap)?;
         let still = Still::read(&read("scene.bin")?).map_err(io::Error::other)?;
         let program = |name: &str| bundle.materials.iter().position(|m| m.name == name).ok_or_else(|| io::Error::other(format!("no program {name}")));
@@ -202,10 +236,10 @@ impl Scene {
         let indices = (still.place(sets) * 2).next_multiple_of(4096);
         let blocks = [slots(size, (memory / size).min(still.parts.len()))?, slots(indices, PLACES)?];
         println!("{} of {} portions of {} KB fit; {} KB of triangles for a place", blocks[0].len(), still.parts.len(), size / 1024, indices / 1024);
-        let files = (0..still.list_files()).map(|n| File::open(format!("{dir}/scene-lists{n}.bin"))).collect::<io::Result<_>>()?;
+        let files = (0..still.list_files()).map(|n| read(&format!("scene-lists{n}.bin"))).collect::<io::Result<_>>()?;
         let still = Arc::new(still);
         let counts = [blocks[0].len(), PLACES];
-        let stream = Stream::new(still.clone(), File::open(format!("{dir}/scene0.bin"))?, files, sets, Slots { map: heap.map.clone(), blocks: blocks.clone() }, counts)?;
+        let stream = Stream::new(still.clone(), read("scene0.bin")?, files, sets, Slots { map: heap.map.clone(), blocks: blocks.clone() }, counts)?;
         let boxes = still.bounds().iter().map(|(low, high)| (std::array::from_fn(|k| (low[k] + high[k]) * 0.5), std::array::from_fn(|k| (high[k] - low[k]) * 0.5))).collect();
         println!("{:.1} MB of GPU memory", heap.used() as f32 / 1e6);
         let node = ["node0", "node1", "node2", "node3"].map(|name| Slot::new(&bundle, name));

@@ -296,11 +296,6 @@ impl Heap {
         }
         Err(io::Error::other(format!("GPU memory: {size} bytes do not fit, {} of {} used", self.used, self.size)))
     }
-    /// All of it in a file, and where its pieces are for the GPU.
-    pub fn keep(&self, path: &str) -> io::Result<String> {
-        fs::write(path, self.map.bytes())?;
-        Ok(self.pieces.iter().map(|(first, size, bus)| format!(" {first:#x}+{size:#x} is at {bus:#x}")).collect())
-    }
     pub fn upload(&mut self, bytes: &[u8], align: usize) -> io::Result<Block> {
         let block = self.alloc(bytes.len(), align)?;
         self.map.copy(block.offset, bytes);
@@ -345,6 +340,15 @@ impl Mapped {
     }
     pub fn parts(&self) -> (*mut u8, usize) {
         (self.at, self.len)
+    }
+}
+/// For a script.
+unsafe impl rquickjs::ArrayBufferSource for Mapped {
+    fn as_ptr(&self) -> *mut u8 {
+        self.at
+    }
+    fn len(&self) -> usize {
+        self.len
     }
 }
 impl std::ops::Deref for Mapped {

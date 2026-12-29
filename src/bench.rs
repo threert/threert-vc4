@@ -25,16 +25,6 @@ impl Rig {
         let panel = Panel::open(3)?;
         Ok(Self { v3d, heap, panel })
     }
-    /// `VC4RT_HANG=<file>` keeps the GPU's memory as it is when a list does not end, the first time: `V3d::state` says
-    /// where in it both lists were.
-    pub fn kept<T>(&self, done: io::Result<T>) -> io::Result<T> {
-        if let (Err(error), Ok(path)) = (&done, std::env::var("VC4RT_HANG")) {
-            if error.kind() == io::ErrorKind::TimedOut && !std::path::Path::new(&path).exists() {
-                eprintln!("{path}:{}", self.heap.keep(&path)?);
-            }
-        }
-        done
-    }
     /// Runs both lists to the end of the frame: milliseconds to the end of
     /// binning and to the end of the frame.
     pub fn run(&self, lists: [List; 2]) -> io::Result<[f32; 2]> {

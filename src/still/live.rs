@@ -10,16 +10,25 @@ use super::{
 };
 use crate::{
     bench::{upright, Rig},
+    cl,
     gpu::{List, Target},
+    mem::Mapping,
     touch::{self, Fingers},
+    v3d::{V3d, AHEAD},
 };
 use std::{
     io,
-    sync::mpsc::{channel, RecvTimeoutError},
+    sync::{
+        mpsc::{channel, RecvTimeoutError},
+        Condvar, Mutex,
+    },
     time::{Duration, Instant},
 };
 
-const LIMIT: Duration = Duration::from_millis(1500);
+/// A list that has not ended by then never will. If it was only waiting, a new start costs some pictures and nothing else.
+const LIMIT: Duration = Duration::from_millis(300);
+/// So many starts for one list: then it is wrong itself.
+const STARTS: usize = 3;
 /// Without a picture for so long, the program ends.
 const STUCK: Duration = Duration::from_secs(10);
 /// And for the first one, that waits for a slow card.
@@ -52,6 +61,98 @@ impl Sticks {
             pad.sticks[side + 1] = ((y - from[1]) / (Self::REACH * aspect)).clamp(-1.0, 1.0);
         }
         pad
+    }
+}
+
+/// Who is at work on the GPU, for its two threads. Once in half an hour or so a CM0 stops in the middle of a list that is as good as
+/// all others. Then it starts again, with the lists that were under way, and nothing on the panel is lost but time.
+#[derive(Default)]
+struct Turns {
+    now: Mutex<Turn>,
+    changed: Condvar,
+}
+#[derive(Default)]
+struct Turn {
+    /// Lists that ended, over all pictures.
+    binned: u32,
+    drawn: u32,
+    /// How often the GPU was started again, and what was binned then: whoever draws that finds nothing to wait for.
+    starts: u32,
+    ready: u32,
+    /// The binner has a list of its own under way.
+    binning: bool,
+    /// The renderer is done, and nobody has to wait for it any more.
+    over: bool,
+}
+impl Turns {
+    /// The renderer is done, for whatever reason.
+    fn end(&self) {
+        self.now.lock().unwrap().over = true;
+        self.changed.notify_all();
+    }
+    /// `new`: the CPU has changed what the lists read.
+    fn bin(&self, v3d: &V3d, list: List, new: bool) -> io::Result<()> {
+        loop {
+            let mut now = self.changed.wait_while(self.now.lock().unwrap(), |now| !now.over && now.binned - now.drawn >= AHEAD).unwrap();
+            if now.over {
+                return Ok(());
+            }
+            now.binning = true;
+            let starts = now.starts;
+            drop(now);
+            if new {
+                v3d.clear_caches();
+            }
+            let next = v3d.flushes().wrapping_add(1);
+            v3d.run(0, list.start, list.end);
+            let done = v3d.wait_flush(next, LIMIT);
+            let mut now = self.now.lock().unwrap();
+            now.binning = false;
+            now.binned += done.is_ok() as u32;
+            self.changed.notify_all();
+            match done {
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                    // The renderer has a list that waits for this one. It gives up as well, and starts the GPU again.
+                    if self.changed.wait_timeout_while(now, STUCK, |now| !now.over && now.starts == starts).unwrap().1.timed_out() {
+                        return Err(error);
+                    }
+                }
+                done => return done,
+            }
+        }
+    }
+    /// `first`: what it tries before that.
+    fn draw(&self, v3d: &V3d, map: &Mapping, first: Option<List>, list: List) -> io::Result<()> {
+        for n in 0.. {
+            let now = self.now.lock().unwrap();
+            if now.drawn < now.ready {
+                list.go(map);
+            }
+            drop(now);
+            let List { start, end, .. } = first.filter(|_| n == 0).unwrap_or(list);
+            // The view reads the pictures that are in memory now.
+            v3d.clear_pictures();
+            let next = v3d.frames().wrapping_add(1);
+            v3d.run(1, start, end);
+            let done = v3d.wait_frame(next, LIMIT);
+            let mut now = self.now.lock().unwrap();
+            match done {
+                Err(error) if error.kind() == io::ErrorKind::TimedOut && n < STARTS => {
+                    now = self.changed.wait_while(now, |now| now.binning).unwrap();
+                    let start = Instant::now();
+                    v3d.restart()?;
+                    (now.starts, now.ready) = (now.starts + 1, now.binned);
+                    eprintln!("{error}\nstarted again in {} ms", start.elapsed().as_millis());
+                    self.changed.notify_all();
+                }
+                done => {
+                    now.drawn += done.is_ok() as u32;
+                    self.changed.notify_all();
+                    return done;
+                }
+            }
+        }
+        unreachable!()
     }
 }
 
@@ -124,6 +225,10 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
     let smooth = levels.smooth;
     apply(&mut levels, &mut theirs, first);
     levels.smooth &= smooth;
+    // Waits for more pictures than there will ever be.
+    let stall = [cl::WAIT_ON_SEMAPHORE; AHEAD as usize + 1];
+    let stall = rig.heap.upload(&stall, 16).map(|at| List { start: at.bus, end: at.bus + stall.len() as u32, wait: 0 })?;
+    let turns = &Turns::default();
     let Rig { v3d, heap, panel } = &mut rig;
     let (v3d, map) = (&*v3d, &heap.map);
     let targets: Vec<Target> = (0..panel.pages.len()).map(|n| panel.target(n)).collect();
@@ -146,13 +251,9 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
         }
         let binner = scope.spawn(move || -> io::Result<()> {
             for lists in bins {
-                v3d.clear_caches();
                 let start = Instant::now();
-                for list in lists {
-                    v3d.wait_room(LIMIT)?;
-                    let next = v3d.flushes().wrapping_add(1);
-                    v3d.run(0, list.start, list.end);
-                    v3d.wait_flush(next, LIMIT)?;
+                for (n, list) in lists.into_iter().enumerate() {
+                    turns.bin(v3d, list, n == 0)?;
                 }
                 let _ = binned.send(start.elapsed().as_secs_f32() * 1e3);
             }
@@ -172,16 +273,12 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
                 }
             }
         });
-        let renderer = scope.spawn(move || -> io::Result<()> {
-            for (n, work) in renders.into_iter().enumerate() {
+        let mut render = move || -> io::Result<()> {
+            for (n, work) in renders.iter().enumerate() {
                 let mut took = Took::default();
                 for (pass, [_, list]) in work.built.lists.iter().enumerate() {
                     let start = Instant::now();
-                    // The view reads the pictures that are in memory now.
-                    v3d.clear_pictures();
-                    let next = v3d.frames().wrapping_add(1);
-                    v3d.run(1, list.start, list.end);
-                    v3d.wait_frame(next, LIMIT)?;
+                    turns.draw(v3d, map, (s.stall == Some(n) && pass == 0).then_some(stall), *list)?;
                     took.each[pass] = start.elapsed().as_secs_f32() * 1e3;
                 }
                 took.bin = from_bin.recv().unwrap_or_default();
@@ -196,6 +293,11 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
                 }
             }
             panel.wait()
+        };
+        let renderer = scope.spawn(move || {
+            let done = render();
+            turns.end();
+            done
         });
         let mut sticks = Sticks::default();
         let mut make = || -> io::Result<()> {
@@ -274,7 +376,7 @@ pub fn run(dir: &str, s: &Setup, stack: &mut u64) -> io::Result<()> {
         watcher.join().unwrap()?;
         made
     });
-    rig.kept(done)?;
+    done?;
     let panel = &mut rig.panel;
     if let Some(out) = &s.out {
         let (size, rgb) = upright(&panel.pixels(last)?, panel.pitch as usize / 4, panel.size, turn);

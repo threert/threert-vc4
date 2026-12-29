@@ -6,7 +6,6 @@ mod etc1;
 mod gpu;
 mod kms;
 mod mem;
-mod play;
 mod replay;
 mod soft;
 mod still;
@@ -110,7 +109,6 @@ fn main() {
     let result = match args.first().map(String::as_str) {
         None | Some("probe") => probe(),
         Some("bench") => bench::run(&args[1..]),
-        Some("walk") => play::run(&args[1..]),
         Some("replay") => replay::run(&args[1..]),
         Some("still") => still::run(&args[1..]),
         Some("three") => three::run(&args[1..]),

@@ -176,6 +176,16 @@ pub struct Pass {
 pub struct List {
     pub start: u32,
     pub end: u32,
+    /// Where in the memory the renderer's list waits for the binner's, four bytes long. 0 in one that waits for nobody.
+    pub wait: usize,
+}
+impl List {
+    /// The binner is done: whoever starts this one does not have to wait any more.
+    pub fn go(&self, map: &Mapping) {
+        if self.wait != 0 {
+            map.write(self.wait, u32::from_ne_bytes([cl::NOP; 4]));
+        }
+    }
 }
 
 impl Pass {
@@ -290,7 +300,11 @@ impl Pass {
         r.u8(cl::CLEAR_COLORS).u32(clear).u32(clear).u32(0x00ff_ffff).u8(0);
         r.u8(cl::TILE_RENDERING_MODE).u32(t.bus).u16(t.row as u16).u16(t.size[1] as u16).u16(t.multisample as u16 | (1 << 2) | (t.tiled as u16) << 6);
         r.u8(cl::TILE_COORDINATES).u8(0).u8(0).u8(cl::STORE_TILE_BUFFER_GENERAL).u16(0).u32(0);
-        r.u8(cl::WAIT_ON_SEMAPHORE);
+        while r.len() % 4 != 0 {
+            r.u8(cl::NOP);
+        }
+        let wait = r.len();
+        r.u8(cl::WAIT_ON_SEMAPHORE).u8(cl::NOP).u8(cl::NOP).u8(cl::NOP);
         for y in y0..y1 {
             for x in x0..x1 {
                 r.u8(cl::TILE_COORDINATES).u8(x as u8).u8(y as u8);
@@ -298,8 +312,9 @@ impl Pass {
                 r.u8(if x + 1 == x1 && y + 1 == y1 { cl::STORE_MS_TILE_BUFFER_AND_EOF } else { cl::STORE_MS_TILE_BUFFER });
             }
         }
-        let [bin, render] = [&self.list, &r].map(|list| arena.write(&list.0, 16).map(|start| List { start, end: start + list.len() as u32 }));
+        let [bin, render] = [&self.list, &r].map(|list| arena.write(&list.0, 16).map(|start| List { start, end: start + list.len() as u32, wait: 0 }));
         arena.flush(map);
-        Ok([bin?, render?])
+        let (bin, render) = (bin?, render?);
+        Ok([bin, List { wait: arena.block.offset + (render.start - arena.block.bus) as usize + wait, ..render }])
     }
 }

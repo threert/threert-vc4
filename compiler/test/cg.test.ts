@@ -7,7 +7,7 @@ import { Graph } from "../src/hir.ts";
 import { float } from "../src/isa.ts";
 import { word } from "../src/once.ts";
 import { material, type Layout } from "../src/tsl.ts";
-import { materials } from "../../scenes/edinburgh/materials.ts";
+import { materials } from "./materials.ts";
 import { reckon, run, type Sampler, type Value } from "./cg.ts";
 
 const { attribute, dot, mix, normalize, positionLocal, texture, uniform, uv, varying, vec2, vec3, vec4, Discard, Fn } = TSL as any;
@@ -34,7 +34,7 @@ function compare(m: (typeof materials)[number], seed: number, uniforms: (name: s
   return { made, colour: Math.max(...want.map((x, c) => Math.abs(shown(x) - shown(f.result![c]!)))), clip: Math.max(...clip.map((x, c) => Math.abs(x - v.out.clip![c]!) / Math.max(1, Math.abs(x)))), result: f.result!, want, discarded: f.discarded };
 }
 const vertex = (seed: number) => (key: string, format: string) => { const x = chance(`${key}/${seed}`); return format === "i16" ? Math.round((x - 0.5) * 9000) : format === "i16n" ? x * 1.6 - 0.8 : format === "f32" || format === "f16" ? x * 4 - 2 : Math.round(x * 255) / 255; };
-/** Something like what the walk has: metres, light of about one. */
+/** Something like what a scene has: metres, light of about one. */
 const scene = (seed: number) => (name: string): number => {
   const x = chance(`${name}/${seed}`), known: Record<string, number> = { unit: 0.001, fog: 0.00001 + x * 0.0001, "screen.invX": 1 / 960, "screen.invY": 1 / 544, basinOrigin: x * 100, wet: x, mapScale: 1 / 21, headTurn: x * 0.4, spread: x, keep: 1, shade: x, glowing: 1, beams: Math.round(x), brakes: x };
   const base = name.split(".")[0]!;
@@ -48,7 +48,7 @@ const scene = (seed: number) => (name: string): number => {
   return 0.05 + x;
 };
 
-test("every material of the street gives in Cg what its graph gives", () => {
+test("every material gives in Cg what its graph gives", () => {
   let worst = 0;
   for (const m of materials) for (let seed = 0; seed < 6; seed++) {
     const { colour, clip, result, want } = compare(m, seed, scene(seed), vertex(seed));

@@ -2,6 +2,7 @@
 //! console/still/app/script.ts), in QuickJS on a thread that is a tick ahead of the picture. What the game says of a
 //! picture comes as a row of numbers for the compiled player, and nothing here knows what is in it (app/apart.ts).
 use super::script::Pad;
+use crate::mem::Mapped;
 use crate::ui::{Change, Down, Ui, SCREEN};
 use rquickjs::{ArrayBuffer, CatchResultExt, Ctx, Function, Object, TypedArray};
 use std::{
@@ -50,7 +51,7 @@ fn fault(what: &str, error: impl std::fmt::Display) -> io::Error {
 /// `still` of app/realm.ts.
 fn host<'js>(ctx: &Ctx<'js>, dir: &str, said: &Rc<RefCell<Step>>, levels: &Rc<RefCell<Vec<f32>>>) -> rquickjs::Result<()> {
     let (still, files, to, levels) = (Object::new(ctx.clone())?, dir.to_string(), said.clone(), levels.clone());
-    let read = move |ctx: Ctx<'js>, name: String| std::fs::read(format!("{files}/{name}")).ok().map(|bytes| ArrayBuffer::new(ctx, bytes)).transpose();
+    let read = move |ctx: Ctx<'js>, name: String| Mapped::open(&format!("{files}/{name}")).ok().map(|file| ArrayBuffer::from_source(ctx, file)).transpose();
     let submit = move |channel: i32, bytes: TypedArray<'js, u8>| {
         let mut said = to.borrow_mut();
         match channel {

@@ -52,8 +52,9 @@ const INSIDE: [(usize, &str); 16] = [
     (0xf10, "fdbgs"),
     (0x024, "slcactl"),
 ];
-/// The semaphore between the two lists counts so many pictures that are binned and not begun.
-const AHEAD: u8 = 7;
+/// The semaphore between the two lists counts so many pictures that are binned and not begun. With one more it would start at
+/// none, and the renderer would wait for ever.
+pub const AHEAD: u32 = 7;
 
 /// Performance counter sources, table 82.
 pub const COUNTERS: [(u32, &str); 16] = [
@@ -80,7 +81,8 @@ pub struct V3d {
 }
 
 impl V3d {
-    pub fn open(mem: &DevMem) -> io::Result<Self> {
+    /// Takes the block's power and gives it back.
+    fn cycle() -> io::Result<()> {
         let is = |state: &str| Ok::<_, io::Error>(fs::read_to_string(format!("{POWER}/runtime_status"))?.trim() == state);
         // Only without power does a block that hung forget all of it. Somebody else may be using it, and then it stays on.
         fs::write(format!("{POWER}/control"), "auto")?;
@@ -97,6 +99,10 @@ impl V3d {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        Ok(())
+    }
+    pub fn open(mem: &DevMem) -> io::Result<Self> {
+        Self::cycle()?;
         let v3d = Self { regs: mem.map(PHYS, 4096)? };
         let ident = v3d.regs.read(IDENT0);
         if ident != 0x0244_3356 {
@@ -104,6 +110,13 @@ impl V3d {
         }
         v3d.reset();
         Ok(v3d)
+    }
+    /// After a list that did not end, as the kernel's driver does it: the block loses its power and all that it knew, and both
+    /// lists can start again. Nobody else may read a register meanwhile. No picture is binned for the semaphore then (`List::go`).
+    pub fn restart(&self) -> io::Result<()> {
+        Self::cycle()?;
+        self.reset();
+        Ok(())
     }
     pub fn ident(&self) -> [u32; 3] {
         [0, 4, 8].map(|o| self.regs.read(IDENT0 + o))
@@ -130,17 +143,6 @@ impl V3d {
         self.regs.write(L2CACTL, 1 << 2);
         self.regs.write(SLCACTL, 0x0f0f_0000);
     }
-    /// Waits until the semaphore has room for one more picture: past its end it would start at none, and the renderer would wait for ever.
-    pub fn wait_room(&self, timeout: Duration) -> io::Result<()> {
-        let start = Instant::now();
-        while self.flushes().wrapping_sub(self.frames()) >= AHEAD {
-            if start.elapsed() > timeout {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("no picture begun\n{}", self.state())));
-            }
-            std::thread::sleep(Duration::from_micros(50));
-        }
-        Ok(())
-    }
     /// Starts control list executor `thread` (0 bins, 1 renders).
     pub fn run(&self, thread: usize, start: u32, end: u32) {
         // Every store before this one reaches memory first.
@@ -156,10 +158,6 @@ impl V3d {
     }
     pub fn flushes(&self) -> u8 {
         self.regs.read(BFC) as u8
-    }
-    /// Bytes left of the binner's current block.
-    pub fn pool_left(&self) -> u32 {
-        self.regs.read(BPCS)
     }
     /// Waits until the flush counter reaches `flushes`: the end of a tile list. `TimedOut` is a block that hangs.
     pub fn wait_flush(&self, flushes: u8, timeout: Duration) -> io::Result<()> {
